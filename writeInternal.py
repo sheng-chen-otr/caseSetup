@@ -3325,28 +3325,46 @@ def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
     copyTemplate(templateLoc, 'system/pointDisplacement', 'system/pointDisplacement', {})
     #one cycle of mesh motion only for the dry run: written MOTION_FRAMES times (mesh images), steps of 5 deg or less
     freq = motionInfo['freq']
-    frames, steps = getMotionFrames(fullCaseSetupDict)
-    with open('%s/defaultDicts/system/controlDict' % (templateLoc)) as f:
-        text = f.read()
-    #remeshing: the dry run covers the first mesh only (its dynamicMeshDict stops at the end of the segment)
+    #remeshing: the case mesh (seg01) is moved over its own segment, every other mesh over its segment in
+    #meshes/segNN with system/controlDictMotion.segNN (each dynamicMeshDict stops at the end of its segment)
     span = motionCheckSpan(motionInfo)
-    replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime', '<ENDTIME>': '%.9g' % (span/(360.0*freq)),
-                   '<INIT_DT>': '%.9g' % (1.0/(steps*freq)), '<WRITE_INTERVAL>': '%.9g' % (1.0/(frames*freq)),
-                   '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
-                   '#include "internalFunctionObjects"': ''}
-    for key, val in replaceDict.items():
-        text = text.replace(key, val)
-    with open('system/controlDictMotion', 'w') as f:
-        f.write(text)
-    if motionInfo.get('segments'):
-        print('\t\t%d motion zones, crank angle tables per mesh (constant/tables/seg*), motion dry run on seg01 only '
-              '(%.1f to %.1f deg)' % (len(zones), motionInfo['startAngle'], motionInfo['startAngle'] + span))
+    segments = motionInfo.get('segments')
+    writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, 'system/controlDictMotion', bool(segments))
+    for old in glob.glob(os.path.join('system', 'controlDictMotion.seg*')):
+        os.remove(old)
+    if segments:
+        for name, (a0, a1) in list(zip(segmentNames(segments), segments))[1:]:
+            writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, a1 - a0, 'system/controlDictMotion.%s' % (name),
+                                   True)
+        print('\t\t%d motion zones, crank angle tables per mesh (constant/tables/seg*), motion dry run over the whole '
+              'cycle: every mesh over its own segment (%d meshes, %.1f to %.1f deg)'
+              % (len(zones), len(segments), motionInfo['startAngle'], motionInfo['startAngle'] + 360.0))
     elif crank:
         print('\t\t%d motion zones, crank angle tables (one cycle) from %.1f deg' % (len(zones), motionInfo['startAngle']))
     else:
         print('\t\t%d motion zones, tables for %g cycles from %.1f deg' % (len(zones), motionInfo['nCycles'],
                                                                           motionInfo['startAngle']))
     return [zone.name for zone in zones]
+
+
+def writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, dest, stopAngle=False):
+    #controlDict for moveDynamicMesh over span deg of crank angle at FREQ, fixed steps of 5 deg or less, moved mesh
+    #written MOTION_FRAMES times per cycle. stopAngle (remeshing): the crank solver lands the last step on the
+    #segment's stop angle and writes there; endTime one step later so only the stop angle ends the run, as in the
+    #solve (endTime on the stop angle too made both requests at once: landed, then extra steps with the crank at rest)
+    frames, steps = getMotionFrames(fullCaseSetupDict)
+    with open('%s/defaultDicts/system/controlDict' % (templateLoc)) as f:
+        text = f.read()
+    endTime = span/(360.0*freq) + (1.0/(steps*freq) if stopAngle else 0.0)
+    replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime',
+                   '<ENDTIME>': '%.9g' % (endTime),
+                   '<INIT_DT>': '%.9g' % (1.0/(steps*freq)), '<WRITE_INTERVAL>': '%.9g' % (1.0/(frames*freq)),
+                   '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
+                   '#include "internalFunctionObjects"': ''}
+    for key, val in replaceDict.items():
+        text = text.replace(key, val)
+    with open(dest, 'w') as f:
+        f.write(text)
 
 
 def getMotionFrames(fullCaseSetupDict):
@@ -3362,7 +3380,8 @@ def getMotionFrames(fullCaseSetupDict):
 
 
 def motionCheckSpan(motionInfo):
-    #crank angle covered by the motion dry run: one cycle, or the first mesh when remeshing
+    #crank angle covered by the case mesh in the motion dry run: one cycle, or its segment when remeshing (the other
+    #meshes are moved over theirs by the motionSegments step)
     segments = motionInfo.get('segments') if motionInfo else None
     return segments[0][1] - segments[0][0] if segments else 360.0
 
@@ -3454,7 +3473,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     if motionInfo and motionInfo.get('segments'):
         skipSteps.append('solve')
     else:
-        skipSteps += ['remeshMesh', 'remeshSolve']
+        skipSteps += ['remeshMesh', 'remeshSolve', 'motionSegments']
     #remeshMassFix also does the warm start (gas T profile, p for the charge mass) before the first solve
     if not (motionInfo and motionInfo.get('segments')) and not warmStart:
         skipSteps.append('compileMassFix')
@@ -3498,6 +3517,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     replaceDict = {'<SET_DECOMP>': setDecomp, '<CHECK_TIMES>': checkTimes,
                    '<ZERO_TEMPLATES>': os.path.join(execDir, 'zeroTemplates'), '<EXEC_DIR>': execDir,
                    '<SOLVER>': solver, '<MOTION_ZONES>': ' '.join(motionZones or []),
+                   '<FREQ>': ''.join(fullCaseSetupDict.get('GLOBAL_CONTROL', {}).get('FREQ', [''])),
                    '<MASS_FIX>': 'yes' if getFlow(fullCaseSetupDict) == 'compressible' else 'no',
                    '<REMESH_DT>': ''.join(fullCaseSetupDict.get('MESH_MOTION', {}).get('REMESH_DT', [''])),
                    '<WARM_ZONE>': warmStart['zone'] if warmStart else '',

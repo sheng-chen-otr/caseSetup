@@ -1,21 +1,21 @@
 \section{Internal Flow (internalSetup)}
-\codeword{internalSetup} is a second tool in this repository for closed internal flows, built for Stirling engines (displacer, power piston, heated and cooled walls). It works like \codeword{caseSetup}: an INI-style file in the case directory is merged with the template defaults, the geometry prefixes add their own sections, and the tool writes the OpenFOAM dictionaries, the boundary conditions and the Slurm scripts. Everything specific to external aero (inlet/outlet domain, ride height, cornering, force coefficients) is left out.
+\codeword{internalSetup} sets up closed internal-flow cases, mainly Stirling engines. To start, create a case directory and edit its \codeword{internalSetup} file. The tool merges that file with the template defaults, reads the geometry prefixes and writes the OpenFOAM dictionaries and run scripts.
 
-The internal templates target ESI OpenFOAM v2412. All the features described here were checked on v2412.
+The internal templates target ESI OpenFOAM v2412. The moving-mesh, porous-region and crank features have been checked with v2412. Start with one of the supplied demo cases before setting up a production case.
 
 \subsection{Overview}
 \begin{itemize}
-    \item Entry point: \codeword{internalSetup.py}. Do not run \codeword{caseSetup.py} on an internal case.
-    \item Case file: \codeword{internalSetup} (not \codeword{caseSetup}) in the case directory.
-    \item Template set: \codeword{setupTemplates/internal}, selected by default (\codeword{-s internal}).
-    \item Solver: \codeword{rhoPimpleFoam} (compressible, default) or \codeword{pimpleFoam} (incompressible).
-    \item Mesh: \codeword{blockMesh} background box around the geometry + \codeword{snappyHexMesh}. There is no wind tunnel domain, the whole mesh is the gas inside the walls.
-    \item Mesh motion: \codeword{displacementInterpolation} along z, driven by a table of body positions against crank angle. The crank angle either follows a prescribed speed, or is solved from the gas forces on the bodies (crank drive, Section \ref{sec:crankDrive}).
-    \item No symmetry planes: internal cases are always full models.
+    \item Run \codeword{internalSetup.py} for internal cases, not \codeword{caseSetup.py}.
+    \item Edit \codeword{internalSetup} in the case directory.
+    \item The default template is \codeword{setupTemplates/internal}; select it with \codeword{-s internal}.
+    \item Use \codeword{rhoPimpleFoam} for compressible flow or \codeword{pimpleFoam} for incompressible flow.
+    \item The tool builds a \codeword{blockMesh} background and refines it with \codeword{snappyHexMesh}. It does not add an external tunnel.
+    \item Moving cases use \codeword{displacementInterpolation} along z. Positions come from the crank-angle motion table.
+    \item You can drive the crank with gas forces. See Section~\ref{sec:crankDrive}.
 \end{itemize}
 
 \subsection{Directory Structure and First Run}
-The directory structure is the same as for \codeword{caseSetup}: geometry in \codeword{<job>/02_reference/MSH}, cases in \codeword{<job>/CASES/<case>}. The tool is run from inside the case directory.
+Use the same directory structure as \codeword{caseSetup}: geometry goes in \codeword{<job>/02_reference/MSH}, and cases go in \codeword{<job>/CASES/<case>}. Run the tool from inside the case directory.
 \begin{lstlisting}
     cd <job>/CASES/001
     python3 /path/to/caseSetup/internalSetup.py --new
@@ -30,7 +30,7 @@ Command line options:
     \item \codeword{-s}, \codeword{--setup} - template set, default \codeword{internal}.
 \end{itemize}
 
-As with \codeword{caseSetup}, the first run with a new geometry or a new module fills in the missing keys, writes them to \codeword{internalSetup} and stops with \codeword{updated with default values ... rerun}. Check the new keys and run the tool again. New keys are appended at the end of their section. Sections of parts that are no longer in \codeword{GEOM} are removed from the file.
+On the first run with a new geometry or module, the tool adds missing keys to \codeword{internalSetup} and stops. Review the new values, then run it again. New keys are appended to their sections. Sections for geometry no longer listed in \codeword{GEOM} are removed.
 
 \textbf{NOTE:} run the setup on the machine where the case will run (e.g. in \codeword{$SCRATCH} on the cluster). The generated scripts hold absolute paths to \codeword{zeroTemplates}, \codeword{meshUtilities} and \codeword{foamLibs} in the repository.
 
@@ -56,7 +56,7 @@ A new \codeword{internalSetup} file looks like this:
 Remove a module from \codeword{DEFAULT_MODULES} and rerun the tool to expose its settings. While a module is listed there, its template values are used and any section of that name in the file is ignored.
 
 \subsection{Geometry and PIDs}
-The \codeword{GEOM} line uses the same columns as \codeword{caseSetup}:
+Use these columns for each \codeword{GEOM} entry:
 \begin{lstlisting}
     GEOMETRY_FILE_NAME,SCALE,MESH_LEVEL,INFLATION_LAYERS,INFLATION_LAYER_GROWTH_RATE,WALL_MODEL
 \end{lstlisting}
@@ -66,16 +66,16 @@ Every geometry file needs a prefix that says what the whole body is:
     \item \codeword{MOVE} - a rigid moving body (displacer). A body whose faces are part of another file (e.g. a piston crown in the chamber file) has a \codeword{MOVE} section without a file of its own, see \codeword{FROM} below.
     \item \codeword{FAN} - an internal planar disk across a duct or pipe. The fan creates a pressure jump; it is described in the Fans section.
     \item \codeword{POR} - a closed porous region for Darcy--Forchheimer drag and optional matrix heat transfer.
-    \item \codeword{REF} - a closed STL refinement region. It refines every background cell inside the surface at the level in the GEOM column. It does not create patches, PIDs or an addon section.
+    \item \codeword{REF} - a closed surface used to request refinement inside it, at the level in the GEOM column. It does not create patches, PIDs or an addon section.
 \end{itemize}
-\codeword{REGN} (regenerator) and \codeword{SMP} (sample surfaces) are reserved prefixes and are not available yet.
+\codeword{REGN} and \codeword{SMP} prefixes are not supported yet. Set up a regenerator as a \codeword{POR} zone; sample surfaces are not available.
 
-Inside each file the faces are separated into PIDs: STL \codeword{solid} names or OBJ groups. Every PID must have a name. \codeword{snappyHexMesh} keeps every PID as its own patch, named \codeword{<fileName>_<pid>} (e.g. \codeword{WALL-chamber_hot}). In the setup file the PIDs are selected by keyword: a keyword matches every PID that contains it, ignoring case. The tool reads the PIDs directly from the geometry files, checks the keywords before anything is written and prints a table of every patch with its group, U and T condition.
+Name each face group in an STL \codeword{solid} or OBJ group. These names are the PIDs. \codeword{snappyHexMesh} writes each PID as a patch named \codeword{<fileName>_<pid>}, for example \codeword{WALL-chamber_hot}. Select PIDs in the setup file with keywords; each keyword matches every PID that contains it, without case sensitivity. Before writing the case, the tool checks the matches and prints the patch, group, U and T conditions.
 
 \textbf{NOTE:} the mesh is the gas side of the walls, chosen by \codeword{LOC_IN_MESH} in \codeword{[GLOBAL_REFINEMENT]}. This point is required and must be inside the gas at the meshing (start) position of the bodies.
 
 \subsection{Wall Boundary Conditions}
-Each \codeword{WALL} and \codeword{MOVE} geometry gets a section with the same name as the file (without the extension):
+Add a section for each \codeword{WALL} or \codeword{MOVE} geometry. Use the geometry name without its extension:
 \begin{lstlisting}
     [WALL-chamber]
     U_DEFAULT = noSlip
@@ -101,15 +101,15 @@ Each \codeword{WALL} and \codeword{MOVE} geometry gets a section with the same n
         \item \codeword{convective <h> <Ta>} - heat transfer coefficient (W/m$^2$K) to an ambient temperature (K).
         \item \codeword{flux <q>} - fixed heat flux in W/m$^2$.
     \end{itemize}
-    A PID that matches two groups and a keyword that matches no PID are errors. PIDs in no group form the group \codeword{<file>_default}.
+    A PID cannot belong to two groups, and every keyword must match at least one PID. PIDs that are not assigned to a group go into \codeword{<file>_default}.
     \item \codeword{ANCHOR_PIDS} [\codeword{str}] - flat faces that hold the mesh still for the motion solver, normally the hot and cold end faces (\codeword{WALL} only). Add any fixed step or port end that lies between an anchor and a moving body, otherwise its faces move with the mesh. The setup warns about such faces.
     \item \codeword{GAP_PIDS} [\codeword{str}] - wall side of the displacer side gap. Used for the gap refinement, see Section \ref{sec:motion}.
     \item \codeword{MESH_GROUPS} [\codeword{str}] - surface refinement and wall layers per PID, see below.
 \end{itemize}
-Faces that move with a body always get \codeword{movingWallVelocity}, whatever U is set to. In an incompressible run (\codeword{pimpleFoam}) there is no temperature field and the T settings are ignored (the setup prints a note).
+Moving faces always use \codeword{movingWallVelocity}, regardless of the U setting. An incompressible \codeword{pimpleFoam} case has no temperature field, so the T settings are ignored and the setup prints a note.
 
 \subsection{Mesh Groups}
-The GEOM line sets one surface level and one layer setting for a whole file. \codeword{MESH_GROUPS} overrides them per PID, in the same way as \codeword{BC_GROUPS} (\codeword{WALL} and \codeword{MOVE} sections; the faces of a \codeword{FROM} body are set in the section of the file they are in):
+The \codeword{GEOM} line sets the surface level and layer settings for the whole file. Use \codeword{MESH_GROUPS} to override them for selected PIDs. As with \codeword{BC_GROUPS}, define mesh groups in the \codeword{WALL} or \codeword{MOVE} section. For a \codeword{FROM} body, set the groups in the section for the geometry file that contains its faces:
 \begin{lstlisting}
     MESH_GROUPS = heat holes gap
     heat = PIDS hot cold LAYERS auto
@@ -125,17 +125,17 @@ The GEOM line sets one surface level and one layer setting for a whole file. \co
     \item \codeword{MIN} - \codeword{minThickness} (smallest total thickness kept) in the units of \codeword{SIZES}, default \codeword{MIN_LAYER_THICKNESS} (relative, mixed) or a tenth of the total thickness (absolute).
     \item \codeword{LAYERS auto} - sizes the layers for the thermal layer of an oscillating flow. The penetration depth $\delta = \sqrt{2\alpha/\omega}$, with $\alpha = k/(\rho c_p)$ of the gas at \codeword{CHARGE_PRESSURE} and the wall temperature (\codeword{fixed} T of the PID's BC group, else \codeword{INIT_T}) and $\omega = 2\pi$\codeword{FREQ}, is taken at the coldest wall of the group (the thinnest layer). The first layer is $\delta/10$ and the layers grow at most 1.3 times per layer up to the final layer, but the whole stack is at most $2\delta$ thick (then absolute sizes, first layer $\delta/10$, total $2\delta$, as many layers as a growth of 1.3 needs). A stack growing up to the cell size did not fit the end gaps: snappy shrinks the mesh next to the wall to make room for the layers, and in a thin end gap of flat z-split cells that inverted cells (demo segment mesh: 3.3\,mm stack, 60 negative volumes; capped at 1.7\,mm: none, and all layers on the hot face). Cyclic runs only.
 \end{itemize}
-A PID in two mesh groups, a keyword that matches no PID and a mesh group with the name of a BC group are errors. The setup prints a table of every patch in a mesh group: level, layers, first and final layer, growth ratio, total thickness and the thermal penetration depth. It warns when the layers grow more than 1.5 times per layer (use more layers) and when a mesh group puts layers on \codeword{GAP_PIDS} faces (the mesh group wins there).
+Do not assign a PID to more than one mesh group. Every keyword must match a PID, and mesh-group names must differ from BC-group names. The setup prints each mesh-group patch with its refinement level, layer count, layer sizes and thermal penetration depth. It also warns when the layer growth ratio is too high or a mesh group adds layers to \codeword{GAP_PIDS} faces. In that case, the mesh-group setting takes precedence.
 
 Edges of displacer faces that open into the refined side gap or the holes, inside an end-gap z band: the flat z-split cells snapped onto the sharp edge give highly skewed faces (checkMesh skewness above 4) unless the edge is refined one level above the gap refinement. Demo segment mesh: displacer edges at the gap level 3 left 752 faces with skewness up to 4.3 (8.5 with all displacer edges at level 3), at level 4 none (Mesh OK, max 3.9). The setup warns when an \codeword{EDGE_LEVEL} is not above the gap refinement level.
 
-Walls without layers next to walls with layers: by default (\codeword{[GLOBAL_REFINEMENT] ZERO_LAYERS = slip}) every patch that gets no layers in a case with mesh-group layers (GEOM layers 0, \codeword{GAP_PIDS}) is written with \codeword{nSurfaceLayers -1}, so its points slide and the layers of the neighbouring walls reach the corners. With 0 the points are held and snappy cuts the layer stack back from the edges (test box, side walls 0: about 84\,\% of the thickness with relative or mixed sizes, absolute sizes removed completely; side walls -1: all layers in every mode). \codeword{ZERO_LAYERS = fixed} keeps 0. An explicit \codeword{LAYERS 0} or \codeword{-1} in a mesh group is written as given. Cases without mesh-group layers are not changed.
+When a case has mesh-group layers, patches without layers use \codeword{nSurfaceLayers -1} by default (\codeword{[GLOBAL_REFINEMENT] ZERO_LAYERS = slip}). Their points can slide along the wall, which lets neighbouring layers reach the corners. Set \codeword{ZERO_LAYERS = fixed} to hold those points instead; snappy may then cut back the layer stack near the edges. This setting does not change cases without mesh-group layers. An explicit \codeword{LAYERS 0} or \codeword{LAYERS -1} in a mesh group is always kept.
 
-\textbf{NOTE:} \codeword{snappyHexMesh} cannot be made to repair bad cells: its quality checks only undo the steps that make the mesh worse, and when the layer iterations (\codeword{nLayerIter}) run out it writes the mesh with whatever illegal faces are left. The run script therefore stops the meshing when \codeword{checkMesh} finds zero or negative cell volumes in the case mesh or any remeshing segment (other failed checks, such as skewness, are only printed); the usual cause is a layer stack too thick for a thin gap.
+\textbf{NOTE:} \codeword{snappyHexMesh} can still write a mesh with illegal faces after its layer iterations run out. The run script stops if \codeword{checkMesh} finds zero or negative cell volumes in the case mesh or any remeshing segment. Other failed checks, such as skewness, are printed but do not stop the run. A layer stack that is too thick for a narrow gap is a common cause of bad cells.
 
-\textbf{NOTE:} \codeword{snappyHexMesh} drops layers where they do not fit (narrow gaps, sharp edges, mesh quality) without stopping. After every \codeword{snappyHexMesh} run (the case mesh and every remeshing segment) the run script prints the layer coverage of the mesh-group patches (\codeword{meshUtilities/layerReport.py}, from the layer table at the end of \codeword{log.snappyHexMesh}) with a warning where less than half of the layers or of the thickness was added. Check it for every segment: a face covered in one segment mesh and not in the next changes the wall heat flux at the map.
+\textbf{NOTE:} \codeword{snappyHexMesh} can drop layers where they do not fit. After each mesh is built, the run script reports how many layers were added to each mesh-group patch. It warns if fewer than half the requested layers or thickness were added. Check the report for the case mesh and every remeshing segment; different layer coverage between segments can change the wall heat flux after a map.
 
-Why: on a heat-exchanging wall the wall heat flux depends on how many cells sit inside the thermal layer ($\delta \approx 0.8$\,mm for air at 10\,Hz, about 1--2\,mm for helium at 12.6\,bar and 5\,Hz). With cells of the base size the flux differs between meshes, which shows up as heat added at every remeshing map. Check that the wall heat flux (\codeword{HEAT_<group>}) does not change with the layer settings.
+The wall heat flux depends on how many cells resolve the thermal layer ($\delta \approx 0.8$\,mm for air at 10\,Hz and about 1--2\,mm for helium at 12.6\,bar and 5\,Hz). If the base cells are too large, different segment meshes can produce different heat fluxes. Check that \codeword{HEAT_<group>} stays consistent when you change the layer settings.
 
 \subsection{Run Control}
 \begin{lstlisting}
@@ -797,7 +797,7 @@ Each image has a title with the case, panel, variable, time and crank angle. Run
 Settings in \codeword{~/.config/caseSetup/drive.ini} (or \codeword{--config}): a \codeword{[drive]} section with \codeword{folderID} (the id or the folder URL) and \codeword{credentials} (the service account key, default \codeword{~/.config/caseSetup/internal_cfd_credentials.json}); \codeword{INTERNAL_DRIVE_FOLDER} and \codeword{INTERNAL_DRIVE_CREDENTIALS} override it. The folder must be on a Shared Drive, because service accounts have no storage of their own, and shared with the service account as Content manager. Needs \codeword{google-api-python-client} and \codeword{google-auth}.
 
 \subsection{Post-Processing and Motion Calculations}\label{sec:postMath}
-This section gives the equations behind the numbers in \codeword{summary.csv}, \codeword{pV.png}, \codeword{cycleConvergence.png} and \codeword{flowConvergence.png} (\codeword{postUtilities/postInternal.py}), the crank drive (\codeword{foamLibs/stirlingMotion}) and the mesh motion report printed by the setup (\codeword{motionUtilities.py}). Units are SI throughout, angles in the equations are in radians unless given in degrees.
+This section explains how the setup calculates the values in \codeword{summary.csv} and the post-processing plots. It also gives the equations used by the crank drive and the mesh-motion report. Units are SI; angles are in radians unless stated otherwise.
 
 \subsubsection{Input Data and Sign Conventions}
 \begin{itemize}
@@ -1065,8 +1065,9 @@ p = p_m + p_a \cos(\theta - \varphi), \qquad p_a = 20\,\textrm{kPa}, \quad \varp
 
 \subsection{Limitations}
 \begin{itemize}
-    \item Motion along z only, bodies in line (no alpha engines), \codeword{displacementInterpolation} only.
-    \item Sample surfaces (\codeword{SMP}) are not available yet. Regenerators and heater/cooler cores are porous zones (Section \ref{sec:porous}); \codeword{SOLID_T = 600 300} is available for a linear initial matrix temperature along z.
-    \item No \codeword{--continue} option yet. With the crank drive, raising \codeword{N_CYCLES} and rewriting the controlDict (\codeword{-d}) is enough, since the crank tables cover one cycle and repeat. With prescribed motion the motion tables only cover \codeword{N_CYCLES}, so the full setup has to be rerun as well.
-    \item Remeshing is not supported for \codeword{FAN} baffles.
+    \item Motion is along z. Bodies must be in line; side-by-side alpha engines are not supported.
+    \item The mesh-motion methods are \codeword{displacementInterpolation} and the custom crank-driven version. Sample surfaces (\codeword{SMP}) are not available.
+    \item Model a regenerator or heater/cooler core as a porous zone (Section~\ref{sec:porous}). For a supported porous matrix, set two \codeword{SOLID_T} values for a linear start temperature, for example \codeword{SOLID_T = 600 300}. The random-fibre model takes one start temperature.
+    \item There is no \codeword{--continue} option. For crank-driven runs, update \codeword{N_CYCLES} and rewrite the controlDict with \codeword{-d}; the crank table repeats. For prescribed motion, rerun the full setup to extend the motion tables.
+    \item Remeshing does not support \codeword{FAN} baffles.
 \end{itemize}

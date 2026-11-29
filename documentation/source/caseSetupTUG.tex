@@ -1,22 +1,55 @@
 \documentclass[11pt]{article}
-\usepackage[a4paper, total={6in, 9in}]{geometry}
+\usepackage[a4paper, left=22mm, right=22mm, top=22mm, bottom=22mm]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage{tgadventor}
-\usepackage{hyperref}
 \renewcommand*\familydefault{\sfdefault} %% Only if the base font of the document is to be sans serif
 \usepackage{titling}
 \usepackage{appendix}
 \usepackage{graphicx}
 \usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{microtype}
 \usepackage{float}
 \usepackage{booktabs}
 \usepackage{lscape}
-
-
 \usepackage{xcolor}
-
 \usepackage{listings}
-\lstset{tabsize=4,basicstyle=\ttfamily,columns=flexible,emptylines=10000,backgroundcolor = \color{lightgray},breaklines=true}
+\usepackage{xparse}
+\usepackage{hyperref}
+\usepackage{xurl}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\setlength{\emergencystretch}{2em}
+\clubpenalty=10000
+\widowpenalty=10000
+\raggedbottom
+\Urlmuskip=0mu plus 1mu
+
+\setlist{leftmargin=*, nosep}
+\setlist[itemize]{topsep=0.35em, itemsep=0.25em, parsep=0pt}
+\setlist[enumerate]{topsep=0.35em, itemsep=0.25em, parsep=0pt}
+
+\definecolor{sectionBlue}{HTML}{1F4E79}
+\definecolor{codeBlue}{HTML}{1D4F91}
+\titleformat{\section}
+  {\normalfont\Large\bfseries\sffamily\color{sectionBlue}}
+  {\thesection}{0.7em}{}
+\titleformat{\subsection}
+  {\normalfont\large\bfseries\sffamily\color{sectionBlue}}
+  {\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}
+  {\normalfont\normalsize\bfseries\sffamily\color{sectionBlue}}
+  {\thesubsubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.6ex plus 0.6ex minus 0.2ex}{0.8ex plus 0.2ex}
+\titlespacing*{\subsection}{0pt}{1.3ex plus 0.5ex minus 0.2ex}{0.5ex plus 0.2ex}
+\titlespacing*{\subsubsection}{0pt}{1.1ex plus 0.4ex minus 0.2ex}{0.4ex plus 0.2ex}
+
+\lstset{tabsize=4,basicstyle=\small\ttfamily,columns=fullflexible,emptylines=10000,
+        backgroundcolor=\color{gray!8},breaklines=true,breakatwhitespace=false,
+        keepspaces=true,showstringspaces=false,breakindent=1em,
+        postbreak=\mbox{\textcolor{gray}{$\rightarrow$}\space}}
 \lstdefinestyle{bashStyle}{
   language=Bash,
   numbers=none,
@@ -27,11 +60,16 @@
   showstringspaces=false
 }
 \lstset{breaklines=true,
-        basicstyle=\tiny\ttfamily,
+        basicstyle=\small\ttfamily,
         style=bashStyle,
-        backgroundcolor = \color{lightgray},}
-
-
+        backgroundcolor=\color{gray!8},
+        frame=single,
+        rulecolor=\color{gray!35},
+        xleftmargin=0pt,
+        framexleftmargin=6pt,
+        framexrightmargin=6pt,
+        aboveskip=0.8em,
+        belowskip=0.8em}
 % \lstset{literate={'}{\pdfactualsquote}1
 %                  {`}{\pdfactualbtick}1
 %                  {\ \ }{\pdfactualdspace}2
@@ -42,13 +80,9 @@
 %  keywordstyle=\color{blue},backgroundcolor = \color{lightgray},
 %}
 % \usepackage{minted}
-\usepackage{xcolor}
-\usepackage{listings}
-
-\usepackage{xparse}
 
 \NewDocumentCommand{\codeword}{v}{%
-\texttt{\textcolor{blue}{#1}}%
+\begingroup\ttfamily\color{codeBlue}\nolinkurl{#1}\endgroup%
 }
 
 \lstset{language=bash,keywordstyle={\bfseries \color{blue}}}
@@ -56,7 +90,7 @@
 
 \title{caseSetup-v5.0.0-dev Technical User Guide}
 \author{S. Chen}
-\date{Jun 2026}
+\date{Nov 2026}
 
 % Definition of \maketitle
 \makeatletter         

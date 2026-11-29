@@ -452,6 +452,80 @@ def test_post_script_and_chaining(tmp_path, monkeypatch, repo_root):
         writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', None)
 
 
+def test_motion_check_covers_every_remesh_segment(tmp_path, monkeypatch, repo_root):
+    #remeshing: the dry run moves the case mesh over seg01, then every meshes/segNN over its own segment
+    templateLoc = os.path.join(repo_root, 'setupTemplates', 'internal')
+    full = setupCore.getGlobalDefaults(templateLoc)
+    full['GLOBAL_CONTROL']['FREQ'] = ['4.167']
+    case = tmp_path / 'engineRun01'
+    case.mkdir()
+    monkeypatch.chdir(case)
+    motionInfo = {'segments': [(0.0, 16.0), (16.0, 102.0), (102.0, 360.0)]}
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'], motionInfo=motionInfo)
+    motion = (case / 'motionCheckScript').read_text()
+    assert re.search(r'<[A-Z_]+>', motion) is None
+    assert subprocess.run(['bash', '-n', str(case / 'motionCheckScript')]).returncode == 0
+    #seg01 (images) first, then the other meshes, each with its own controlDict, dynamicMeshDict and tables
+    assert motion.index('motion check done') < motion.index('controlDictMotion.$s') < motion.index('every remeshing mesh moved')
+    assert 'cp ../../constant/dynamicMeshDict.$s constant/dynamicMeshDict' in motion
+    assert 'ln -s ../../../constant/tables constant/tables' in motion
+    assert '$RUN checkMesh -parallel -noZero > log.checkMeshMotion' in motion
+    assert "/opt/caseSetup/meshUtilities/motionReport.py' meshes/$s/log.checkMeshMotion --name $s --start $a0 --freq 4.167" in motion
+    #the segment folders are left as the solve loop expects them
+    assert 'mv system/controlDict.solve system/controlDict' in motion and 'exit 1; fi;' in motion
+    #negative cell volumes fail the dry run (a segment, or the case mesh after all segments were checked)
+    assert "if grep -q 'Number of negative volume cells' meshes/$s/log.checkMeshMotion; then failed=" in motion
+    assert motion.index('every remeshing mesh moved') < motion.index('if [ -n "$motionFailed" ]; then')
+    #no remeshing: no segment loop, the case mesh check still fails on negative volumes
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'], motionInfo={})
+    motion = (case / 'motionCheckScript').read_text()
+    assert 'controlDictMotion.$s' not in motion
+    assert "motionFailed='case mesh'" in motion and 'if [ -n "$motionFailed" ]; then' in motion
+    assert subprocess.run(['bash', '-n', str(case / 'motionCheckScript')]).returncode == 0
+
+
+def test_motion_control_dict_per_segment(tmp_path, monkeypatch, repo_root):
+    templateLoc = os.path.join(repo_root, 'setupTemplates', 'internal')
+    full = setupCore.getGlobalDefaults(templateLoc)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'system').mkdir()
+    writeInternal.writeMotionControlDict(templateLoc, full, 4.0, 90.0, 'system/controlDictMotion.seg02')
+    text = (tmp_path / 'system/controlDictMotion.seg02').read_text()
+    #90 deg at 4 Hz, 72 steps and 24 frames per cycle
+    assert re.search(r'^application\s+moveDynamicMesh;', text, re.M)
+    assert re.search(r'^endTime\s+0.0625;', text, re.M) and re.search(r'^deltaT\s+0.00347222222;', text, re.M)
+    assert re.search(r'^writeInterval\s+0.0104166667;', text, re.M) and 'internalFunctionObjects' not in text
+    #remeshing: endTime one step past the segment end, the stop angle ends the run
+    writeInternal.writeMotionControlDict(templateLoc, full, 4.0, 90.0, 'system/controlDictMotion.seg02', True)
+    assert re.search(r'^endTime\s+0.0659722222;', (tmp_path / 'system/controlDictMotion.seg02').read_text(), re.M)
+
+
+def test_motion_report_summary(tmp_path, capsys, monkeypatch, repo_root):
+    monkeypatch.syspath_prepend(os.path.join(repo_root, 'meshUtilities'))
+    import motionReport
+    log = tmp_path / 'log.checkMeshMotion'
+    log.write_text('Time = 0.01\n    Mesh non-orthogonality Max: 60.2 average: 9\n    Max skewness = 3.5 OK.\n\nMesh OK.\n'
+                   'Time = 0.02\n    Mesh non-orthogonality Max: 66.1 average: 9\n'
+                   ' ***Max skewness = 11.5, 485 highly skew faces detected which may impair the quality of the results\n'
+                   ' ***Zero or negative cell volume detected.  Minimum negative volume: -1e-12, Number of negative volume cells: 3\n'
+                   '\nFailed 2 mesh checks.\n')
+    checks = motionReport.readChecks(str(log))
+    assert [c['ok'] for c in checks] == [True, False] and checks[1]['skewFaces'] == 485 and checks[1]['negative'] == 3
+    monkeypatch.setattr('sys.argv', ['motionReport.py', str(log), '--name', 'seg07', '--start', '181', '--freq', '4.167'])
+    motionReport.main()
+    out = capsys.readouterr().out
+    #0.01 / 0.02 s at 4.167 Hz from 181 deg = 196.0 / 211.0 deg
+    assert 'seg07: 2 moved meshes checked (196.0 deg to 211.0 deg), 1 failed | max skewness 11.5 (485 highly skew faces) at 211.0 deg' in out
+    assert 'ERROR at 211.0 deg: 3 negative volume cells' in out
+    #angles from the crank log when given (the crank stands still at a stop angle)
+    crank = tmp_path / 'crank.dat'
+    crank.write_text('# Time theta omega\n0.01 196 26.2\n0.02 200 0\n')
+    monkeypatch.setattr('sys.argv', ['motionReport.py', str(log), '--name', 'seg07', '--start', '181', '--freq', '4.167',
+                                     '--crank', str(crank)])
+    motionReport.main()
+    assert '(196.0 deg to 200.0 deg)' in capsys.readouterr().out
+
+
 def test_post_setup_copied_once(tmp_path, repo_root):
     import internalSetup
     internalSetup.copyPostSetup(repo_root, str(tmp_path))
