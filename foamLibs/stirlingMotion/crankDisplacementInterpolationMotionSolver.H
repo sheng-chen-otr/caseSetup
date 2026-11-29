@@ -22,7 +22,10 @@ and limitations.
 // gives a crank torque F dz/dtheta,
 // the flywheel (inertia, load, friction) is stepped and the zones are moved to the new angle.
 // points between zones are interpolated linearly along the axis (as displacementInterpolation,
-// but zones are matched by name, so the faceZone order in the mesh does not matter)
+// but zones are matched by name, so the faceZone order in the mesh does not matter).
+// zone ranges that overlap along the axis (snapped rims, e.g. a crown just above the cold face at the meshing
+// angle) are cut back to the zone cores (central coreFraction of the face area, default 0.98); zones that still
+// overlap stop the run at the start
 // remeshing: with stopAngle the run ends with a write when the crank reaches that angle (deg, 0-360),
 // the last step lands on it exactly so the next mesh (made at that angle) has the same shape
 
@@ -57,7 +60,8 @@ class crankDisplacementInterpolationMotionSolver
     wordList zoneNames_;
     labelList zoneBody_;
 
-    // point interpolation: breakpoints along the axis (zone -1 = mesh bound)
+    // point interpolation: breakpoints along the axis (zone -1 = mesh bound), share of the face area in a zone core
+    scalar coreFraction_;
     labelList rangeZone_;
     labelList pointRange_;
     scalarField pointWeight_;

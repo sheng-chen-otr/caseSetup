@@ -53,6 +53,14 @@ void Foam::crankDisplacementInterpolationMotionSolver::readCoeffs()
     axis_ = coeffs.getOrDefault<vector>("axis", vector(0, 0, 1));
     axis_.normalise();
 
+    // share of a zone's face area that counts as its flat core (used only where zones overlap)
+    coreFraction_ = coeffs.getOrDefault<scalar>("coreFraction", 0.98);
+    if (coreFraction_ <= 0 || coreFraction_ > 1)
+    {
+        FatalIOErrorInFunction(coeffs)
+            << "coreFraction must be in (0, 1]" << exit(FatalIOError);
+    }
+
     // bodies
     const dictionary& bodiesDict = coeffs.subDict("bodies");
     bodyNames_ = bodiesDict.toc();
@@ -192,10 +200,14 @@ void Foam::crankDisplacementInterpolationMotionSolver::readCoeffs()
 void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
 {
     const faceZoneMesh& fZones = mesh().faceZones();
-    const scalarField coord(points0() & axis_);
+    const pointField& p0 = points0();
+    const scalarField coord(p0 & axis_);
+    const label nZones = zoneNames_.size();
 
-    // two breakpoints per zone (its min and max along the axis)
-    SortableList<scalar> zoneCoord(2*zoneNames_.size());
+    // each zone: full range along the axis (all its points) and core range (the central coreFraction of its face
+    // area, leaving out rim faces snapped onto the side walls), from points0
+    scalarField zoneMin(nZones), zoneMax(nZones), coreMin(nZones), coreMax(nZones);
+    const label nBins = 1000;
     forAll(zoneNames_, zonei)
     {
         const label zoneID = fZones.findZoneID(zoneNames_[zonei]);
@@ -205,39 +217,142 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
                 << "Cannot find zone " << zoneNames_[zonei] << nl
                 << "Valid zones are " << fZones.names() << exit(FatalError);
         }
+        const faceZone& fz = fZones[zoneID];
         scalar minCoord = VGREAT;
         scalar maxCoord = -VGREAT;
-        for (const label pointi : fZones[zoneID]().meshPoints())
+        for (const label pointi : fz().meshPoints())
         {
             minCoord = min(minCoord, coord[pointi]);
             maxCoord = max(maxCoord, coord[pointi]);
         }
-        zoneCoord[2*zonei] = returnReduce(minCoord, minOp<scalar>());
-        zoneCoord[2*zonei + 1] = returnReduce(maxCoord, maxOp<scalar>());
-    }
-    zoneCoord.sort();
-    zoneCoord.first() -= SMALL;
-    zoneCoord.last() += SMALL;
+        reduce(minCoord, minOp<scalar>());
+        reduce(maxCoord, maxOp<scalar>());
+        if (minCoord > maxCoord)
+        {
+            FatalErrorInFunction
+                << "zone " << zoneNames_[zonei] << " has no faces" << exit(FatalError);
+        }
+        zoneMin[zonei] = minCoord;
+        zoneMax[zonei] = maxCoord;
 
-    // add the mesh bounds (zero displacement) outside the outermost zones
+        // face area by face-centre position along the axis, trimmed equally at both ends
+        const scalar width = max(maxCoord - minCoord, SMALL);
+        scalarField hist(nBins, Zero);
+        for (const label facei : fz)
+        {
+            const face& f = mesh().faces()[facei];
+            const label bini = min(max(label(nBins*(((f.centre(p0) & axis_) - minCoord)/width)), 0), nBins - 1);
+            hist[bini] += mag(f.areaNormal(p0));
+        }
+        Pstream::listCombineReduce(hist, plusEqOp<scalar>());
+        const scalar trim = 0.5*(1 - coreFraction_)*sum(hist);
+        label lo = 0;
+        scalar area = hist[lo];
+        while (lo < nBins - 1 && area <= trim)
+        {
+            area += hist[++lo];
+        }
+        label hi = nBins - 1;
+        area = hist[hi];
+        while (hi > lo && area <= trim)
+        {
+            area += hist[--hi];
+        }
+        coreMin[zonei] = minCoord + lo*width/nBins;
+        coreMax[zonei] = min(minCoord + (hi + 1)*width/nBins, maxCoord);
+    }
+
+    // zones in order along the axis (by the middle of their cores)
+    SortableList<scalar> coreMid(scalarField(0.5*(coreMin + coreMax)));
+    const labelList& order = coreMid.indices();
+
+    // ranges used: the full ranges, but where two neighbouring ranges overlap (snapped rims of zones close
+    // together, e.g. a crown just above the cold face at the meshing angle) both are cut back to their cores.
+    // the sorted breakpoints of overlapping ranges interleave: a thin band moves backwards (folds as soon as a
+    // body moves more than the overlap) and points between them follow the wrong body
+    scalarField rangeMin(zoneMin);
+    scalarField rangeMax(zoneMax);
+    boolList trimmed(nZones, false);
+    for (label k = 0; k < nZones - 1; ++k)
+    {
+        const label a = order[k];
+        const label b = order[k + 1];
+        if (rangeMax[a] < rangeMin[b])
+        {
+            continue;
+        }
+        rangeMax[a] = min(rangeMax[a], coreMax[a]);
+        rangeMin[b] = max(rangeMin[b], coreMin[b]);
+        trimmed[a] = trimmed[b] = true;
+        if (rangeMax[a] >= rangeMin[b] && zoneBody_[a] == zoneBody_[b])
+        {
+            // same motion on both sides, a shared breakpoint is fine
+            rangeMax[a] = rangeMin[b] = 0.5*(rangeMax[a] + rangeMin[b]);
+        }
+    }
+
+    // zone table, then the order check (each range in order, a gap between zones that move differently)
+    Info<< "crankDisplacementInterpolation: zones along the axis (m, from points0)" << nl;
+    forAll(order, k)
+    {
+        const label zonei = order[k];
+        Info<< "    " << zoneNames_[zonei] << " ("
+            << (zoneBody_[zonei] == -1 ? word("anchor") : bodyNames_[zoneBody_[zonei]]) << "): "
+            << zoneMin[zonei] << " to " << zoneMax[zonei];
+        if (trimmed[zonei])
+        {
+            Info<< ", overlaps a neighbour, core used: " << rangeMin[zonei] << " to " << rangeMax[zonei];
+        }
+        Info<< nl;
+    }
+    for (label k = 0; k < nZones; ++k)
+    {
+        const label a = order[k];
+        bool ok = (rangeMin[a] <= rangeMax[a]);
+        if (k > 0)
+        {
+            const label prev = order[k - 1];
+            ok = ok
+              && (zoneBody_[prev] == zoneBody_[a] ? rangeMax[prev] <= rangeMin[a] : rangeMax[prev] < rangeMin[a]);
+        }
+        if (!ok)
+        {
+            FatalErrorInFunction
+                << "zone " << zoneNames_[a] << " overlaps its neighbour along the axis even in the core of its"
+                << " faces (zones out of order, or too close at the meshing angle): see the zone table above"
+                << exit(FatalError);
+        }
+    }
+
+    // breakpoints: each zone's range in order, plus the mesh bounds (zero displacement) outside the outermost zones
     const scalar minMesh = gMin(coord) - SMALL;
     const scalar maxMesh = gMax(coord) + SMALL;
-    DynamicList<scalar> rangeCoord(zoneCoord.size() + 2);
-    DynamicList<label> rangeZone(zoneCoord.size() + 2);
-    if (minMesh < zoneCoord.first())
+    DynamicList<scalar> rangeCoord(2*nZones + 2);
+    DynamicList<label> rangeZone(2*nZones + 2);
+    if (minMesh < rangeMin[order.first()] - SMALL)
     {
         rangeCoord.append(minMesh);
         rangeZone.append(-1);
     }
-    forAll(zoneCoord, i)
+    forAll(order, k)
     {
-        rangeCoord.append(zoneCoord[i]);
-        rangeZone.append(zoneCoord.indices()[i]/2);
+        rangeCoord.append(rangeMin[order[k]]);
+        rangeZone.append(order[k]);
+        rangeCoord.append(rangeMax[order[k]]);
+        rangeZone.append(order[k]);
     }
-    if (maxMesh > zoneCoord.last())
+    if (rangeCoord.size() == 2*nZones)
+    {
+        rangeCoord.first() -= SMALL;
+    }
+    if (maxMesh > rangeMax[order.last()] + SMALL)
     {
         rangeCoord.append(maxMesh);
         rangeZone.append(-1);
+    }
+    else
+    {
+        rangeCoord.last() += SMALL;
     }
     rangeZone_.transfer(rangeZone);
 
