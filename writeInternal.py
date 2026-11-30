@@ -374,11 +374,49 @@ thicknessModels = {('FIRST', 'TOTAL'): 'firstAndOverall', ('EXPANSION', 'FIRST')
 sizeModes = ('relative', 'absolute', 'mixed')
 
 
+gapModes = ('inside', 'outside', 'mixed')
+gapRefinementMethods = ('distance', 'snappy', 'none')
+
+
+def getGapRefinement(fullCaseSetupDict):
+    #gap refinement strategy: distance (GAP_PIDS/GAP_CELLS distance STL), snappy (native refinementSurfaces gapLevel), or none
+    ref = fullCaseSetupDict.get('GLOBAL_REFINEMENT', {})
+    method = ref.get('GAP_REFINEMENT', ['distance'])[0].strip().lower() or 'distance'
+    if method not in gapRefinementMethods:
+        sys.exit('ERROR! GLOBAL_REFINEMENT GAP_REFINEMENT must be one of %s!' % (' | '.join(gapRefinementMethods)))
+    return method
+
+
+def parseGapLevel(tokens, where, allowNone=False):
+    #native snappyHexMesh gapLevel: nCells startLevel maxLevel (3 integers), or 'none' when allowNone=True
+    vals = [t.strip() for t in tokens if t.strip() != '']
+    if not vals:
+        return None
+    if allowNone and len(vals) == 1 and vals[0].lower() == 'none':
+        return 'none'
+    if len(vals) != 3 or not all(v.isdigit() for v in vals):
+        sys.exit('ERROR! %s takes 3 integers (nCells startLevel maxLevel)%s, got %s!'
+                 % (where, ' or none' if allowNone else '', ' '.join(vals)))
+    nCells, startLvl, maxLvl = (int(v) for v in vals)
+    if nCells < 1 or maxLvl < startLvl:
+        sys.exit('ERROR! %s needs nCells >= 1 and maxLevel >= startLevel (got %s)!' % (where, ' '.join(vals)))
+    return (nCells, startLvl, maxLvl)
+
+
+def parseGapMode(tokens, where, default=None):
+    vals = [t.strip().lower() for t in tokens if t.strip() != '']
+    if not vals:
+        return default
+    if len(vals) != 1 or vals[0] not in gapModes:
+        sys.exit('ERROR! %s must be one of %s (got %s)!' % (where, ' | '.join(gapModes), ' '.join(vals)))
+    return vals[0]
+
+
 def parseMeshGroupLine(tokens, where):
-    #<group> = PIDS kw1 kw2 .. [LEVEL a [b]] [EDGE_LEVEL n] [LAYERS n|auto|0|-1] [SIZES relative|absolute|mixed]
-    #          [FIRST x] [FINAL x] [TOTAL x] [EXPANSION r] [MIN x]
+    #<group> = PIDS kw1 kw2 .. [LEVEL a [b]] [EDGE_LEVEL n] [GAP_LEVEL nCells start max] [GAP_MODE inside|outside|mixed]
+    #          [LAYERS n|auto|0|-1] [SIZES relative|absolute|mixed] [FIRST x] [FINAL x] [TOTAL x] [EXPANSION r] [MIN x]
     tokens = [t for t in tokens if t != '']
-    parts = dict((key, []) for key in ('PIDS', 'LEVEL', 'EDGE_LEVEL', 'LAYERS', 'SIZES', 'MIN') + layerSizeKeys)
+    parts = dict((key, []) for key in ('PIDS', 'LEVEL', 'EDGE_LEVEL', 'GAP_LEVEL', 'GAP_MODE', 'LAYERS', 'SIZES', 'MIN') + layerSizeKeys)
     current = None
     for token in tokens:
         if token in parts:
@@ -389,8 +427,8 @@ def parseMeshGroupLine(tokens, where):
             parts[current].append(token)
     if len(parts['PIDS']) == 0:
         sys.exit('ERROR! %s has no PIDS keywords!' % (where))
-    group = {'keywords': parts['PIDS'], 'level': None, 'edgeLevel': None, 'layers': None, 'mode': None, 'sizes': {},
-             'min': None}
+    group = {'keywords': parts['PIDS'], 'level': None, 'edgeLevel': None, 'gapLevel': None, 'gapMode': None,
+             'layers': None, 'mode': None, 'sizes': {}, 'min': None}
     if parts['LEVEL']:
         if len(parts['LEVEL']) > 2 or not all(v.isdigit() for v in parts['LEVEL']):
             sys.exit('ERROR! %s: LEVEL takes one or two refinement levels (min max), got %s!' % (where, parts['LEVEL']))
@@ -402,6 +440,12 @@ def parseMeshGroupLine(tokens, where):
         if len(parts['EDGE_LEVEL']) != 1 or not parts['EDGE_LEVEL'][0].isdigit():
             sys.exit('ERROR! %s: EDGE_LEVEL takes one refinement level, got %s!' % (where, parts['EDGE_LEVEL']))
         group['edgeLevel'] = int(parts['EDGE_LEVEL'][0])
+    if parts['GAP_LEVEL']:
+        group['gapLevel'] = parseGapLevel(parts['GAP_LEVEL'], '%s GAP_LEVEL' % (where))
+    if parts['GAP_MODE']:
+        group['gapMode'] = parseGapMode(parts['GAP_MODE'], '%s GAP_MODE' % (where))
+        if group['gapLevel'] is None:
+            sys.exit('ERROR! %s: GAP_MODE needs GAP_LEVEL!' % (where))
     if parts['LAYERS']:
         value = parts['LAYERS'][0]
         if len(parts['LAYERS']) != 1 or not (value == 'auto' or value.isdigit() or value == '-1'):
@@ -422,8 +466,8 @@ def parseMeshGroupLine(tokens, where):
             sys.exit('ERROR! %s: SIZES must be one of %s!' % (where, ' | '.join(sizeModes)))
         group['mode'] = parts['SIZES'][0]
     given = group['sizes'] or group['mode'] or group['min']
-    if group['level'] is None and group['edgeLevel'] is None and group['layers'] is None:
-        sys.exit('ERROR! %s sets nothing: give LEVEL, EDGE_LEVEL and/or LAYERS!' % (where))
+    if group['level'] is None and group['edgeLevel'] is None and group['gapLevel'] is None and group['layers'] is None:
+        sys.exit('ERROR! %s sets nothing: give LEVEL, EDGE_LEVEL, GAP_LEVEL and/or LAYERS!' % (where))
     if given and group['layers'] is None:
         sys.exit('ERROR! %s: SIZES / FIRST / FINAL / TOTAL / EXPANSION / MIN need LAYERS!' % (where))
     if given and group['layers'] in (0, -1):
@@ -832,14 +876,42 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
             surfaceArray.append('        %s { level (%s %s); faceZone %s; cellZone %s; cellZoneInside inside; }'
                                 % (geomName, level, level, geomName, geomName))
             continue
-        #per-region levels: MESH_GROUPS LEVEL by exact PID (an exact key wins over the regex keys), then by PID name
+        #per-region levels: MESH_GROUPS LEVEL (and optional snappy GAP_LEVEL/GAP_MODE) by exact PID, then by PID name
         #keyword (regex) from system/snappyRefinementDict
-        #   regionLevels=''.join('%s { mode inside; levels ((1E15 %s));}')  #GEOM_NAME {mode inside; levels ((1E15 REF_LEVEL));}\n'
         if not geomName.startswith('REF-'):
-            regionLevels = ''.join('%s { level (%d %d); } ' % ((pid,) + group['level'])
-                                for group in meshGroups.get(geomName, []) if group['level'] for pid in group['pids'])
-            surfaceArray.append('        %s { level (%s %s); patchInfo { type wall; } regions { %s#include "snappyRefinementDict" } }'
-                                % (geomName, level, level, regionLevels))
+            gapMethod = getGapRefinement(fullCaseSetupDict)
+            surfGapStr = ''
+            regionEntries = []
+            if gapMethod == 'snappy':
+                globalGapLevel = parseGapLevel(refinement.get('GAP_LEVEL', ['']), 'GLOBAL_REFINEMENT GAP_LEVEL', allowNone=True)
+                globalGapMode = parseGapMode(refinement.get('GAP_MODE', ['inside']), 'GLOBAL_REFINEMENT GAP_MODE', default='inside')
+                partSetup = fullCaseSetupDict.get(geomName, {})
+                partGapLevel = parseGapLevel(partSetup.get('GAP_LEVEL', ['']), '[%s] GAP_LEVEL' % (geomName), allowNone=True)
+                surfGapMode = parseGapMode(partSetup.get('GAP_MODE', ['']), '[%s] GAP_MODE' % (geomName), default=globalGapMode)
+                if partGapLevel == 'none':
+                    surfGapLevel = None
+                elif partGapLevel is not None:
+                    surfGapLevel = partGapLevel
+                else:
+                    surfGapLevel = None if globalGapLevel == 'none' else globalGapLevel
+                if surfGapLevel is not None:
+                    surfGapStr = 'gapLevel (%d %d %d); gapMode %s; ' % (surfGapLevel + (surfGapMode,))
+                for group in meshGroups.get(geomName, []):
+                    if not group.get('level') and not group.get('gapLevel'):
+                        continue
+                    lvl = group['level'] if group.get('level') else (int(level), int(level))
+                    gStr = (' gapLevel (%d %d %d); gapMode %s;' % (group['gapLevel'] + (group.get('gapMode') or surfGapMode,))
+                            if group.get('gapLevel') else '')
+                    for pid in group['pids']:
+                        regionEntries.append('%s { level (%d %d);%s } ' % (pid, lvl[0], lvl[1], gStr))
+            else:
+                for group in meshGroups.get(geomName, []):
+                    if group.get('level'):
+                        for pid in group['pids']:
+                            regionEntries.append('%s { level (%d %d); } ' % ((pid,) + group['level']))
+            regionLevels = ''.join(regionEntries)
+            surfaceArray.append('        %s { level (%s %s); %spatchInfo { type wall; } regions { %s#include "snappyRefinementDict" } }'
+                                % (geomName, level, level, surfGapStr, regionLevels))
             nLayers = int(geomDict[geom]['layers'])
             layerArray.append('        "%s_.*" { nSurfaceLayers %s; expansionRatio %s;}'
                             % (geomName, nLayers if nLayers > 0 else zeroLayers, geomDict[geom]['expansion']))
@@ -3146,30 +3218,31 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
         print('\t\t%s moves with %s: shifted %+.4g m to the start angle' % (geomName, owner,
                                                                            float(bodyNames[owner].shift(startAngle))))
 
-    #gap refinement around the GAP_PIDS of each body
-    wallGap = []
-    for geomName in geomFiles:
-        if geomName.startswith('WALL'):
-            keywords = [k for k in fullCaseSetupDict[geomName].get('GAP_PIDS', ['']) if k != '']
-            for pid in matchPids(keywords, pidDict[geomName], '[%s] GAP_PIDS' % (geomName)):
-                wallGap.append(tris[geomName][pid])
+    #gap refinement around the GAP_PIDS of each body (only when GAP_REFINEMENT = distance)
     gapRefs = []
-    for body, section in zip(bodies, moveSections):
-        setup = fullCaseSetupDict[section]
-        keywords = [k for k in setup.get('GAP_PIDS', ['']) if k != '']
-        if len(keywords) == 0:
-            continue
-        if len(wallGap) == 0:
-            sys.exit('ERROR! [%s] GAP_PIDS set but no WALL section has GAP_PIDS (the wall side of the gap)' % (section))
-        dz = float(body.shift(startAngle))
-        baseGap = {pid: tris[body.source][pid] for pid in matchPids(keywords, pidDict[body.source], '[%s] GAP_PIDS' % (section))}
-        gap = motionUtilities.gapWidth(np.vstack(list(baseGap.values())) + np.array([0.0, 0.0, dz]), np.vstack(wallGap))
-        gapCells = float(setup['GAP_CELLS'][0])
-        level, distance, cell = motionUtilities.gapRefinement(gap, baseCell, gapCells)
-        print('\t\t%s gap %.4g m: refinement level %d (cell %.4g m, %.1f cells across) within %.4g m'
-              % (body.name, gap, level, cell, gap/cell, distance))
-        gapRefs.append({'name': 'GAPREF-%s' % (body.name), 'file': 'GAPREF-%s.stl' % (body.name),
-                        'distance': distance, 'level': level, 'baseTris': baseGap, 'body': body})
+    if getGapRefinement(fullCaseSetupDict) == 'distance':
+        wallGap = []
+        for geomName in geomFiles:
+            if geomName.startswith('WALL'):
+                keywords = [k for k in fullCaseSetupDict[geomName].get('GAP_PIDS', ['']) if k != '']
+                for pid in matchPids(keywords, pidDict[geomName], '[%s] GAP_PIDS' % (geomName)):
+                    wallGap.append(tris[geomName][pid])
+        for body, section in zip(bodies, moveSections):
+            setup = fullCaseSetupDict[section]
+            keywords = [k for k in setup.get('GAP_PIDS', ['']) if k != '']
+            if len(keywords) == 0:
+                continue
+            if len(wallGap) == 0:
+                sys.exit('ERROR! [%s] GAP_PIDS set but no WALL section has GAP_PIDS (the wall side of the gap)' % (section))
+            dz = float(body.shift(startAngle))
+            baseGap = {pid: tris[body.source][pid] for pid in matchPids(keywords, pidDict[body.source], '[%s] GAP_PIDS' % (section))}
+            gap = motionUtilities.gapWidth(np.vstack(list(baseGap.values())) + np.array([0.0, 0.0, dz]), np.vstack(wallGap))
+            gapCells = float(setup['GAP_CELLS'][0])
+            level, distance, cell = motionUtilities.gapRefinement(gap, baseCell, gapCells)
+            print('\t\t%s gap %.4g m: refinement level %d (cell %.4g m, %.1f cells across) within %.4g m'
+                  % (body.name, gap, level, cell, gap/cell, distance))
+            gapRefs.append({'name': 'GAPREF-%s' % (body.name), 'file': 'GAPREF-%s.stl' % (body.name),
+                            'distance': distance, 'level': level, 'baseTris': baseGap, 'body': body})
 
     scales = dict((geomName, float(geomDict[geom]['scale'])) for geomName, geom in geomFiles.items())
     return {'zones': order, 'bodies': bodies, 'startAngle': startAngle, 'step': step, 'freq': freq,

@@ -1822,3 +1822,55 @@ def test_pimple_residual_control(tmp_path, monkeypatch, repo_root):
     full['GLOBAL_SIM_CONTROL']['OUTER_TOL_P'] = ['']
     full['GLOBAL_SIM_CONTROL']['OUTER_TOL'] = ['']
     assert writeInternal.outerResidualControl(full) == []
+
+
+def test_snappy_gap_level_parsing_and_writing(tmp_path, monkeypatch, repo_root):
+    #parsing helpers
+    assert writeInternal.getGapRefinement({}) == 'distance'
+    assert writeInternal.getGapRefinement({'GLOBAL_REFINEMENT': {'GAP_REFINEMENT': ['snappy']}}) == 'snappy'
+    assert writeInternal.getGapRefinement({'GLOBAL_REFINEMENT': {'GAP_REFINEMENT': ['none']}}) == 'none'
+    with pytest.raises(SystemExit, match='GAP_REFINEMENT'):
+        writeInternal.getGapRefinement({'GLOBAL_REFINEMENT': {'GAP_REFINEMENT': ['invalid']}})
+    assert writeInternal.parseGapLevel(['4', '1', '3'], 'test') == (4, 1, 3)
+    assert writeInternal.parseGapLevel(['none'], 'test', allowNone=True) == 'none'
+    with pytest.raises(SystemExit, match='3 integers'):
+        writeInternal.parseGapLevel(['4', '1'], 'test')
+    with pytest.raises(SystemExit, match='maxLevel >= startLevel'):
+        writeInternal.parseGapLevel(['4', '3', '2'], 'test')
+    g = writeInternal.parseMeshGroupLine('PIDS crown GAP_LEVEL 4 1 3 GAP_MODE mixed'.split(), 'g')
+    assert g['gapLevel'] == (4, 1, 3) and g['gapMode'] == 'mixed'
+    with pytest.raises(SystemExit, match='GAP_MODE needs GAP_LEVEL'):
+        writeInternal.parseMeshGroupLine('PIDS crown LEVEL 2 GAP_MODE inside'.split(), 'g')
+
+    #writeSnappyInternal: global, per-part override, per-part none, and per-PID MESH_GROUPS gapLevel
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    full['GLOBAL_REFINEMENT']['LOC_IN_MESH'] = ['0.0013', '0.0013', '0.0013']
+    full['GLOBAL_REFINEMENT']['GAP_REFINEMENT'] = ['snappy']
+    full['GLOBAL_REFINEMENT']['GAP_LEVEL'] = ['4', '1', '3']
+    full['GLOBAL_REFINEMENT']['GAP_MODE'] = ['inside']
+    geomDict = {
+        'WALL-ch.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'MOVE-d.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+    }
+    full['WALL-ch'] = {'GAP_PIDS': [''], 'GAP_LEVEL': [''], 'GAP_MODE': ['']}
+    full['MOVE-d'] = {'GAP_PIDS': [''], 'GAP_LEVEL': ['6', '2', '4'], 'GAP_MODE': ['mixed']}
+    meshGroups = {
+        'WALL-ch': [{'name': 'crown', 'pids': ['piston'], 'level': (2, 2), 'edgeLevel': None,
+                     'gapLevel': (5, 1, 4), 'gapMode': 'outside', 'entry': None, 'stack': None}],
+        'MOVE-d': [],
+    }
+    monkeypatch.chdir(tmp_path)
+    writeInternal.writeSnappyInternal(templateLoc, geomDict, full, None, meshGroups)
+    text = (tmp_path / 'system/snappyHexMeshDict').read_text()
+    assert 'WALL-ch { level (1 1); gapLevel (4 1 3); gapMode inside; patchInfo { type wall; }' in text
+    assert 'piston { level (2 2); gapLevel (5 1 4); gapMode outside; }' in text
+    assert 'MOVE-d { level (1 1); gapLevel (6 2 4); gapMode mixed; patchInfo { type wall; }' in text
+    #per-part GAP_LEVEL = none disables global gapLevel on that part
+    full['MOVE-d']['GAP_LEVEL'] = ['none']
+    writeInternal.writeSnappyInternal(templateLoc, geomDict, full, None, meshGroups)
+    text2 = (tmp_path / 'system/snappyHexMeshDict').read_text()
+    assert 'MOVE-d { level (1 1); patchInfo { type wall; }' in text2
+    #GAP_REFINEMENT = distance omits native gapLevel from refinementSurfaces
+    full['GLOBAL_REFINEMENT']['GAP_REFINEMENT'] = ['distance']
+    writeInternal.writeSnappyInternal(templateLoc, geomDict, full, None, meshGroups)
+    assert 'gapLevel' not in (tmp_path / 'system/snappyHexMeshDict').read_text()

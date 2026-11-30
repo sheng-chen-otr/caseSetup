@@ -56,7 +56,7 @@ snapControls
     nFeatureSnapIter 10;
     implicitFeatureSnap <IMPLICIT_SNAP>;
     explicitFeatureSnap <EXPLICIT_SNAP>;
-    multiRegionFeatureSnap false;
+    multiRegionFeatureSnap true;
 }
 
 addLayersControls
@@ -81,7 +81,7 @@ addLayersControls
     maxThicknessToMedialRatio 0.3;
     minMedialAxisAngle 90;
     nBufferCellsNoExtrude 0;
-    nLayerIter 50;
+    nLayerIter 200;
 }
 
 meshQualityControls
@@ -91,6 +91,11 @@ meshQualityControls
     maxBoundarySkewness 3.5;
     nSmoothScale 4;
     errorReduction 0.75;
+    minVol               8e-12;   // Must be > 0 to block collapsed/inverted cells
+    minTetQuality        1e-15;   // CRITICAL: must be strictly > 0 to prevent pyramid errors
+    minArea              -1;
+    minTwist             0.02;    // Prevents severely warped/folded faces
+
 }
 
 mergeTolerance 1e-6;
