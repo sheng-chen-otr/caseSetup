@@ -229,3 +229,71 @@ def test_unfinished_write_step_set_aside(tmp_path, repo_root, monkeypatch, capsy
     for k in range(2):
         assert sorted(os.listdir(tmp_path / ('processor%d' % k))) == ['0', '0.002', '0.003.incomplete']
     assert 'time 0.003 had no fields' in capsys.readouterr().err
+
+
+def test_midpoint_mesh_angle_and_segments():
+    #midpoint meshing chooses the optimal mid-stroke angle (~sqrt of startpoint deformation)
+    zones = _engine()
+    segStart = mu.remeshAngles(zones, 30.0, 1.0, 2.0, anchor='startpoint')
+    segMid = mu.remeshAngles(zones, 30.0, 1.0, 2.0, anchor='midpoint')
+    assert len(segMid) < len(segStart)
+    assert segMid[0][0] == 30.0 and segMid[-1][1] == 390.0
+    for a0, a1 in segMid:
+        mAngle = mu.segmentMeshAngle(zones, a0, a1, 1.0, anchor='midpoint')
+        assert a0 <= mAngle <= a1
+        rMid = mu.segmentRatio(zones, a0, a1, 1.0, meshAngle=mAngle)[0]
+        rStart = mu.segmentRatio(zones, a0, a1, 1.0, meshAngle=a0)[0]
+        assert rMid <= 2.0 + 1e-12
+        assert rMid <= rStart + 1e-12
+    assert mu.segmentMeshAngle(zones, 30.0, 60.0, 1.0, anchor='startpoint') == 30.0
+
+
+def test_remesh_anchor_validation():
+    assert writeInternal.getRemeshAnchor({'MESH_MOTION': {}}) == 'startpoint'
+    assert writeInternal.getRemeshAnchor({'MESH_MOTION': {'REMESH_ANCHOR': ['startpoint']}}) == 'startpoint'
+    assert writeInternal.getRemeshAnchor({'MESH_MOTION': {'REMESH_ANCHOR': ['midpoint']}}) == 'midpoint'
+    with pytest.raises(SystemExit, match='REMESH_ANCHOR'):
+        writeInternal.getRemeshAnchor({'MESH_MOTION': {'REMESH_ANCHOR': ['endpoint']}})
+
+
+def test_predeform_prep_apply_and_graft_preserves_points0(tmp_path, repo_root, monkeypatch):
+    rr = _remeshRun(repo_root)
+    _fakeCase(tmp_path)
+    #4-column remeshSegments (midpoint format) is accepted by readSegments
+    (tmp_path / 'system' / 'remeshSegments').write_text('#midpoint\nseg01 88 99 93\nseg02 99 88 270\n')
+    assert rr.readSegments(str(tmp_path)) == [('seg01', 88.0, 99.0), ('seg02', 99.0, 88.0)]
+    monkeypatch.chdir(tmp_path)
+    #predeform-prep saves points0 at the meshing angle and stages 0/pointDisplacement
+    segDir = tmp_path / 'meshes' / 'seg02'
+    (segDir / 'system').mkdir(parents=True, exist_ok=True)
+    (segDir / 'system' / 'pointDisplacement').write_text('pd')
+    rr.predeformPrep(str(segDir))
+    for k in range(2):
+        pm = segDir / ('processor%d' % k) / 'constant' / 'polyMesh'
+        assert 'points0;' in (pm / 'points0').read_text()
+        assert (segDir / ('processor%d' % k) / '0' / 'pointDisplacement').read_text() == 'pd'
+        #simulate 1-step moveDynamicMesh writing moved points at t = 1e-12 and 2e-12
+        for mt in ('1e-12', '2e-12'):
+            moved = segDir / ('processor%d' % k) / mt / 'polyMesh'
+            moved.mkdir(parents=True)
+            (moved / 'points').write_text('FoamFile { object points; }\n(moved-to-start)\n')
+    rr.predeformApply(str(segDir))
+    for k in range(2):
+        pm = segDir / ('processor%d' % k) / 'constant' / 'polyMesh'
+        assert '(moved-to-start)' in (pm / 'points').read_text()
+        assert 'points0;' in (pm / 'points0').read_text()
+        assert '(moved-to-start)' not in (pm / 'points0').read_text()
+        assert not (segDir / ('processor%d' % k) / '1e-12').exists()
+        assert not (segDir / ('processor%d' % k) / '2e-12').exists()
+    #grafting seg02 must keep its midpoint points0 rather than overwriting it with moved points
+    _writeTime(tmp_path, '0.002', '99.0')
+    for k in range(2):
+        mapped = segDir / ('processor%d' % k) / '0.002'
+        mapped.mkdir(parents=True)
+        (mapped / 'p').write_text('mapped-p')
+    rr.graft('seg02', '0.002')
+    for k in range(2):
+        pm = tmp_path / ('processor%d' % k) / '0.002' / 'polyMesh'
+        assert '(moved-to-start)' in (pm / 'points').read_text()
+        assert 'points0;' in (pm / 'points0').read_text()
+        assert '(moved-to-start)' not in (pm / 'points0').read_text()

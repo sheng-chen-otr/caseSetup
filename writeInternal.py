@@ -2808,6 +2808,15 @@ def getRemesh(fullCaseSetupDict):
     return limit
 
 
+def getRemeshAnchor(fullCaseSetupDict):
+    #where each remeshing segment mesh is generated: startpoint (segment start angle) or midpoint (optimal mid-stroke angle)
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    anchor = meshMotion.get('REMESH_ANCHOR', ['startpoint'])[0].strip().lower() or 'startpoint'
+    if anchor not in ('startpoint', 'midpoint'):
+        sys.exit('ERROR! MESH_MOTION REMESH_ANCHOR must be startpoint or midpoint!')
+    return anchor
+
+
 def getCrank(fullCaseSetupDict):
     #crank drive settings, None for prescribed motion
     meshMotion = fullCaseSetupDict['MESH_MOTION']
@@ -2995,21 +3004,25 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
     #remeshing: a new mesh wherever a gap has been squashed or stretched REMESH_DEFORMATION times since the last one
     segments = None
     remesh = getRemesh(fullCaseSetupDict)
+    remeshAnchor = getRemeshAnchor(fullCaseSetupDict)
+    meshAngles = [startAngle]
     if remesh is not None:
-        segments = motionUtilities.remeshAngles(zones, startAngle, step, remesh)
+        segments = motionUtilities.remeshAngles(zones, startAngle, step, remesh, anchor=remeshAnchor)
         if len(segments) == 1:
             print('\t\tremeshing: squash/stretch stays below REMESH_DEFORMATION %g over the cycle, one mesh' % (remesh))
             segments = None
         else:
             if any(geomName.startswith('FAN') for geomName in geomFiles):
                 sys.exit('ERROR! Remeshing with FAN baffles is not supported yet (the baffles are made on the case mesh only)')
-            print('\t\tremeshing: %d meshes per cycle (REMESH_DEFORMATION %g), each made at its start angle:'
-                  % (len(segments), remesh))
-            for name, (a0, a1) in zip(segmentNames(segments), segments):
-                worst = motionUtilities.segmentRatio(zones, a0, a1, step)
-                print('\t\t\t%s  %5.1f to %5.1f deg  worst squash/stretch %.2fx (%s - %s)'
-                      % (name, np.mod(a0, 360.0), np.mod(a1, 360.0), worst[0], worst[1][0] if worst[1] else '-',
-                         worst[1][1] if worst[1] else '-'))
+            meshAngles = [motionUtilities.segmentMeshAngle(zones, a0, a1, step, remeshAnchor) for a0, a1 in segments]
+            print('\t\tremeshing: %d meshes per cycle (REMESH_DEFORMATION %g, REMESH_ANCHOR %s):'
+                  % (len(segments), remesh, remeshAnchor))
+            for name, (a0, a1), mAngle in zip(segmentNames(segments), segments, meshAngles):
+                worst = motionUtilities.segmentRatio(zones, a0, a1, step, meshAngle=mAngle)
+                meshStr = '  meshed at %5.1f deg' % (np.mod(mAngle, 360.0)) if remeshAnchor == 'midpoint' else ''
+                print('\t\t\t%s  %5.1f to %5.1f deg%s  worst squash/stretch %.2fx (%s - %s)'
+                      % (name, np.mod(a0, 360.0), np.mod(a1, 360.0), meshStr, worst[0],
+                         worst[1][0] if worst[1] else '-', worst[1][1] if worst[1] else '-'))
             #fixed time step: OpenFOAM restarts with the controlDict deltaT (uniform/time is only read when adjustable)
             if getTimeStep(fullCaseSetupDict)[3] == 'no':
                 print('\t\tNOTE: fixed time step, every segment restarts at the full MAX_DT (REMESH_DT is not used). '
@@ -3022,7 +3035,6 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
         print('\t\tWARNING: cells are squashed/stretched %.0fx over the cycle: runs can diverge where the gap is '
               'smallest; use START_ANGLE auto (meshes at the geometric mean gap), REMESH auto or a larger TDC_CLEARANCE'
               % (ratio))
-    meshAngles = [startAngle] + ([a0 for a0, a1 in segments[1:]] if segments else [])
     print('\t\tzones in z order at the start angle:')
     order = motionUtilities.sortedZones(zones, step)
     for zone in order:
@@ -3068,7 +3080,7 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
         return baseCell/2**(levels[max(geomName, key=len)] if geomName else 0)
     meshSetups = []
     for k, angle in enumerate(meshAngles):
-        point = list(loc) if k == 0 else motionUtilities.locationAt(loc, zones, startAngle, angle, step)
+        point = list(loc) if abs(angle - startAngle) < 1e-9 else motionUtilities.locationAt(loc, zones, startAngle, angle, step)
         bands = motionUtilities.gapBands(zones, angle, step, cellOf, gapCellsZ)
         for lower, upper, zLo, zHi, splits, before, after in bands:
             print('\t\t%.1f deg: %s - %s gap %.4g m, %.1f cells across -> %d z splits, %.1f cells'
@@ -3163,7 +3175,8 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
     return {'zones': order, 'bodies': bodies, 'startAngle': startAngle, 'step': step, 'freq': freq,
             'nCycles': nCycles, 'movingPids': movingPids, 'gapRefs': gapRefs, 'geomFiles': geomFiles,
             'scales': scales, 'porOwners': porOwners, 'porPids': dict((g, list(pidDict[g])) for g in porOwners),
-            'porDeform': porDeform, 'segments': segments, 'meshSetups': meshSetups}
+            'porDeform': porDeform, 'segments': segments, 'remeshAnchor': remeshAnchor,
+            'meshAngle': meshAngles[0], 'meshAngles': meshAngles, 'meshSetups': meshSetups}
 
 
 def motionShifts(motionInfo, angle):
@@ -3180,9 +3193,9 @@ def motionShifts(motionInfo, angle):
 
 
 def writeMotionGeometry(motionInfo, mshDir, angle=None, triDir=os.path.join('constant', 'triSurface'), verbose=True):
-    #moved bodies at a crank angle (default the start angle): shifted copies in triDir (never write through a
+    #moved bodies at a crank angle (default the meshing angle): shifted copies in triDir (never write through a
     #symlink), gap STLs. returns the files written
-    angle = motionInfo['startAngle'] if angle is None else angle
+    angle = motionInfo.get('meshAngle', motionInfo['startAngle']) if angle is None else angle
     os.makedirs(triDir, exist_ok=True)
     written = []
     for geomName, pidShift in motionShifts(motionInfo, angle).items():
@@ -3236,12 +3249,20 @@ def writeRemeshMeshes(motionInfo, mshDir):
         return
     print('\n\tWriting the remeshing meshes...')
     names = segmentNames(segments)
+    remeshAnchor = motionInfo.get('remeshAnchor', 'startpoint')
+    meshAngles = motionInfo.get('meshAngles', [a0 for a0, a1 in segments])
     os.makedirs('system', exist_ok=True)
     with open(listFile, 'w', newline='\n') as f:
-        f.write('#remeshing (written by internalSetup): mesh, start and end crank angle (deg, mod 360), each mesh is '
-                'made at its start angle\n')
-        for name, (a0, a1) in zip(names, segments):
-            f.write('%s %.9g %.9g\n' % (name, np.mod(a0, 360.0), np.mod(a1, 360.0)))
+        if remeshAnchor == 'midpoint':
+            f.write('#remeshing (written by internalSetup): mesh, start, end and meshing crank angle (deg, mod 360), '
+                    'each mesh is made at its midpoint angle and pre-deformed to its start angle\n')
+            for name, (a0, a1), mAngle in zip(names, segments, meshAngles):
+                f.write('%s %.9g %.9g %.9g\n' % (name, np.mod(a0, 360.0), np.mod(a1, 360.0), np.mod(mAngle, 360.0)))
+        else:
+            f.write('#remeshing (written by internalSetup): mesh, start and end crank angle (deg, mod 360), each mesh is '
+                    'made at its start angle\n')
+            for name, (a0, a1) in zip(names, segments):
+                f.write('%s %.9g %.9g\n' % (name, np.mod(a0, 360.0), np.mod(a1, 360.0)))
     #meshes of an earlier setup with more segments
     if os.path.isdir('meshes'):
         for old in sorted(os.listdir('meshes')):
@@ -3249,17 +3270,17 @@ def writeRemeshMeshes(motionInfo, mshDir):
                 shutil.rmtree(os.path.join('meshes', old))
                 print('\t\tremoved meshes/%s (not in the segments any more)' % (old))
     caseTri = os.path.join('constant', 'triSurface')
-    for name, (a0, a1) in zip(names[1:], segments[1:]):
+    for name, (a0, a1), mAngle in zip(names[1:], segments[1:], meshAngles[1:]):
         triDir = os.path.join('meshes', name, 'constant', 'triSurface')
         if os.path.isdir(triDir):
             shutil.rmtree(triDir)
-        written = writeMotionGeometry(motionInfo, mshDir, a0, triDir, verbose=False)
+        written = writeMotionGeometry(motionInfo, mshDir, mAngle, triDir, verbose=False)
         for entry in sorted(os.listdir(caseTri)):
             path = os.path.join(caseTri, entry)
             if entry in written or entry.endswith('.eMesh') or not os.path.isfile(path):
                 continue
             os.symlink(os.path.relpath(path, triDir), os.path.join(triDir, entry))
-        print('\t\tmeshes/%s: geometry at %.1f deg' % (name, np.mod(a0, 360.0)))
+        print('\t\tmeshes/%s: geometry at %.1f deg' % (name, np.mod(mAngle, 360.0)))
 
 
 def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
@@ -3285,8 +3306,9 @@ def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
             else:
                 os.remove(old)
         if segments:
-            for name, (a0, a1) in zip(segmentNames(segments), segments):
-                motionUtilities.writeCrankTables(motionInfo['bodies'], a0, motionInfo['step'], 'constant/tables/%s' % (name))
+            meshAngles = motionInfo.get('meshAngles', [a0 for a0, a1 in segments])
+            for name, (a0, a1), mAngle in zip(segmentNames(segments), segments, meshAngles):
+                motionUtilities.writeCrankTables(motionInfo['bodies'], mAngle, motionInfo['step'], 'constant/tables/%s' % (name))
                 writeCrankDict(templateLoc, motionInfo, crank, a0, 'constant/dynamicMeshDict.%s' % (name),
                                '<constant>/tables/%s' % (name), a1)
             shutil.copyfile('constant/dynamicMeshDict.seg01', 'constant/dynamicMeshDict')
@@ -3332,6 +3354,11 @@ def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
     writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, 'system/controlDictMotion', bool(segments))
     for old in glob.glob(os.path.join('system', 'controlDictMotion.seg*')):
         os.remove(old)
+    preDeformDict = os.path.join('system', 'controlDictPreDeform')
+    if segments and motionInfo.get('remeshAnchor') == 'midpoint':
+        writePreDeformControlDict(templateLoc, preDeformDict)
+    elif os.path.isfile(preDeformDict):
+        os.remove(preDeformDict)
     if segments:
         for name, (a0, a1) in list(zip(segmentNames(segments), segments))[1:]:
             writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, a1 - a0, 'system/controlDictMotion.%s' % (name),
@@ -3359,6 +3386,20 @@ def writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, dest, sto
     replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime',
                    '<ENDTIME>': '%.9g' % (endTime),
                    '<INIT_DT>': '%.9g' % (1.0/(steps*freq)), '<WRITE_INTERVAL>': '%.9g' % (1.0/(frames*freq)),
+                   '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
+                   '#include "internalFunctionObjects"': ''}
+    for key, val in replaceDict.items():
+        text = text.replace(key, val)
+    with open(dest, 'w') as f:
+        f.write(text)
+
+
+def writePreDeformControlDict(templateLoc, dest):
+    #single tiny moveDynamicMesh step to pre-deform a midpoint-meshed segment from its meshing angle to its start angle
+    with open('%s/defaultDicts/system/controlDict' % (templateLoc)) as f:
+        text = f.read()
+    replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime',
+                   '<ENDTIME>': '1e-12', '<INIT_DT>': '1e-12', '<WRITE_INTERVAL>': '1e-12',
                    '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
                    '#include "internalFunctionObjects"': ''}
     for key, val in replaceDict.items():
@@ -3474,6 +3515,8 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
         skipSteps.append('solve')
     else:
         skipSteps += ['remeshMesh', 'remeshSolve', 'motionSegments']
+    if not (motionInfo and motionInfo.get('segments') and motionInfo.get('remeshAnchor') == 'midpoint'):
+        skipSteps.append('preDeform')
     #remeshMassFix also does the warm start (gas T profile, p for the charge mass) before the first solve
     if not (motionInfo and motionInfo.get('segments')) and not warmStart:
         skipSteps.append('compileMassFix')

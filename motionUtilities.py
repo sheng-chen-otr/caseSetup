@@ -337,30 +337,59 @@ def deformationRatio(zones, startAngle, step):
     return worst, worstPair
 
 
-def segmentRatio(zones, angle0, angle1, step):
-    #worst squash/stretch of the gaps that change between angle0 (meshing angle) and angle1: max(g/g0, g0/g)
+def segmentRatio(zones, angle0, angle1, step, meshAngle=None):
+    #worst squash/stretch of the gaps that change between angle0 and angle1 relative to meshAngle (default angle0):
+    #max(g/g0, g0/g)
     angles = np.append(np.arange(angle0, angle1, step), angle1)
+    refAngle = angle0 if meshAngle is None else meshAngle
     worst, worstPair = 1.0, None
     for lower, upper, gap in zoneGaps(zones, step):
         if lower.body is upper.body:
             continue
         g = zoneZ(upper, angles) - zoneZ(lower, angles)
-        ratio = float(np.maximum(g/g[0], g[0]/g).max())
+        g0 = float(zoneZ(upper, refAngle) - zoneZ(lower, refAngle))
+        ratio = float(np.maximum(g/g0, g0/g).max())
         if ratio > worst:
             worst, worstPair = ratio, (lower.name, upper.name)
     return worst, worstPair
 
 
-def remeshAngles(zones, startAngle, step, limit):
-    #remeshing: segments of the cycle, each meshed at its start angle and moved until any gap has been
-    #squashed or stretched limit times. returns [(start, end)] in deg from startAngle to startAngle + 360
+def segmentMeshAngle(zones, angle0, angle1, step, anchor='startpoint'):
+    #meshing angle for a segment [angle0, angle1]:
+    #  startpoint: angle0 (undeformed at segment start)
+    #  midpoint:   angle in [angle0, angle1] that minimizes worst squash/stretch over the segment (~sqrt of startpoint)
+    if anchor == 'startpoint' or abs(angle1 - angle0) < 1e-12:
+        return float(angle0)
+    if anchor != 'midpoint':
+        raise ValueError('anchor must be startpoint or midpoint (got %r)' % (anchor,))
+    angles = np.append(np.arange(angle0, angle1, step), angle1)
+    gaps = [zoneZ(upper, angles) - zoneZ(lower, angles)
+            for lower, upper, _ in zoneGaps(zones, step) if lower.body is not upper.body]
+    if not gaps:
+        return float(angle0)
+    #for each candidate meshing index i, worst ratio across all angles j and all changing gaps
+    worst = np.ones(len(angles), dtype=float)
+    for g in gaps:
+        #ratios[i, j] = max(g[j]/g[i], g[i]/g[j])
+        r = np.maximum(g[None, :]/g[:, None], g[:, None]/g[None, :]).max(axis=1)
+        worst = np.maximum(worst, r)
+    return float(angles[int(np.argmin(worst))])
+
+
+def remeshAngles(zones, startAngle, step, limit, anchor='startpoint'):
+    #remeshing: segments of the cycle, each meshed at its start angle (startpoint) or optimal mid-stroke angle
+    #(midpoint) and moved until any gap has been squashed or stretched limit times relative to its meshing angle.
+    #returns [(start, end)] in deg from startAngle to startAngle + 360
+    if anchor not in ('startpoint', 'midpoint'):
+        raise ValueError('anchor must be startpoint or midpoint (got %r)' % (anchor,))
     segments = []
     angle0, cycleEnd = startAngle, startAngle + 360.0
     while angle0 < cycleEnd - 1e-9:
         angle1 = angle0
         while angle1 < cycleEnd - 1e-9:
             nxt = min(angle1 + step, cycleEnd)
-            if segmentRatio(zones, angle0, nxt, step)[0] > limit:
+            mAngle = segmentMeshAngle(zones, angle0, nxt, step, anchor)
+            if segmentRatio(zones, angle0, nxt, step, meshAngle=mAngle)[0] > limit:
                 break
             angle1 = nxt
         if angle1 == angle0:

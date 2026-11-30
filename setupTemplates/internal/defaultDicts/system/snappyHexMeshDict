@@ -51,8 +51,8 @@ snapControls
 {
     nSmoothPatch 3;
     tolerance 1.5;
-    nSolveIter 50;
-    nRelaxIter 5;
+    nSolveIter 500;
+    nRelaxIter 50;
     nFeatureSnapIter 10;
     implicitFeatureSnap <IMPLICIT_SNAP>;
     explicitFeatureSnap <EXPLICIT_SNAP>;
@@ -87,8 +87,8 @@ addLayersControls
 meshQualityControls
 {
     #includeEtc "caseDicts/meshQualityDict"
-    maxNonOrtho 70;
-    maxBoundarySkewness 4;
+    maxNonOrtho 65;
+    maxBoundarySkewness 3.5;
     nSmoothScale 4;
     errorReduction 0.75;
 }

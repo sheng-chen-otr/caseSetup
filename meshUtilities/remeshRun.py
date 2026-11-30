@@ -208,6 +208,9 @@ def nextStep():
 
 def writePoints0(meshDir):
     #points0 of the new mesh = its points (the motion solver reads points0 from the latest time that has one)
+    #midpoint remeshing already stores points0 (at the meshing angle) in constant/polyMesh: preserve it
+    if any(os.path.isfile(os.path.join(meshDir, name)) for name in ('points0', 'points0.gz')):
+        return
     for name, opener in (('points', open), ('points.gz', gzip.open)):
         src = os.path.join(meshDir, name)
         if not os.path.isfile(src):
@@ -219,6 +222,57 @@ def writePoints0(meshDir):
             f.write(head + data[2000:])
         return
     sys.exit('ERROR! no points file in %s' % (meshDir))
+
+
+def predeformPrep(caseDir='.'):
+    #midpoint remeshing: save the undeformed points at the meshing angle as points0 and stage 0/pointDisplacement
+    #before a 1-step moveDynamicMesh moves points to the segment start angle
+    procDirs = sorted(glob.glob(os.path.join(caseDir, 'processor[0-9]*')))
+    if not procDirs:
+        sys.exit('ERROR! no processor directories in %s' % (caseDir))
+    pdSrc = os.path.join(caseDir, 'system', 'pointDisplacement')
+    for procDir in procDirs:
+        writePoints0(os.path.join(procDir, 'constant', 'polyMesh'))
+        zeroDir = os.path.join(procDir, '0')
+        os.makedirs(zeroDir, exist_ok=True)
+        shutil.copyfile(pdSrc, os.path.join(zeroDir, 'pointDisplacement'))
+
+
+def predeformApply(caseDir='.'):
+    #midpoint remeshing: replace constant/polyMesh/points with the pre-deformed points at the start angle
+    #(keeping constant/polyMesh/points0 at the meshing angle) and remove the temporary time directory
+    procDirs = sorted(glob.glob(os.path.join(caseDir, 'processor[0-9]*')))
+    if not procDirs:
+        sys.exit('ERROR! no processor directories in %s' % (caseDir))
+    movedTimes = [(t, n) for t, n in timeDirs(procDirs[0]) if t > 0]
+    if not movedTimes:
+        sys.exit('ERROR! no moved time directory found in %s after pre-deformation' % (procDirs[0]))
+    tName = movedTimes[-1][1]
+    for procDir in procDirs:
+        movedDir = os.path.join(procDir, tName)
+        movedMesh = os.path.join(movedDir, 'polyMesh')
+        constMesh = os.path.join(procDir, 'constant', 'polyMesh')
+        srcName = next((n for n in ('points', 'points.gz') if os.path.isfile(os.path.join(movedMesh, n))), None)
+        if srcName is None:
+            sys.exit('ERROR! no points file in %s' % (movedMesh))
+        for old in ('points', 'points.gz'):
+            oldPath = os.path.join(constMesh, old)
+            if os.path.isfile(oldPath) or os.path.islink(oldPath):
+                os.remove(oldPath)
+        shutil.move(os.path.join(movedMesh, srcName), os.path.join(constMesh, srcName))
+        for _, mt in movedTimes:
+            p = os.path.join(procDir, mt)
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+        pd = os.path.join(procDir, '0', 'pointDisplacement')
+        if os.path.isfile(pd):
+            os.remove(pd)
+        zeroDir = os.path.join(procDir, '0')
+        if os.path.isdir(zeroDir) and not os.listdir(zeroDir):
+            os.rmdir(zeroDir)
+    postDir = os.path.join(caseDir, 'postProcessing')
+    if os.path.isdir(postDir):
+        shutil.rmtree(postDir)
 
 
 def setDeltaT(timeDir, deltaT):
@@ -301,8 +355,12 @@ def main(argv):
         prepare(argv[1], argv[2])
     elif len(argv) in (3, 4) and argv[0] == 'graft':
         graft(argv[1], argv[2], argv[3] if len(argv) == 4 else None)
+    elif len(argv) in (1, 2) and argv[0] == 'predeform-prep':
+        predeformPrep(argv[1] if len(argv) == 2 else '.')
+    elif len(argv) in (1, 2) and argv[0] == 'predeform-apply':
+        predeformApply(argv[1] if len(argv) == 2 else '.')
     else:
-        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT]')
+        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | predeform-prep [dir] | predeform-apply [dir]')
 
 
 if __name__ == '__main__':
