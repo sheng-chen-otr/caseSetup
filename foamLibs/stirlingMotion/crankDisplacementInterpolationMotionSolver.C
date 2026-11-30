@@ -53,7 +53,7 @@ void Foam::crankDisplacementInterpolationMotionSolver::readCoeffs()
     axis_ = coeffs.getOrDefault<vector>("axis", vector(0, 0, 1));
     axis_.normalise();
 
-    // share of a zone's face area that counts as its flat core (used only where zones overlap)
+    // share of a zone's face area that counts as its flat core (used on facing sides of zones that move differently)
     coreFraction_ = coeffs.getOrDefault<scalar>("coreFraction", 0.98);
     if (coreFraction_ <= 0 || coreFraction_ > 1)
     {
@@ -203,6 +203,11 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
     const pointField& p0 = points0();
     const scalarField coord(p0 & axis_);
     const label nZones = zoneNames_.size();
+    if (nZones == 0)
+    {
+        FatalErrorInFunction
+            << "No motion zones specified" << exit(FatalError);
+    }
 
     // each zone: full range along the axis (all its points) and core range (the central coreFraction of its face
     // area, leaving out rim faces snapped onto the side walls), from points0
@@ -244,7 +249,7 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
             const label bini = min(max(label(nBins*(((f.centre(p0) & axis_) - minCoord)/width)), 0), nBins - 1);
             hist[bini] += mag(f.areaNormal(p0));
         }
-        Pstream::listCombineReduce(hist, plusEqOp<scalar>());
+        Pstream::listCombineAllGather(hist, plusEqOp<scalar>());
         const scalar trim = 0.5*(1 - coreFraction_)*sum(hist);
         label lo = 0;
         scalar area = hist[lo];
@@ -266,10 +271,14 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
     SortableList<scalar> coreMid(scalarField(0.5*(coreMin + coreMax)));
     const labelList& order = coreMid.indices();
 
-    // ranges used: the full ranges, but where two neighbouring ranges overlap (snapped rims of zones close
-    // together, e.g. a crown just above the cold face at the meshing angle) both are cut back to their cores.
-    // the sorted breakpoints of overlapping ranges interleave: a thin band moves backwards (folds as soon as a
-    // body moves more than the overlap) and points between them follow the wrong body
+    // ranges used: keep the full zone ranges by default so snapped rim faces stay rigid with their zone (trimming
+    // a rim on a large or opening gap releases those rim faces into the stretching band and can fold their face
+    // pyramids). Trim the facing sides of two neighbouring zones that move differently only when the rims actually
+    // threaten that gap: (1) they overlap at points0, (2) they would cross during the segment/cycle, or (3) the gap
+    // is closing and the rims would eat more than half of the remaining gap at closest approach.
+    const scalar endTheta = (stopTheta_ < 0.5*VGREAT ? stopTheta_ : theta_ + constant::mathematical::twoPi);
+    const label nSamples = max(label(std::ceil(radToDeg(max(endTheta - theta_, scalar(0))))), label(1));
+
     scalarField rangeMin(zoneMin);
     scalarField rangeMax(zoneMax);
     boolList trimmed(nZones, false);
@@ -277,18 +286,40 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
     {
         const label a = order[k];
         const label b = order[k + 1];
-        if (rangeMax[a] < rangeMin[b])
+        if (zoneBody_[a] != zoneBody_[b])
         {
-            continue;
+            const scalar rimGap0 = rangeMin[b] - rangeMax[a];
+            const scalar coreGap0 = coreMin[b] - coreMax[a];
+            scalar minDelta = 0;
+            for (label s = 0; s <= nSamples; ++s)
+            {
+                const scalar th = theta_ + (endTheta - theta_)*scalar(s)/scalar(nSamples);
+                const scalar dA = (zoneBody_[a] >= 0 ? position(zoneBody_[a], th) : 0.0);
+                const scalar dB = (zoneBody_[b] >= 0 ? position(zoneBody_[b], th) : 0.0);
+                minDelta = min(minDelta, dB - dA);
+            }
+            const scalar minRimGap = rimGap0 + minDelta;
+            const scalar minCoreGap = coreGap0 + minDelta;
+            if (rimGap0 <= 0 || minRimGap <= 0 || (minDelta < 0 && minRimGap < 0.5*minCoreGap))
+            {
+                rangeMax[a] = min(rangeMax[a], coreMax[a]);
+                rangeMin[b] = max(rangeMin[b], coreMin[b]);
+            }
         }
-        rangeMax[a] = min(rangeMax[a], coreMax[a]);
-        rangeMin[b] = max(rangeMin[b], coreMin[b]);
-        trimmed[a] = trimmed[b] = true;
-        if (rangeMax[a] >= rangeMin[b] && zoneBody_[a] == zoneBody_[b])
+        else if (rangeMax[a] > rangeMin[b])
         {
-            // same motion on both sides, a shared breakpoint is fine
-            rangeMax[a] = rangeMin[b] = 0.5*(rangeMax[a] + rangeMin[b]);
+            rangeMax[a] = min(rangeMax[a], coreMax[a]);
+            rangeMin[b] = max(rangeMin[b], coreMin[b]);
+            if (rangeMax[a] > rangeMin[b])
+            {
+                // same motion on both sides, a shared breakpoint is fine
+                rangeMax[a] = rangeMin[b] = 0.5*(rangeMax[a] + rangeMin[b]);
+            }
         }
+    }
+    forAll(trimmed, zonei)
+    {
+        trimmed[zonei] = (rangeMin[zonei] > zoneMin[zonei] + SMALL || rangeMax[zonei] < zoneMax[zonei] - SMALL);
     }
 
     // zone table, then the order check (each range in order, a gap between zones that move differently)
@@ -301,7 +332,7 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
             << zoneMin[zonei] << " to " << zoneMax[zonei];
         if (trimmed[zonei])
         {
-            Info<< ", overlaps a neighbour, core used: " << rangeMin[zonei] << " to " << rangeMax[zonei];
+            Info<< ", core used: " << rangeMin[zonei] << " to " << rangeMax[zonei];
         }
         Info<< nl;
     }
@@ -354,23 +385,24 @@ void Foam::crankDisplacementInterpolationMotionSolver::calcInterpolation()
     {
         rangeCoord.last() += SMALL;
     }
+    rangeCoord_.transfer(rangeCoord);
     rangeZone_.transfer(rangeZone);
 
     pointRange_.setSize(coord.size());
     pointWeight_.setSize(coord.size());
     forAll(coord, pointi)
     {
-        const label rangei = findLower(rangeCoord, coord[pointi]);
-        if (rangei == -1 || rangei == rangeCoord.size() - 1)
+        const label rangei = findLower(rangeCoord_, coord[pointi]);
+        if (rangei == -1 || rangei == rangeCoord_.size() - 1)
         {
             FatalErrorInFunction
                 << "point " << points0()[pointi] << " outside the zone ranges "
-                << rangeCoord << abort(FatalError);
+                << rangeCoord_ << abort(FatalError);
         }
         pointRange_[pointi] = rangei;
         pointWeight_[pointi] =
-            (coord[pointi] - rangeCoord[rangei])
-           /(rangeCoord[rangei + 1] - rangeCoord[rangei]);
+            (coord[pointi] - rangeCoord_[rangei])
+           /(rangeCoord_[rangei + 1] - rangeCoord_[rangei]);
     }
 
     Info<< "crankDisplacementInterpolation: " << zoneNames_.size() << " zones, "
@@ -557,6 +589,31 @@ Foam::crankDisplacementInterpolationMotionSolver::curPoints() const
         }
     }
 
+    // guard against zone breakpoints meeting or crossing at runtime (which would invert cells in that band)
+    for (label i = 0; i < rangeZone_.size() - 1; ++i)
+    {
+        const label zoneLo = rangeZone_[i];
+        const label zoneHi = rangeZone_[i + 1];
+        if (zoneLo == zoneHi)
+        {
+            continue;
+        }
+        const scalar dLo = (zoneLo == -1 ? 0.0 : zoneDisp[zoneLo]);
+        const scalar dHi = (zoneHi == -1 ? 0.0 : zoneDisp[zoneHi]);
+        const scalar gap0 = rangeCoord_[i + 1] - rangeCoord_[i];
+        const scalar gap = (rangeCoord_[i + 1] + dHi) - (rangeCoord_[i] + dLo);
+        if (gap0 > 0 && gap <= 0)
+        {
+            const word nameLo(zoneLo == -1 ? word("meshMin") : zoneNames_[zoneLo]);
+            const word nameHi(zoneHi == -1 ? word("meshMax") : zoneNames_[zoneHi]);
+            FatalErrorInFunction
+                << "Zones " << nameLo << " and " << nameHi << " crossed at crank angle "
+                << radToDeg(theta_) << " deg (initial gap " << gap0
+                << " m, current gap " << gap << " m): cells between them would invert"
+                << exit(FatalError);
+        }
+    }
+
     auto tcurPoints = tmp<pointField>::New(points0());
     auto& curPoints = tcurPoints.ref();
     forAll(curPoints, pointi)
@@ -653,7 +710,10 @@ void Foam::crankDisplacementInterpolationMotionSolver::solve()
         if (runTime.timeIndex() >= stopIndex_)
         {
             //step length that reaches the stop angle (exact for a fixed speed, close for the flywheel)
-            land(dt*(stopTheta_ - thetaOld_)/max(theta_ - thetaOld_, SMALL));
+            if (theta_ > thetaOld_ + SMALL)
+            {
+                land(dt*(stopTheta_ - thetaOld_)/(theta_ - thetaOld_));
+            }
             theta_ = stopTheta_;
         }
         else if (theta_ >= stopTheta_)
@@ -661,7 +721,10 @@ void Foam::crankDisplacementInterpolationMotionSolver::solve()
             //passed before the stop was requested (the time step stretched to a write time can grow more than
             //1.5x): go half way now and land on the stop angle next step, the stop only takes effect after the
             //next step, so landing now gave an extra step with the crank at rest
-            land(0.5*dt*(stopTheta_ - thetaOld_)/max(theta_ - thetaOld_, SMALL));
+            if (theta_ > thetaOld_ + SMALL)
+            {
+                land(0.5*dt*(stopTheta_ - thetaOld_)/(theta_ - thetaOld_));
+            }
         }
         else if (runTime.timeIndex() >= endIndex_)
         {
@@ -669,7 +732,7 @@ void Foam::crankDisplacementInterpolationMotionSolver::solve()
         }
         //1.5 steps ahead: the time step grows by at most 1.2x per step, so the stop angle is normally not passed
         //before the stop is requested (write-time stretching can still do it, handled above)
-        if (stopIndex_ == labelMax && theta_ + 1.5*(theta_ - thetaOld_) >= stopTheta_)
+        if (stopIndex_ == labelMax && theta_ > thetaOld_ && theta_ + 1.5*(theta_ - thetaOld_) >= stopTheta_)
         {
             stopIndex_ = runTime.timeIndex() + 1;
             runTime.stopAt(Time::stopAtControls::saWriteNow);

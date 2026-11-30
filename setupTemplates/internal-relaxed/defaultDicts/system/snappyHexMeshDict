@@ -50,7 +50,7 @@ castellatedMeshControls
 snapControls
 {
     nSmoothPatch 3;
-    tolerance 2.0;
+    tolerance 1.5;
     nSolveIter 50;
     nRelaxIter 5;
     nFeatureSnapIter 10;
@@ -87,6 +87,8 @@ addLayersControls
 meshQualityControls
 {
     #includeEtc "caseDicts/meshQualityDict"
+    maxNonOrtho 70;
+    maxBoundarySkewness 4;
     nSmoothScale 4;
     errorReduction 0.75;
 }
