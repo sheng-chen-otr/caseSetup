@@ -81,35 +81,66 @@ def parseEnsightCase(casePath):
     current = None
     for line in lines:
         stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
         if stripped in ('FORMAT', 'GEOMETRY', 'VARIABLE', 'TIME'):
             current = stripped
             sections[current] = []
-        elif current is not None and stripped:
+        elif current is not None:
             sections[current].append(stripped)
 
-    #parse TIME section: filename numbers and time values
+    #parse TIME section per time set (supports both 'filename numbers:' and 'filename start number:'/'filename increment:')
     timeLines = sections.get('TIME', [])
-    filenameNumbers = []
-    timeValues = []
+    timeSets = []
+    curSet = None
     mode = None
     for line in timeLines:
         low = line.lower()
-        if low.startswith('filename numbers:'):
+        if low.startswith('time set:'):
+            mode = None
+            tsId = int(line.split(':', 1)[1].strip().split()[0])
+            curSet = {'id': tsId, 'steps': None, 'start': None, 'inc': 1, 'numbers': [], 'values': []}
+            timeSets.append(curSet)
+            continue
+        if curSet is None:
+            curSet = {'id': 1, 'steps': None, 'start': None, 'inc': 1, 'numbers': [], 'values': []}
+            timeSets.append(curSet)
+        if low.startswith('number of steps:'):
+            mode = None
+            curSet['steps'] = int(line.split(':', 1)[1].strip().split()[0])
+        elif low.startswith('filename start number:'):
+            mode = None
+            curSet['start'] = int(line.split(':', 1)[1].strip().split()[0])
+        elif low.startswith('filename increment:'):
+            mode = None
+            curSet['inc'] = int(line.split(':', 1)[1].strip().split()[0])
+        elif low.startswith('filename numbers:'):
             mode = 'numbers'
             rest = line.split(':', 1)[1].strip()
             if rest:
-                filenameNumbers.extend(int(x) for x in rest.split())
+                curSet['numbers'].extend(int(x) for x in rest.split())
         elif low.startswith('time values:'):
             mode = 'values'
             rest = line.split(':', 1)[1].strip()
             if rest:
-                timeValues.extend(rest.split())
+                curSet['values'].extend(rest.split())
         elif ':' in line:
             mode = None
         elif mode == 'numbers':
-            filenameNumbers.extend(int(x) for x in line.split())
+            curSet['numbers'].extend(int(x) for x in line.split())
         elif mode == 'values':
-            timeValues.extend(line.split())
+            curSet['values'].extend(line.split())
+
+    primary = next((ts for ts in timeSets if ts['id'] == 1), timeSets[0] if timeSets else None)
+    filenameNumbers = []
+    timeValues = []
+    if primary is not None:
+        timeValues = primary['values']
+        if primary['numbers']:
+            filenameNumbers = primary['numbers']
+        elif primary['start'] is not None:
+            nSteps = primary['steps'] if primary['steps'] is not None else len(timeValues)
+            filenameNumbers = [primary['start'] + i * primary['inc'] for i in range(nSteps)]
 
     #detect zero-pad width from data/********/ mask (default 8)
     width = 8
@@ -119,6 +150,15 @@ def parseEnsightCase(casePath):
             width = len(m.group(1))
             break
 
+    #detect static geometry path if GEOMETRY model line has no wildcard (e.g. data/constant/geometry)
+    staticGeom = None
+    for line in sections.get('GEOMETRY', []):
+        if line.lower().startswith('model:') and '*' not in line:
+            tokens = line.split(':', 1)[1].split()
+            if tokens:
+                staticGeom = tokens[-1]
+                break
+
     return {
         'caseName': os.path.basename(casePath),
         'format': sections.get('FORMAT', ['type: ensight gold']),
@@ -127,21 +167,25 @@ def parseEnsightCase(casePath):
         'filenameNumbers': filenameNumbers,
         'timeValues': timeValues,
         'width': width,
+        'staticGeom': staticGeom,
     }
 
 
 def _normalizeTimeVarying(line, width):
     """Ensure a GEOMETRY/VARIABLE line uses time set 1 and data/<stars>/<name>."""
-    stars = '*' * width
-    #already has data/*****/...
-    if re.search(r'data/\*+/', line):
+    if ':' not in line:
         return line
-    #constant single-step path like data/00000000/geometry -> 1 data/********/geometry
-    m = re.match(r'^([^:]+:\s*)(?:(\d+)\s+)?data/\d+/(.+)$', line)
-    if m:
-        prefix, _, tail = m.groups()
-        return '%s1 data/%s/%s' % (prefix, stars, tail)
-    return line
+    key, rest = line.split(':', 1)
+    stars = '*' * width
+    newRest, count = re.subn(r'data/(?:constant|\d+|\*+)/', 'data/%s/' % (stars), rest.strip())
+    if not count:
+        return line
+    tokens = newRest.split()
+    if tokens and tokens[0].isdigit():
+        tokens[0] = '1'
+    else:
+        tokens.insert(0, '1')
+    return '%s: %s' % (key.strip(), ' '.join(tokens))
 
 
 def mergeEnsightParts(partDirs, outDir):
@@ -174,19 +218,29 @@ def mergeEnsightParts(partDirs, outDir):
         if len(numbers) != len(values):
             raise RuntimeError('Mismatch between filename numbers (%d) and time values (%d) in %s'
                                % (len(numbers), len(values), pdir))
-        #fallback geometry if a single-step part wrote constant geometry outside the step dir
-        constGeom = os.path.join(pdir, 'data', '0' * pWidth, 'geometry')
-        if not os.path.isfile(constGeom):
-            constGeom = os.path.join(pdir, 'geometry')
+        #fallback geometry if a single-step or static-mesh part wrote constant geometry (e.g. data/constant/geometry)
+        geomCandidates = []
+        if info.get('staticGeom'):
+            geomCandidates.append(os.path.join(pdir, info['staticGeom']))
+        geomCandidates.extend([
+            os.path.join(pdir, 'data', 'constant', 'geometry'),
+            os.path.join(pdir, 'data', '0' * pWidth, 'geometry'),
+            os.path.join(pdir, 'geometry'),
+        ])
+        constGeom = next((p for p in geomCandidates if os.path.isfile(p)), None)
 
         for origNum, tVal in zip(numbers, values):
             srcStep = os.path.join(pdir, 'data', '%0*d' % (pWidth, origNum))
             dstStep = os.path.join(outData, '%0*d' % (width, nextIdx))
             if not os.path.isdir(srcStep):
                 raise FileNotFoundError('Expected step directory %s not found' % (srcStep))
+            geomInSrc = (constGeom is not None
+                         and os.path.dirname(os.path.abspath(constGeom)) == os.path.abspath(srcStep))
             shutil.move(srcStep, dstStep)
+            if geomInSrc:
+                constGeom = os.path.join(dstStep, os.path.basename(constGeom))
             #ensure geometry file exists in the step directory (time-varying geometry in merged .case)
-            if not os.path.isfile(os.path.join(dstStep, 'geometry')) and os.path.isfile(constGeom):
+            if not os.path.isfile(os.path.join(dstStep, 'geometry')) and constGeom and os.path.isfile(constGeom):
                 shutil.copy2(constGeom, os.path.join(dstStep, 'geometry'))
             allNumbers.append(nextIdx)
             allTimes.append(tVal)
