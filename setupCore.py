@@ -50,7 +50,7 @@ def getGlobalDefaults(templateLoc, printModules=False):
 
     defaultOrder = defaultOrder[1].split(' ')
     if printModules == True:
-        print('\tAVAILABLE MODULES:' % (defaultOrder))
+        print('\tAVAILABLE MODULES:')
         for module in defaultOrder:
             print('\t\t' + module)
         sys.exit()

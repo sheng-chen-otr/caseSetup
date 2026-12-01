@@ -1,0 +1,6 @@
+[CLUSTER]
+RUN_MODE = local
+CCX_BIN = /home/openfoam/openFoam/CODEHOST/SOFTWARES/CALCULIX/Calculix-Builder/src/ccx_2.21_MT
+ENV_SETUP = source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1
+THREADS = 16
+CONVERT_VTU = true

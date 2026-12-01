@@ -1,0 +1,13 @@
+[CLUSTER]
+RUN_MODE = slurm
+CCX_BIN = $HOME/local/bin/ccx
+ENV_SETUP = module purge && module load StdEnv/2023 gcc/12.3 imkl
+CPUS_PER_TASK = 16
+MEM = 64G
+TIME = 02:00:00
+ACCOUNT = def-account
+JOB_NAME = ccxFea
+MESH_ON_CLUSTER = false
+CLUSTER_PYTHON = python3
+CLUSTER_FEASETUP = $HOME/caseSetup/feaSetup.py
+CONVERT_VTU = true
