@@ -255,14 +255,12 @@ def mergeEnsightParts(partDirs, outDir):
         lines += ['VARIABLE'] + varLines + ['']
     lines += [
         'TIME',
-        'time set: 1',
-        'number of steps: %d' % (len(allTimes)),
-        'filename numbers:',
-        ' '.join(str(n) for n in allNumbers),
+        'time set:               1',
+        'number of steps:        %d' % (len(allTimes)),
+        'filename start number:  0',
+        'filename increment:     1',
         'time values:',
-        ' '.join(allTimes),
-        '',
-    ]
+    ] + [' %s' % (t) for t in allTimes] + ['']
     outCase = os.path.join(outDir, caseName)
     with open(outCase, 'w') as f:
         f.write('\n'.join(lines))
@@ -270,6 +268,28 @@ def mergeEnsightParts(partDirs, outDir):
     for pdir in partDirs:
         shutil.rmtree(pdir, ignore_errors=True)
     return outCase
+
+
+def rewriteCaseTime(casePath):
+    """Rewrite a merged .case file using start/increment and one time value per line (VTK-safe)."""
+    info = parseEnsightCase(casePath)
+    geomLines = [_normalizeTimeVarying(line, info['width']) for line in info['geometry']]
+    varLines = [_normalizeTimeVarying(line, info['width']) for line in info['variable']]
+    lines = ['FORMAT'] + info['format'] + ['']
+    lines += ['GEOMETRY'] + geomLines + ['']
+    if varLines:
+        lines += ['VARIABLE'] + varLines + ['']
+    lines += [
+        'TIME',
+        'time set:               1',
+        'number of steps:        %d' % (len(info['timeValues'])),
+        'filename start number:  0',
+        'filename increment:     1',
+        'time values:',
+    ] + [' %s' % (t) for t in info['timeValues']] + ['']
+    with open(casePath, 'w') as f:
+        f.write('\n'.join(lines))
+    return casePath
 
 
 def exportEnsight(caseDir, runCmd, noZero=True):
