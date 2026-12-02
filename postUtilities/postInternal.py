@@ -278,11 +278,10 @@ def meshSegmentDirs(caseDir):
     return dirs
 
 
-def segmentMeshTime(segDir):
-    #total meshing duration in seconds for one segment directory
-    times = [logDuration(os.path.join(segDir, log)) for log in MESH_LOGS if os.path.isfile(os.path.join(segDir, log))]
-    times = [t for t in times if t is not None]
-    return sum(times) if times else None
+def logTimesInDirs(dirs, logName):
+    #durations in seconds for logName across a list of directories
+    times = [logDuration(os.path.join(d, logName)) for d in dirs if os.path.isfile(os.path.join(d, logName))]
+    return [t for t in times if t is not None]
 
 
 def segmentStats(values, prefix, convert=hours):
@@ -609,9 +608,17 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     summary['MESH_COUNT'] = len(segDirs)
     cellCounts = [c for c in (cellCount(d) for d in segDirs) if isinstance(c, int)]
     summary.update(segmentStats(cellCounts, 'CELL_COUNT', convert=lambda v: round(v, 1)))
-    meshTimes = [t for t in (segmentMeshTime(d) for d in segDirs) if t is not None]
+    meshTimes = logTimesInDirs(segDirs, 'log.snappyHexMesh')
     summary['MESH_TIME'] = hours(sum(meshTimes)) if meshTimes else ''
     summary.update(segmentStats(meshTimes, 'MESH_TIME'))
+    for key, logName in [('DECOMPOSE_TIME', 'log.decomposePar'),
+                         ('TOPOSET_TIME', 'log.topoSet'),
+                         ('CHECKMESH_TIME', 'log.checkMesh')]:
+        times = logTimesInDirs(segDirs, logName)
+        summary[key] = hours(sum(times)) if times else ''
+    mapLogs = sorted(glob.glob(os.path.join(caseDir, 'log.mapFieldsPar*')))
+    mapTimes = [t for t in (logDuration(p) for p in mapLogs) if t is not None]
+    summary['MAPPING_TIME'] = hours(sum(mapTimes)) if mapTimes else ''
     logs = solverLogs(caseDir, solver)
     if logs:
         solveTimes = [t for t in (logDuration(p) for p in logs) if t is not None]
