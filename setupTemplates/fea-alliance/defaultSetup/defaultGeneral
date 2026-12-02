@@ -1,5 +1,6 @@
 [GENERAL]
 CASE_NAME = feaCase
+CASEDESCRP = default description
 GEOM_DIR = geometry
 CFD_DIR =
 GEOM_UNITS = mm

@@ -232,7 +232,7 @@ def _parsePoint(sectionCfg, key, default=(0.0, 0.0, 0.0), scale=1.0):
     return default
 
 
-def _writeMaster(outDir, caseCfg, meshInfo):
+def _writeMaster(outDir, caseCfg, meshInfo, boltPreloads=None):
     #writes master.inp with *INCLUDE statements and initial temperature before steps
     solverCfg = caseCfg.get('SOLVER', {})
     generalCfg = caseCfg.get('GENERAL', {})
@@ -251,6 +251,10 @@ def _writeMaster(outDir, caseCfg, meshInfo):
         nsets = [pData['nset'] for pData in meshInfo.values() if 'nset' in pData]
         if not nsets:
             nsets = ['NALL']
+        if boltPreloads:
+            for bInfo in boltPreloads.values():
+                if bInfo.get('boltNset') and bInfo['boltNset'] not in nsets:
+                    nsets.append(bInfo['boltNset'])
         lines.append('*INITIAL CONDITIONS, TYPE=TEMPERATURE')
         for ns in nsets:
             lines.append('%s, %s' % (ns, tInit))
@@ -265,30 +269,39 @@ def _writeMaster(outDir, caseCfg, meshInfo):
 def _writeMaterials(outDir, caseCfg, meshInfo, templateLoc):
     #writes materials.inp with validated material cards and *SOLID SECTIONs
     partSections = {k: v for k, v in caseCfg.items() if k.startswith('PART-')}
+    boltSections = {k: v for k, v in caseCfg.items() if k.startswith('BOLT-')}
     generalCfg = caseCfg.get('GENERAL', {})
     tRef = _cfgStr(generalCfg, 'T_REF', '')
     writtenMats = {}
     matBlocks = []
     solidBlocks = []
 
+    def _ensureMaterial(matName):
+        if matName in writtenMats:
+            return
+        matText = _loadAndValidateMaterial(matName, templateLoc)
+        if tRef:
+            matText = re.sub(
+                r'(?i)(\*EXPANSION\s*,\s*ZERO\s*=\s*)[^\s,]+',
+                r'\g<1>%s' % tRef,
+                matText,
+            )
+        writtenMats[matName] = matText
+        matBlocks.append(writtenMats[matName].rstrip('\n'))
+
     for secName, secCfg in partSections.items():
         partName = secName[len('PART-'):]
         matName = _cfgStr(secCfg, 'MATERIAL', 'SS316L')
-        if matName not in writtenMats:
-            matText = _loadAndValidateMaterial(matName, templateLoc)
-            if tRef:
-                matText = re.sub(
-                    r'(?i)(\*EXPANSION\s*,\s*ZERO\s*=\s*)[^\s,]+',
-                    r'\g<1>%s' % tRef,
-                    matText,
-                )
-            writtenMats[matName] = matText
-            matBlocks.append(writtenMats[matName].rstrip('\n'))
+        _ensureMaterial(matName)
 
         elset = partName
         if partName in meshInfo and 'elset' in meshInfo[partName]:
             elset = meshInfo[partName]['elset']
         solidBlocks.append('*SOLID SECTION, ELSET=%s, MATERIAL=%s' % (elset, matName))
+
+    for secCfg in boltSections.values():
+        matName = _cfgStr(secCfg, 'MATERIAL', 'STEEL4140')
+        _ensureMaterial(matName)
 
     matPath = os.path.join(outDir, 'materials.inp')
     with open(matPath, 'w') as f:
@@ -298,7 +311,7 @@ def _writeMaterials(outDir, caseCfg, meshInfo, templateLoc):
 
 
 def _writeBcs(outDir, caseCfg, meshInfo):
-    #writes bcs.inp for FIX, SYM, FORC, TIE, CONT, JOINT, and REM sections
+    #writes bcs.inp for FIX, SYM, FORC, TIE, CONT, JOINT, REM, and BOLT sections
     totalNodes = sum(int(p.get('nodeCount', 0)) for p in meshInfo.values())
     totalElems = sum(int(p.get('elemCount', 0)) for p in meshInfo.values())
     nextNodeId = max(totalNodes + 1000, 100001)
@@ -312,6 +325,7 @@ def _writeBcs(outDir, caseCfg, meshInfo):
     forcRefNodes = {}
     remLoadNodes = {}
     constraintRefNsets = []
+    boltPreloads = {}
     dofMap = {'X': 1, 'Y': 2, 'Z': 3, '1': 1, '2': 2, '3': 3}
 
     for secName, secCfg in caseCfg.items():
@@ -542,16 +556,144 @@ def _writeBcs(outDir, caseCfg, meshInfo):
             if fx != 0.0 or fy != 0.0 or fz != 0.0:
                 remLoadNodes[secName] = {'nodeId': refId, 'fx': fx, 'fy': fy, 'fz': fz}
 
+        elif secName.startswith('BOLT-'):
+            name = secName[len('BOLT-'):]
+            partA = _cfgStr(secCfg, 'PART_A', '')
+            partB = _cfgStr(secCfg, 'PART_B', '')
+            preload = _cfgFloat(secCfg, 'PRELOAD', 5000.0)
+            if preload < 0.0:
+                raise ValueError('%s PRELOAD must be non-negative, got %.6g' % (secName, preload))
+            diameter = _cfgFloat(secCfg, 'DIAMETER', 0.008)
+            if diameter <= 0.0:
+                raise ValueError('%s DIAMETER must be positive (SI meters), got %.6g' % (secName, diameter))
+            matName = _cfgStr(secCfg, 'MATERIAL', 'STEEL4140')
+            coupType = _cfgStr(secCfg, 'COUPLING', 'DISTRIBUTING').upper()
+            coupKw = '*KINEMATIC' if coupType == 'KINEMATIC' else '*DISTRIBUTING'
+            coupDofLine = '1, 3' if coupType == 'KINEMATIC' else '1, 6'
+            lock = _cfgBool(secCfg, 'LOCK', True)
+            boltTempStr = _cfgStr(secCfg, 'BOLT_TEMP', '')
+            boltTemp = float(boltTempStr.split()[0]) if boltTempStr else None
+
+            pA = _parsePoint(
+                secCfg, 'HEAD_POINT', _findCentroid(meshInfo, secName, partA or None), scale=coordScale
+            )
+            pB = _parsePoint(
+                secCfg, 'NUT_POINT', _findCentroid(meshInfo, secName, partB or None), scale=coordScale
+            )
+            dx, dy, dz = pB[0] - pA[0], pB[1] - pA[1], pB[2] - pA[2]
+            boltLen = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if boltLen <= 1e-9:
+                raise ValueError(
+                    '%s HEAD_POINT and NUT_POINT coincide (length=%.6g); set HEAD_POINT/NUT_POINT explicitly'
+                    % (secName, boltLen)
+                )
+            nx, ny, nz = dx / boltLen, dy / boltLen, dz / boltLen
+            e1, _ = _orthonormalBasis((nx, ny, nz))
+
+            refA = nextNodeId
+            q1 = nextNodeId + 1
+            midA = nextNodeId + 2
+            midB = nextNodeId + 3
+            q2 = nextNodeId + 4
+            refB = nextNodeId + 5
+            ptNode = nextNodeId + 6
+            nextNodeId += 7
+
+            elemShankA = nextElemId
+            elemPt = nextElemId + 1
+            elemShankB = nextElemId + 2
+            nextElemId += 3
+
+            nsetA = 'REF_BOLT_%s_A' % name
+            nsetB = 'REF_BOLT_%s_B' % name
+            boltNset = 'N_BOLT_%s' % name
+            ptNset = 'PT_BOLT_%s' % name
+            elsetShank = 'EL_BOLT_%s' % name
+            elsetPt = 'EL_BOLT_PT_%s' % name
+            surfA = _findSurface(meshInfo, secName, partA or None)
+            surfB = _findSurface(meshInfo, secName, partB or None)
+
+            pQ1 = (pA[0] + 0.2495 * dx, pA[1] + 0.2495 * dy, pA[2] + 0.2495 * dz)
+            pMidA = (pA[0] + 0.499 * dx, pA[1] + 0.499 * dy, pA[2] + 0.499 * dz)
+            pMidB = (pA[0] + 0.501 * dx, pA[1] + 0.501 * dy, pA[2] + 0.501 * dz)
+            pQ2 = (pA[0] + 0.7505 * dx, pA[1] + 0.7505 * dy, pA[2] + 0.7505 * dz)
+            pPt = (pA[0] + 0.5 * dx, pA[1] + 0.5 * dy, pA[2] + 0.5 * dz)
+
+            lines.append('*NODE, NSET=%s' % nsetA)
+            lines.append('%d, %.6g, %.6g, %.6g' % (refA, pA[0], pA[1], pA[2]))
+            lines.append('*NODE, NSET=%s' % nsetB)
+            lines.append('%d, %.6g, %.6g, %.6g' % (refB, pB[0], pB[1], pB[2]))
+            lines.append('*NODE')
+            lines.append('%d, %.6g, %.6g, %.6g' % (q1, pQ1[0], pQ1[1], pQ1[2]))
+            lines.append('%d, %.6g, %.6g, %.6g' % (midA, pMidA[0], pMidA[1], pMidA[2]))
+            lines.append('%d, %.6g, %.6g, %.6g' % (midB, pMidB[0], pMidB[1], pMidB[2]))
+            lines.append('%d, %.6g, %.6g, %.6g' % (q2, pQ2[0], pQ2[1], pQ2[2]))
+            lines.append('*NSET, NSET=%s' % boltNset)
+            lines.append('%d, %d, %d, %d, %d, %d' % (refA, q1, midA, midB, q2, refB))
+            lines.append('*NODE, NSET=%s' % ptNset)
+            lines.append('%d, %.6g, %.6g, %.6g' % (ptNode, pPt[0], pPt[1], pPt[2]))
+
+            lines.append(
+                '*COUPLING, CONSTRAINT NAME=COUP_BOLT_%s_A, REF NODE=%d, SURFACE=%s'
+                % (name, refA, surfA)
+            )
+            lines.append(coupKw)
+            lines.append(coupDofLine)
+            lines.append(
+                '*COUPLING, CONSTRAINT NAME=COUP_BOLT_%s_B, REF NODE=%d, SURFACE=%s'
+                % (name, refB, surfB)
+            )
+            lines.append(coupKw)
+            lines.append(coupDofLine)
+
+            #B32 shank halves carry circular cross-section (CalculiX SECTION=CIRC uses full diameters)
+            lines.append('*ELEMENT, TYPE=B32, ELSET=%s' % elsetShank)
+            lines.append('%d, %d, %d, %d' % (elemShankA, refA, q1, midA))
+            lines.append('%d, %d, %d, %d' % (elemShankB, midB, q2, refB))
+            lines.append(
+                '*BEAM SECTION, ELSET=%s, MATERIAL=%s, SECTION=CIRC'
+                % (elsetShank, matName)
+            )
+            lines.append('%.6g, %.6g' % (diameter, diameter))
+            lines.append('%.6g, %.6g, %.6g' % (e1[0], e1[1], e1[2]))
+
+            #dummy B31 link replaced by *PRE-TENSION SECTION MPC (SECTION=RECT avoids gen3dfrom1d CIRC error)
+            eqSide = diameter * math.sqrt(math.pi) * 0.5
+            lines.append('*ELEMENT, TYPE=B31, ELSET=%s' % elsetPt)
+            lines.append('%d, %d, %d' % (elemPt, midA, midB))
+            lines.append(
+                '*BEAM SECTION, ELSET=%s, MATERIAL=%s, SECTION=RECT'
+                % (elsetPt, matName)
+            )
+            lines.append('%.6g, %.6g' % (eqSide, eqSide))
+            lines.append('%.6g, %.6g, %.6g' % (e1[0], e1[1], e1[2]))
+
+            lines.append('*PRE-TENSION SECTION, ELEMENT=%d, NODE=%d' % (elemPt, ptNode))
+            lines.append('%.6g, %.6g, %.6g' % (nx, ny, nz))
+
+            boltPreloads[secName] = {
+                'name': name,
+                'ptNode': ptNode,
+                'ptNset': ptNset,
+                'boltNset': boltNset,
+                'preload': preload,
+                'lock': lock,
+                'boltTemp': boltTemp,
+            }
+
     bcsPath = os.path.join(outDir, 'bcs.inp')
     with open(bcsPath, 'w') as f:
         f.write(('\n'.join(lines) + '\n') if lines else '')
-    return bcsPath, forcRefNodes, remLoadNodes, constraintRefNsets
+    return bcsPath, forcRefNodes, remLoadNodes, constraintRefNsets, boltPreloads
 
 
-def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes, constraintRefNsets):
-    #writes steps.inp enforcing guardrails 1, 2, 4, and 5
+def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes, constraintRefNsets, boltPreloads=None):
+    #writes steps.inp enforcing guardrails 1, 2, 4, and 5 (plus optional bolt preload step)
     solverCfg = caseCfg.get('SOLVER', {})
+    generalCfg = caseCfg.get('GENERAL', {})
     analysisType = _cfgStr(solverCfg, 'ANALYSIS_TYPE', 'thermomechanical').lower()
+    tInit = _cfgFloat(solverCfg, 'T_INITIAL', _cfgFloat(generalCfg, 'T_REF', 293.15))
+    boltPreloads = boltPreloads or {}
 
     filmSecs = {k: v for k, v in caseCfg.items() if k.startswith('FILM-')}
     tempSecs = {k: v for k, v in caseCfg.items() if k.startswith('TEMP-')}
@@ -560,7 +702,39 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
 
     hasAnchor = bool(filmSecs or tempSecs)
     hasAnyThermal = bool(filmSecs or tempSecs or fluxSecs)
+    solverName = _cfgStr(solverCfg, 'SOLVER_NAME', 'PARDISO')
+    nlgeom = _cfgBool(solverCfg, 'NLGEOM', True)
+    initialInc = _cfgStr(solverCfg, 'INITIAL_INC', '')
+    minInc = _cfgStr(solverCfg, 'MIN_INC', '1e-5') or '1e-5'
+    maxInc = _cfgStr(solverCfg, 'MAX_INC', '')
+    gravStr = _cfgList(solverCfg, 'GRAVITY', ['0.0', '0.0', '-9.81'])
+    gx = float(gravStr[0]) if len(gravStr) > 0 else 0.0
+    gy = float(gravStr[1]) if len(gravStr) > 1 else 0.0
+    gz = float(gravStr[2]) if len(gravStr) > 2 else -9.81
     lines = []
+
+    #bolt preload step runs first at assembly/initial temperature before thermal and operating loads
+    if boltPreloads:
+        lines.append('*STEP, NLGEOM' if nlgeom else '*STEP')
+        lines.append('*STATIC, SOLVER=%s' % solverName if solverName else '*STATIC')
+        if initialInc or maxInc:
+            lines.append('%s, 1.0, %s, %s' % (initialInc or maxInc, minInc, maxInc or initialInc))
+        lines.append('*CLOAD, OP=NEW')
+        for bInfo in boltPreloads.values():
+            lines.append('%d, 1, %.6g' % (bInfo['ptNode'], bInfo['preload']))
+        lines.append('*NODE FILE')
+        lines.append('U, NT')
+        lines.append('*EL FILE')
+        lines.append('S, E')
+        for refNset in constraintRefNsets:
+            lines.append('*NODE PRINT, NSET=%s, TOTALS=YES' % refNset)
+            lines.append('RF')
+        for bInfo in boltPreloads.values():
+            lines.append('*NODE PRINT, NSET=%s' % bInfo['ptNset'])
+            lines.append('U')
+            lines.append('*NODE PRINT, NSET=%s' % bInfo['ptNset'])
+            lines.append('RF')
+        lines.append('*END STEP')
 
     #guardrail 2: steady-state thermal step requires at least one FILM- or TEMP- anchor
     if analysisType == 'thermomechanical' or hasAnyThermal:
@@ -571,12 +745,15 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
         lines.append('*STEP')
         lines.append('*HEAT TRANSFER, STEADY STATE')
         lines.append('1.0, 1.0')
-        if tempSecs:
+        if tempSecs or boltPreloads:
             lines.append('*BOUNDARY')
             for secName, secCfg in tempSecs.items():
                 nset = _findNset(meshInfo, secName)
                 tVal = _cfgFloat(secCfg, 'VALUE', 300.0)
                 lines.append('%s, 11, 11, %.6g' % (nset, tVal))
+            for bInfo in boltPreloads.values():
+                bTemp = bInfo['boltTemp'] if bInfo['boltTemp'] is not None else tInit
+                lines.append('%s, 11, 11, %.6g' % (bInfo['boltNset'], bTemp))
         #guardrail 1: separate *FILM and *DFLUX keyword block per entry
         for secName, secCfg in filmSecs.items():
             surf = _findSurface(meshInfo, secName)
@@ -597,19 +774,13 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
     if _cfgBool(solverCfg, 'MODAL_CHECK', False):
         nModes = _cfgInt(solverCfg, 'MODAL_MODES', 5)
         lines.append('*STEP')
-        lines.append('*FREQUENCY')
+        lines.append('*FREQUENCY, PERTURBATION' if boltPreloads else '*FREQUENCY')
         lines.append('%d' % nModes)
         lines.append('*NODE FILE')
         lines.append('U')
         lines.append('*END STEP')
 
     #guardrail 5: one static step per loadCase with -accelZ gravity and RF output
-    solverName = _cfgStr(solverCfg, 'SOLVER_NAME', 'PARDISO')
-    nlgeom = _cfgBool(solverCfg, 'NLGEOM', True)
-    gravStr = _cfgList(solverCfg, 'GRAVITY', ['0.0', '0.0', '-9.81'])
-    gx = float(gravStr[0]) if len(gravStr) > 0 else 0.0
-    gy = float(gravStr[1]) if len(gravStr) > 1 else 0.0
-    gz = float(gravStr[2]) if len(gravStr) > 2 else -9.81
 
     elsetBodies = []
     for partName, pData in meshInfo.items():
@@ -625,6 +796,8 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
     for lcIdx, lc in enumerate(casesToWrite):
         lines.append('*STEP, NLGEOM' if nlgeom else '*STEP')
         lines.append('*STATIC, SOLVER=%s' % solverName if solverName else '*STATIC')
+        if initialInc or maxInc:
+            lines.append('%s, 1.0, %s, %s' % (initialInc or maxInc, minInc, maxInc or initialInc))
 
         accelZPist = float(lc.get('accelZ', 0.0))
         accelZDisp = float(lc.get('accelZDisp', accelZPist))
@@ -721,9 +894,23 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
             cloadLines.append('%d, 2, %.6g' % (refId, remInfo['fy']))
             cloadLines.append('%d, 3, %.6g' % (refId, remInfo['fz']))
 
+        for bInfo in boltPreloads.values():
+            if not bInfo['lock']:
+                cloadLines.append('%d, 1, %.6g' % (bInfo['ptNode'], bInfo['preload']))
+
         if cloadLines:
             lines.append('*CLOAD, OP=NEW')
             lines.extend(cloadLines)
+        elif lcIdx == 0 and boltPreloads:
+            #clear Step 1 bolt preload *CLOAD before locking pretension DOFs
+            lines.append('*CLOAD, OP=NEW')
+
+        if lcIdx == 0 and boltPreloads:
+            lockedBolts = [bInfo for bInfo in boltPreloads.values() if bInfo['lock']]
+            if lockedBolts:
+                lines.append('*BOUNDARY, FIXED')
+                for bInfo in lockedBolts:
+                    lines.append('%d, 1, 1' % bInfo['ptNode'])
 
         lines.append('*NODE FILE')
         lines.append('U, NT')
@@ -731,6 +918,11 @@ def _writeSteps(outDir, caseCfg, meshInfo, loadCases, forcRefNodes, remLoadNodes
         lines.append('S, E')
         for refNset in constraintRefNsets:
             lines.append('*NODE PRINT, NSET=%s, TOTALS=YES' % refNset)
+            lines.append('RF')
+        for bInfo in boltPreloads.values():
+            lines.append('*NODE PRINT, NSET=%s' % bInfo['ptNset'])
+            lines.append('U')
+            lines.append('*NODE PRINT, NSET=%s' % bInfo['ptNset'])
             lines.append('RF')
         lines.append('*END STEP')
 
@@ -750,50 +942,112 @@ def _writeRunScript(outDir, caseCfg, meshOnCluster=False, setupName='fea-allianc
 
     if runMode == 'slurm':
         cpus = _cfgInt(clusterCfg, 'CPUS_PER_TASK', _cfgInt(clusterCfg, 'THREADS', 16))
-        mem = _cfgStr(clusterCfg, 'MEM', '64G')
+        mem = _cfgStr(clusterCfg, 'MEM', '')
         wallTime = _cfgStr(clusterCfg, 'TIME', '02:00:00')
-        account = _cfgStr(clusterCfg, 'ACCOUNT', 'def-account')
-        jobName = _cfgStr(clusterCfg, 'JOB_NAME', 'ccx_job')
+        account = _cfgStr(clusterCfg, 'ACCOUNT', '')
+        partition = _cfgStr(clusterCfg, 'PARTITION', '')
+        nodelist = _cfgStr(clusterCfg, 'NODELIST', '')
+        jobName = _cfgStr(clusterCfg, 'JOB_NAME', 'auto')
+        if not jobName or jobName.lower() == 'auto':
+            jobName = os.path.basename(os.path.abspath(outDir))
         scriptPath = os.path.join(outDir, 'submitCcx.sh')
         lines = [
             '#!/bin/bash',
             '#SBATCH --nodes=1',
             '#SBATCH --ntasks=1',
             '#SBATCH --cpus-per-task=%d' % cpus,
-            '#SBATCH --mem=%s' % mem,
-            '#SBATCH --time=%s' % wallTime,
-            '#SBATCH --account=%s' % account,
-            '#SBATCH --job-name=%s' % jobName,
-            '',
         ]
+        if mem:
+            lines.append('#SBATCH --mem=%s' % mem)
+        if wallTime:
+            lines.append('#SBATCH --time=%s' % wallTime)
+        if account:
+            lines.append('#SBATCH --account=%s' % account)
+        if partition:
+            lines.append('#SBATCH --partition=%s' % partition)
+        if nodelist:
+            lines.append('#SBATCH --nodelist=%s' % nodelist)
+        lines.append('#SBATCH --job-name=%s' % jobName)
+        lines.append('')
         if envSetup:
             lines.append(envSetup)
-        lines.append('set -e')
+        lines.append('set -eo pipefail')
         lines.append('export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK')
         lines.append('export OMP_PROC_BIND=close')
+        defaultFea = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'feaSetup.py')
         if meshOnCluster:
             clusterPy = _cfgStr(clusterCfg, 'CLUSTER_PYTHON', 'python3')
-            clusterFea = _cfgStr(clusterCfg, 'CLUSTER_FEASETUP', '$HOME/caseSetup/feaSetup.py')
+            clusterFea = _cfgStr(clusterCfg, 'CLUSTER_FEASETUP', '') or defaultFea
             remeshFlag = ' --remesh' if remesh else ''
-            lines.append('%s %s -c . -s %s --onCluster%s' % (clusterPy, clusterFea, setupName, remeshFlag))
-        lines.append('%s -i master' % ccxBin)
+            lines.append('echo "[$(date \'+%H:%M:%S\')] Starting mesh/deck setup (log.mesh)..."')
+            lines.append('%s %s -c . -s %s --onCluster%s 2>&1 | tee log.mesh' % (clusterPy, clusterFea, setupName, remeshFlag))
+        lines.append('echo "[$(date \'+%H:%M:%S\')] Starting CalculiX solve (log.ccx)..."')
+        lines.append('_t0=$(date +%s)')
+        lines.append('%s -i master 2>&1 | tee log.ccx' % ccxBin)
+        lines.append('echo $(($(date +%s) - _t0)) > .solveTimeSec')
     else:
         threads = _cfgInt(clusterCfg, 'THREADS', 16)
         scriptPath = os.path.join(outDir, 'runCcx.sh')
         lines = ['#!/bin/bash']
         if envSetup:
             lines.append(envSetup)
-        lines.append('set -e')
+        lines.append('set -eo pipefail')
         lines.append('export OMP_NUM_THREADS=%d' % threads)
         lines.append('export OMP_PROC_BIND=close')
-        lines.append('%s -i master' % ccxBin)
+        lines.append('echo "[$(date \'+%H:%M:%S\')] Starting CalculiX solve (log.ccx)..."')
+        lines.append('_t0=$(date +%s)')
+        lines.append('%s -i master 2>&1 | tee log.ccx' % ccxBin)
+        lines.append('echo $(($(date +%s) - _t0)) > .solveTimeSec')
+
+    postProcess = _cfgBool(clusterCfg, 'POST_PROCESS', True)
+    pvPost = _cfgBool(clusterCfg, 'PV_POST', True)
+    gsheet = _cfgBool(clusterCfg, 'GSHEET', False)
+    copyBack = _cfgBool(clusterCfg, 'COPY_BACK', False)
+    pvBatch = _cfgStr(clusterCfg, 'PVBATCH', _cfgStr(clusterCfg, 'PV_BIN', 'pvbatch'))
+    postModules = _cfgStr(clusterCfg, 'POST_MODULES', '')
+    postEnv = _cfgStr(clusterCfg, 'POST_ENV', '')
+    postConfig = _cfgStr(clusterCfg, 'POST_CONFIG', '')
+    clusterPy = _cfgStr(clusterCfg, 'CLUSTER_PYTHON', 'python3')
+    defaultFea = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'feaSetup.py')
+    if runMode == 'slurm':
+        clusterFea = _cfgStr(clusterCfg, 'CLUSTER_FEASETUP', '') or defaultFea
+        postDir = os.path.join(os.path.dirname(clusterFea), 'postUtilities')
+    else:
+        postDir = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'postUtilities')
+
+    if convertVtu or postProcess or pvPost or gsheet or copyBack:
+        if runMode == 'slurm' and postModules:
+            lines.append('module load %s' % postModules)
+        if postEnv:
+            lines.append('source %s/bin/activate' % postEnv)
 
     if convertVtu:
         lines.extend([
-            'if [ -s master.frd ] && python3 -c "import ccx2paraview" 2>/dev/null; then',
-            '    python3 -c "import ccx2paraview; ccx2paraview.Converter(\'master.frd\', [\'vtu\']).run()"',
+            'if [ -s master.frd ] && %s -c "import ccx2paraview" 2>/dev/null; then' % clusterPy,
+            '    echo "[$(date \'+%H:%M:%S\')] Starting ccx2paraview VTU conversion (log.ccx2paraview)..."',
+            '    %s -c "import ccx2paraview; ccx2paraview.Converter(\'master.frd\', [\'vtu\']).run()" 2>&1 | tee log.ccx2paraview' % clusterPy,
             'fi',
         ])
+
+    if postConfig and (gsheet or copyBack):
+        lines.append('export CASESETUP_CONFIG="%s"' % postConfig)
+    if postProcess:
+        lines.append('echo "[$(date \'+%H:%M:%S\')] Starting postFea (log.postFea)..."')
+        lines.append('%s "%s/postFea.py" . 2>&1 | tee log.postFea' % (clusterPy, postDir))
+    if pvPost and convertVtu:
+        lines.extend([
+            'if [ -x %s ] || command -v %s >/dev/null 2>&1; then' % (pvBatch, pvBatch),
+            '    echo "[$(date \'+%H:%M:%S\')] Starting pvPostFea (log.pvPostFea)..."',
+            '    PYTHONUNBUFFERED=1 %s --force-offscreen-rendering "%s/pvPostFea.py" --case . 2>&1 | tee log.pvPostFea' % (pvBatch, postDir),
+            'fi',
+        ])
+    if gsheet:
+        lines.append('echo "[$(date \'+%H:%M:%S\')] Starting gsheetFea (log.gsheetFea)..."')
+        lines.append('%s "%s/gsheetFea.py" . 2>&1 | tee log.gsheetFea' % (clusterPy, postDir))
+    if copyBack:
+        lines.append('echo "[$(date \'+%H:%M:%S\')] Starting copyBackFea (log.copyBackFea)..."')
+        lines.append('%s "%s/copyBackFea.py" . 2>&1 | tee log.copyBackFea' % (clusterPy, postDir))
+    lines.append('echo "[$(date \'+%H:%M:%S\')] All FEA steps complete."')
 
     with open(scriptPath, 'w') as f:
         f.write('\n'.join(lines) + '\n')
@@ -812,12 +1066,12 @@ def writeDeck(caseCfg, meshInfo, loadCases, outDir='.', templateLoc=None, writeR
     os.makedirs(outDir, exist_ok=True)
     print('\n\tWriting CalculiX deck to %s...' % outDir)
 
-    masterPath = _writeMaster(outDir, caseCfg, meshInfo)
+    bcsPath, forcRefNodes, remLoadNodes, constraintRefNsets, boltPreloads = _writeBcs(outDir, caseCfg, meshInfo)
+    masterPath = _writeMaster(outDir, caseCfg, meshInfo, boltPreloads=boltPreloads)
     materialsPath = _writeMaterials(outDir, caseCfg, meshInfo, templateLoc)
-    bcsPath, forcRefNodes, remLoadNodes, constraintRefNsets = _writeBcs(outDir, caseCfg, meshInfo)
     stepsPath = _writeSteps(
         outDir, caseCfg, meshInfo, loadCases,
-        forcRefNodes, remLoadNodes, constraintRefNsets
+        forcRefNodes, remLoadNodes, constraintRefNsets, boltPreloads=boltPreloads
     )
     written = [masterPath, materialsPath, bcsPath, stepsPath]
     if writeRunScript:

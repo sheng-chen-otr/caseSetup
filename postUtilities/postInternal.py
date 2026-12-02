@@ -254,6 +254,49 @@ def hours(seconds):
     return round(seconds/3600.0, 4) if seconds is not None else ''
 
 
+def cpuInfo(caseDir):
+    #CPU model name recorded on the compute node by runScript (.cpuInfo)
+    path = os.path.join(caseDir, '.cpuInfo')
+    if not os.path.isfile(path):
+        return ''
+    with open(path, errors='replace') as f:
+        return f.read().strip()
+
+
+def meshSegmentDirs(caseDir):
+    #root caseDir (seg01) plus any meshes/seg* subdirectories that contain mesh logs
+    dirs = []
+    if any(os.path.isfile(os.path.join(caseDir, log)) for log in MESH_LOGS):
+        dirs.append(caseDir)
+    meshesDir = os.path.join(caseDir, 'meshes')
+    if os.path.isdir(meshesDir):
+        for name in sorted(os.listdir(meshesDir)):
+            segDir = os.path.join(meshesDir, name)
+            if name.startswith('seg') and os.path.isdir(segDir):
+                if any(os.path.isfile(os.path.join(segDir, log)) for log in MESH_LOGS):
+                    dirs.append(segDir)
+    return dirs
+
+
+def segmentMeshTime(segDir):
+    #total meshing duration in seconds for one segment directory
+    times = [logDuration(os.path.join(segDir, log)) for log in MESH_LOGS if os.path.isfile(os.path.join(segDir, log))]
+    times = [t for t in times if t is not None]
+    return sum(times) if times else None
+
+
+def segmentStats(values, prefix):
+    #average, standard deviation and median in hours when there are multiple segments
+    if len(values) <= 1:
+        return {}
+    arr = np.asarray(values, dtype=float)
+    return {
+        '%s_AVG' % (prefix): hours(float(np.mean(arr))),
+        '%s_STD' % (prefix): hours(float(np.std(arr))),
+        '%s_MEDIAN' % (prefix): hours(float(np.median(arr))),
+    }
+
+
 #----- function object output
 
 def toFloat(value):
@@ -560,14 +603,18 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
         summary['TDC_CLEARANCE_%s' % (body)] = getSetting(config, 'MOVE-%s' % (body), 'TDC_CLEARANCE')
 
     #mesh and run times from the logs
+    summary['CPU'] = cpuInfo(caseDir)
     summary['CELL_COUNT'] = cellCount(caseDir)
-    meshTimes = [logDuration(os.path.join(caseDir, log)) for log in MESH_LOGS if os.path.isfile(os.path.join(caseDir, log))]
-    meshTimes = [t for t in meshTimes if t is not None]
+    segDirs = meshSegmentDirs(caseDir)
+    summary['MESH_COUNT'] = len(segDirs)
+    meshTimes = [t for t in (segmentMeshTime(d) for d in segDirs) if t is not None]
     summary['MESH_TIME'] = hours(sum(meshTimes)) if meshTimes else ''
+    summary.update(segmentStats(meshTimes, 'MESH_TIME'))
     logs = solverLogs(caseDir, solver)
     if logs:
         solveTimes = [t for t in (logDuration(p) for p in logs) if t is not None]
         summary['SOLVE_TIME'] = hours(sum(solveTimes)) if solveTimes else ''
+        summary.update(segmentStats(solveTimes, 'SOLVE_TIME'))
         starts = [s for s in (logStart(p) for p in logs) if s is not None]
         summary['RUN_DATE'] = formatDate(min(starts)) if starts else ''
         if logEnded(logs[-1]):

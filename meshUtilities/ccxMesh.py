@@ -112,17 +112,18 @@ def _loadPidsJson(jsonPath):
 
 
 #match OCC 2D faces to _pids.json centroids/areas (already in meters)
-def _matchOccFacesToPids(pidsData):
+def _matchOccFacesToPids(pidsData, scaleFactor=1.0):
     gmsh = _getGmsh()
     pidSurfaces = {}
     pidCentroids = {}
     if not pidsData:
         return pidSurfaces, pidCentroids
 
+    areaScale = scaleFactor * scaleFactor
     occFaces = []
     for dim, tag in gmsh.model.getEntities(2):
-        area = float(gmsh.model.occ.getMass(dim, tag))
-        com = np.array(gmsh.model.occ.getCenterOfMass(dim, tag), dtype=float)
+        area = float(gmsh.model.occ.getMass(dim, tag)) * areaScale
+        com = np.array(gmsh.model.occ.getCenterOfMass(dim, tag), dtype=float) * scaleFactor
         occFaces.append((tag, com, area))
 
     pidAreaSum = {}
@@ -338,10 +339,10 @@ def _applyRefinementFields(pidSurfaces, minSize, maxSize, fineFactor, xfineFacto
 
 
 #extract nodes, C3D10 elements (with node 9/10 swap), nsets, and S1-S4 surfaces
-def _extractGmshPart(partName, pidSurfaces, pidCentroids, nodeOffset, elemOffset):
+def _extractGmshPart(partName, pidSurfaces, pidCentroids, nodeOffset, elemOffset, coordScale=1.0):
     gmsh = _getGmsh()
     nodeTags, coords, _ = gmsh.model.mesh.getNodes()
-    coordsArr = np.asarray(coords, dtype=float).reshape(-1, 3)
+    coordsArr = np.asarray(coords, dtype=float).reshape(-1, 3) * coordScale
 
     nodes = {}
     nodeMap = {}
@@ -717,9 +718,14 @@ def meshParts(partsCfg, generalCfg, outDir='.'):
             meshInfo[partName] = pinfo
             continue
 
-        minSize = float(_cfgVal(partCfg, 'MIN_SIZE', 1.5)) * scaleFactor
-        maxSize = float(_cfgVal(partCfg, 'MAX_SIZE', 5.0)) * scaleFactor
+        rawMinSize = float(_cfgVal(partCfg, 'MIN_SIZE', 1.5))
+        rawMaxSize = float(_cfgVal(partCfg, 'MAX_SIZE', 5.0))
         curvPts = float(_cfgVal(partCfg, 'CURVATURE_PTS', 16))
+        isStep = ext in ('.step', '.stp')
+        #mesh STEP in native units (e.g. mm) to avoid OCC tolerance issues, then scale nodes to meters
+        minSize = rawMinSize if isStep else rawMinSize * scaleFactor
+        maxSize = rawMaxSize if isStep else rawMaxSize * scaleFactor
+        extractScale = scaleFactor if isStep else 1.0
 
         gmsh = _getGmsh()
         didInit = not gmsh.isInitialized()
@@ -734,15 +740,13 @@ def meshParts(partsCfg, generalCfg, outDir='.'):
             gmsh.option.setNumber('Mesh.MeshSizeFromCurvature', curvPts)
 
             with tempfile.TemporaryDirectory() as tmpDir:
-                if ext in ('.step', '.stp'):
+                if isStep:
                     gmsh.option.setString('Geometry.OCCTargetUnit', 'MM' if geomUnits == 'mm' else 'M')
-                    gmsh.option.setNumber('Geometry.OCCScaling', scaleFactor)
                     gmsh.model.occ.importShapes(geomPath)
-                    gmsh.model.occ.healShapes()
                     gmsh.model.occ.synchronize()
                     pidsJsonPath = os.path.splitext(geomPath)[0] + '_pids.json'
                     pidsData = _loadPidsJson(pidsJsonPath)
-                    pidSurfaces, pidCentroids = _matchOccFacesToPids(pidsData)
+                    pidSurfaces, pidCentroids = _matchOccFacesToPids(pidsData, scaleFactor=scaleFactor)
                 elif ext == '.stl':
                     pidSurfaces, pidCentroids = _importStlAndClassify(
                         geomPath, scaleFactor, tmpDir
@@ -754,7 +758,20 @@ def meshParts(partsCfg, generalCfg, outDir='.'):
                     pidSurfaces, minSize, maxSize, fineFactor, xfineFactor
                 )
 
-                gmsh.model.mesh.generate(3)
+                try:
+                    gmsh.model.mesh.generate(3)
+                except Exception as meshErr:
+                    errLow = str(meshErr).lower()
+                    if 'closed loop' in errLow or 'plc error' in errLow or 'intersect' in errLow:
+                        print('\t\t\tWARNING: 2D/3D mesh failed (%s); retrying with MeshAdapt + HXT and finer curvature/min size...' % (meshErr))
+                        gmsh.model.mesh.clear()
+                        gmsh.option.setNumber('Mesh.Algorithm', 1)
+                        gmsh.option.setNumber('Mesh.Algorithm3D', 10)
+                        gmsh.option.setNumber('Mesh.MeshSizeMin', minSize * 0.25)
+                        gmsh.option.setNumber('Mesh.MeshSizeFromCurvature', max(curvPts, 24))
+                        gmsh.model.mesh.generate(3)
+                    else:
+                        raise
                 gmsh.model.mesh.optimize('Netgen')
                 gmsh.model.mesh.optimize('Relocate3D')
                 gmsh.model.mesh.setOrder(2)
@@ -781,7 +798,7 @@ def meshParts(partsCfg, generalCfg, outDir='.'):
                     )
 
                 pdata, nodeOffset, elemOffset, pinfo = _extractGmshPart(
-                    partName, pidSurfaces, pidCentroids, nodeOffset, elemOffset
+                    partName, pidSurfaces, pidCentroids, nodeOffset, elemOffset, coordScale=extractScale
                 )
                 pinfo['minSicn'] = minSicn
                 partsData.append(pdata)

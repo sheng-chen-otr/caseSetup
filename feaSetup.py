@@ -20,7 +20,9 @@ and limitations.
 
 import os
 import sys
+import time
 import json
+import shutil
 import argparse
 
 import setupCore
@@ -39,7 +41,7 @@ def getExecDir():
 
 def getAddonKeyWords():
     #supported addon section prefixes for feaSetup
-    return ('PART-', 'PRES-', 'FORC-', 'FIX-', 'SYM-', 'FILM-', 'TEMP-', 'FLUX-', 'TIE-', 'CONT-', 'JOINT-', 'REM-')
+    return ('PART-', 'PRES-', 'FORC-', 'FIX-', 'SYM-', 'FILM-', 'TEMP-', 'FLUX-', 'TIE-', 'CONT-', 'JOINT-', 'REM-', 'BOLT-')
 
 
 def getBcTemplateMap():
@@ -56,6 +58,7 @@ def getBcTemplateMap():
         'CONT': ('defaultCont', 'CONT_SETUP'),
         'JOINT': ('defaultJoint', 'JOINT_SETUP'),
         'REM': ('defaultRem', 'REM_SETUP'),
+        'BOLT': ('defaultBolt', 'BOLT_SETUP'),
     }
 
 
@@ -179,8 +182,8 @@ def discoverGeometry(geomDir):
 
 
 def validatePairedPids(partsInfo):
-    #verifies every TIE-, CONT-, JOINT- PID appears on exactly 2 distinct parts
-    pairedPrefixes = ('TIE-', 'CONT-', 'JOINT-')
+    #verifies every TIE-, CONT-, JOINT-, BOLT- PID appears on exactly 2 distinct parts
+    pairedPrefixes = ('TIE-', 'CONT-', 'JOINT-', 'BOLT-')
     pidParts = {}
     for partName, info in partsInfo.items():
         for pid in info.get('pids', []):
@@ -307,11 +310,14 @@ def _loadCachedMeshInfo(caseDir):
     return None, None
 
 
-def _saveMeshInfoCache(caseDir, meshInfo, fingerprint):
+def _saveMeshInfoCache(caseDir, meshInfo, fingerprint, meshTimeSec=None):
     #saves meshInfo.json sidecar so BC/load edits can skip remeshing
     cachePath = os.path.join(caseDir, 'meshInfo.json')
+    payload = {'meshInfo': meshInfo, 'fingerprint': fingerprint}
+    if meshTimeSec is not None:
+        payload['meshTimeSec'] = meshTimeSec
     with open(cachePath, 'w') as f:
-        json.dump({'meshInfo': meshInfo, 'fingerprint': fingerprint}, f, indent=2)
+        json.dump(payload, f, indent=2)
 
 
 def runPipeline(fullCaseSetupDict, partsInfo, templateLoc, caseDir,
@@ -356,8 +362,9 @@ def runPipeline(fullCaseSetupDict, partsInfo, templateLoc, caseDir,
             print('\tWARNING: geometry or mesh sizing changed since mesh.inp was generated; rerun with --remesh (-r) to update mesh.')
         meshInfo = cachedInfo
     else:
+        tMesh = time.time()
         meshInfo = ccxMesh.meshParts(partsCfg, generalCfg, outDir=caseDir)
-        _saveMeshInfoCache(caseDir, meshInfo, currentFp)
+        _saveMeshInfoCache(caseDir, meshInfo, currentFp, meshTimeSec=round(time.time() - tMesh, 3))
 
     if meshOnly:
         print('\n\tMesh-only run completed: %s' % (os.path.join(caseDir, 'mesh.inp')))
@@ -375,6 +382,18 @@ def runPipeline(fullCaseSetupDict, partsInfo, templateLoc, caseDir,
         templateLoc=templateLoc, writeRunScript=(not onCluster))
     print('\n\tFEA deck written successfully (%d files).' % (len(writtenFiles)))
     return {'meshInfo': meshInfo, 'loadCases': loadCases, 'writtenFiles': writtenFiles}
+
+
+def copyPvPostFeaSetup(execDir, caseDir):
+    #copying pvPostFeaSetup into the case, an existing copy is kept
+    dest = os.path.join(caseDir, 'pvPostFeaSetup')
+    if os.path.isfile(dest):
+        print('\n\tpvPostFeaSetup exists in the case, kept')
+        return
+    src = os.path.join(execDir, 'postUtilities', 'default', 'pvPostFeaSetup')
+    if os.path.isfile(src):
+        shutil.copyfile(src, dest)
+        print('\n\tCopied pvPostFeaSetup into the case')
 
 
 def main(argv=None):
@@ -413,6 +432,7 @@ def main(argv=None):
         partsInfo, pairedMap, writeCaseSetupDict, fullCaseSetupDict, templateLoc, addonKeyWords)
     updateFlag = updateFlag or syncFlag
     setupCore.writeToCaseSetup(writeCaseSetupDict, caseDir, configName, updateFlag)
+    copyPvPostFeaSetup(execDir, caseDir)
 
     return runPipeline(
         fullCaseSetupDict, partsInfo, templateLoc, caseDir,

@@ -1,0 +1,7 @@
+{"variables":{"Mises":{"equation":"S_Mises/1000000.0","fallbackEquation":"sqrt(0.5*((S_XX-S_YY)^2+(S_YY-S_ZZ)^2+(S_ZZ-S_XX)^2)+3*(S_XY^2+S_YZ^2+S_XZ^2))/1000000.0","label":"von Mises Stress [MPa]","range":"auto","color":"Turbo"},
+              "Umag":{"equation":"mag(U)*1000","label":"Displacement Magnitude [mm]","range":"auto","color":"Viridis (matplotlib)"},
+              "Ux":{"equation":"U_X*1000","label":"Ux [mm]","range":"symmetric","color":"Cool to Warm"},
+              "Uy":{"equation":"U_Y*1000","label":"Uy [mm]","range":"symmetric","color":"Cool to Warm"},
+              "Uz":{"equation":"U_Z*1000","label":"Uz [mm]","range":"symmetric","color":"Cool to Warm"},
+              "T":{"equation":"T","label":"Temperature [K]","range":"auto","color":"Inferno (matplotlib)"}}
+}

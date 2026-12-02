@@ -401,3 +401,201 @@ def test_fixes_kinematicDofsManualOverrideUnitsAndMultiStepRf(tmp_path):
     assert res0['passed'] is True and res0['rf3'] == pytest.approx(1000.0)
     assert res1['passed'] is True and res1['rf3'] == pytest.approx(2000.0)
     assert res1['stepCount'] == 2
+
+
+def _boltMeshInfo():
+    return {
+        'topPlate': {
+            'nset': 'N_topPlate',
+            'elset': 'E_topPlate',
+            'surfaces': {
+                'BOLT-m8': 'S_topPlate_BOLT_m8',
+                'BOLT-m6': 'S_topPlate_BOLT_m6',
+                'PRES-top': 'S_topPlate_PRES_top',
+                'FILM-top': 'S_topPlate_FILM_top',
+            },
+            'nsets': {},
+            'centroids': {
+                'BOLT-m8': (0.01, 0.0, 0.02),
+                'BOLT-m6': (-0.01, 0.0, 0.02),
+            },
+            'nodeCount': 200,
+            'elemCount': 100,
+            'minSicn': 0.5,
+        },
+        'bottomPlate': {
+            'nset': 'N_bottomPlate',
+            'elset': 'E_bottomPlate',
+            'surfaces': {
+                'BOLT-m8': 'S_bottomPlate_BOLT_m8',
+                'BOLT-m6': 'S_bottomPlate_BOLT_m6',
+                'FIX-base': 'S_bottomPlate_FIX_base',
+            },
+            'nsets': {'FIX-base': 'N_bottomPlate_FIX_base'},
+            'centroids': {
+                'BOLT-m8': (0.01, 0.0, 0.0),
+                'BOLT-m6': (-0.01, 0.0, 0.0),
+            },
+            'nodeCount': 200,
+            'elemCount': 100,
+            'minSicn': 0.5,
+        },
+    }
+
+
+def test_boltPreloadMechanicalDeck(tmp_path):
+    cfg = {
+        'GENERAL': {'T_REF': ['293.15'], 'GEOM_UNITS': ['mm']},
+        'SOLVER': {
+            'ANALYSIS_TYPE': ['mechanical'],
+            'SOLVER_NAME': ['PARDISO'],
+            'NLGEOM': ['true'],
+            'GRAVITY': ['0.0', '0.0', '-9.81'],
+        },
+        'CLUSTER': {'RUN_MODE': ['local'], 'CCX_BIN': ['ccx'], 'THREADS': ['4']},
+        'PART-topPlate': {'MATERIAL': ['AL6061'], 'BODY': ['static']},
+        'PART-bottomPlate': {'MATERIAL': ['AL6061'], 'BODY': ['static']},
+        'FIX-base': {'TYPE': ['DIRECT'], 'DOFS': ['1', '2', '3']},
+        'PRES-top': {'SOURCE': ['manual'], 'VALUE': ['1.0e5']},
+        'BOLT-m8': {
+            'PART_A': ['topPlate'],
+            'PART_B': ['bottomPlate'],
+            'PRELOAD': ['8000.0'],
+            'DIAMETER': ['0.008'],
+            'MATERIAL': ['STEEL4140'],
+            'COUPLING': ['DISTRIBUTING'],
+            'LOCK': ['true'],
+            'BOLT_TEMP': [''],
+            'HEAD_POINT': ['auto'],
+            'NUT_POINT': ['auto'],
+        },
+    }
+    loadCases = [
+        {'name': 'lc1', 'pressures': {}, 'accelZ': 0.0, 'pinLoads': {}},
+        {'name': 'lc2', 'pressures': {}, 'accelZ': 0.0, 'pinLoads': {}},
+    ]
+    writeCcx.writeDeck(cfg, _boltMeshInfo(), loadCases, outDir=str(tmp_path))
+
+    #bolt material must be emitted even though both solid parts are AL6061
+    matText = (tmp_path / 'materials.inp').read_text()
+    assert '*MATERIAL, NAME=AL6061' in matText
+    assert '*MATERIAL, NAME=STEEL4140' in matText
+
+    #bcs.inp must define B32 circular shank (full diameter D, D), dummy B31 RECT link, couplings, and *PRE-TENSION SECTION
+    bcsText = (tmp_path / 'bcs.inp').read_text()
+    assert '*NODE, NSET=REF_BOLT_m8_A' in bcsText
+    assert '*NODE, NSET=REF_BOLT_m8_B' in bcsText
+    assert '*NSET, NSET=N_BOLT_m8' in bcsText
+    assert '*NODE, NSET=PT_BOLT_m8' in bcsText
+    assert '*COUPLING, CONSTRAINT NAME=COUP_BOLT_m8_A, REF NODE=' in bcsText
+    assert 'SURFACE=S_topPlate_BOLT_m8' in bcsText
+    assert 'SURFACE=S_bottomPlate_BOLT_m8' in bcsText
+    assert '*ELEMENT, TYPE=B32, ELSET=EL_BOLT_m8' in bcsText
+    assert '*BEAM SECTION, ELSET=EL_BOLT_m8, MATERIAL=STEEL4140, SECTION=CIRC\n0.008, 0.008\n' in bcsText
+    assert '*ELEMENT, TYPE=B31, ELSET=EL_BOLT_PT_m8' in bcsText
+    assert '*BEAM SECTION, ELSET=EL_BOLT_PT_m8, MATERIAL=STEEL4140, SECTION=RECT' in bcsText
+    assert '*PRE-TENSION SECTION, ELEMENT=' in bcsText
+    assert '0, 0, -1' in bcsText
+
+    #steps.inp must have 3 static steps: Step 1 preload -> Step 2 lock + clear CLOAD -> Step 3 operating
+    stepsText = (tmp_path / 'steps.inp').read_text()
+    assert stepsText.count('*STEP, NLGEOM') == 3
+    steps = stepsText.split('*END STEP')
+    #Step 1: preload only
+    assert '*CLOAD, OP=NEW' in steps[0]
+    assert ', 1, 8000' in steps[0]
+    assert '*DSLOAD' not in steps[0]
+    assert '*NODE PRINT, NSET=PT_BOLT_m8\nU\n' in steps[0]
+    assert '*NODE PRINT, NSET=PT_BOLT_m8\nRF\n' in steps[0]
+    assert 'NSET=PT_BOLT_m8, TOTALS=YES' not in steps[0]
+    #Step 2: clear preload *CLOAD and lock pretension DOF with *BOUNDARY, FIXED
+    assert '*CLOAD, OP=NEW\n*BOUNDARY, FIXED\n' in steps[1]
+    assert ', 1, 1\n' in steps[1]
+    assert '*DSLOAD, OP=NEW' in steps[1]
+    #Step 3: does not re-emit *BOUNDARY, FIXED
+    assert '*BOUNDARY, FIXED' not in steps[2]
+
+
+def test_boltPreloadThermomechanicalUnlockedAndValidation(tmp_path):
+    cfg = {
+        'GENERAL': {'T_REF': ['293.15'], 'GEOM_UNITS': ['m']},
+        'SOLVER': {
+            'ANALYSIS_TYPE': ['thermomechanical'],
+            'SOLVER_NAME': ['PARDISO'],
+            'NLGEOM': ['true'],
+            'MODAL_CHECK': ['true'],
+            'MODAL_MODES': ['4'],
+            'T_INITIAL': ['293.15'],
+            'GRAVITY': ['0.0', '0.0', '-9.81'],
+        },
+        'CLUSTER': {'RUN_MODE': ['local'], 'CCX_BIN': ['ccx'], 'THREADS': ['4']},
+        'PART-topPlate': {'MATERIAL': ['AL6061'], 'BODY': ['static']},
+        'PART-bottomPlate': {'MATERIAL': ['AL6061'], 'BODY': ['static']},
+        'FIX-base': {'TYPE': ['DIRECT'], 'DOFS': ['1', '2', '3']},
+        'FILM-top': {'T_SINK': ['420.0'], 'H_COEFF': ['50.0']},
+        'BOLT-m8': {
+            'PART_A': ['topPlate'],
+            'PART_B': ['bottomPlate'],
+            'PRELOAD': ['6000.0'],
+            'DIAMETER': ['0.008'],
+            'MATERIAL': ['STEEL4140'],
+            'COUPLING': ['DISTRIBUTING'],
+            'LOCK': ['true'],
+            'BOLT_TEMP': ['350.0'],
+            'HEAD_POINT': ['auto'],
+            'NUT_POINT': ['auto'],
+        },
+        'BOLT-m6': {
+            'PART_A': ['topPlate'],
+            'PART_B': ['bottomPlate'],
+            'PRELOAD': ['3000.0'],
+            'DIAMETER': ['0.006'],
+            'MATERIAL': ['SS316L'],
+            'COUPLING': ['KINEMATIC'],
+            'LOCK': ['false'],
+            'BOLT_TEMP': [''],
+            'HEAD_POINT': ['auto'],
+            'NUT_POINT': ['auto'],
+        },
+    }
+    loadCases = [{'name': 'lc1', 'pressures': {}, 'accelZ': 0.0, 'pinLoads': {}}]
+    writeCcx.writeDeck(cfg, _boltMeshInfo(), loadCases, outDir=str(tmp_path))
+
+    masterText = (tmp_path / 'master.inp').read_text()
+    assert 'N_BOLT_m8, 293.15' in masterText
+    assert 'N_BOLT_m6, 293.15' in masterText
+
+    stepsText = (tmp_path / 'steps.inp').read_text()
+    #step ordering: preload -> thermal -> prestressed frequency -> operating static
+    idxPreload = stepsText.index(', 1, 6000')
+    idxThermal = stepsText.index('*HEAT TRANSFER, STEADY STATE')
+    idxModal = stepsText.index('*FREQUENCY, PERTURBATION')
+    idxLock = stepsText.index('*BOUNDARY, FIXED')
+    assert idxPreload < idxThermal < idxModal < idxLock
+
+    #thermal step anchors both bolts (explicit 350 K for m8, fallback 293.15 K for m6)
+    assert 'N_BOLT_m8, 11, 11, 350' in stepsText
+    assert 'N_BOLT_m6, 11, 11, 293.15' in stepsText
+
+    #operating step locks m8 and re-applies unlocked m6 force under *CLOAD, OP=NEW
+    opStep = stepsText.split('*END STEP')[3]
+    assert '*CLOAD, OP=NEW' in opStep
+    assert ', 1, 3000' in opStep
+    assert ', 1, 6000' not in opStep
+    assert opStep.count(', 1, 1\n') == 1
+
+    #validation checks
+    badDia = dict(cfg)
+    badDia['BOLT-m8'] = dict(cfg['BOLT-m8'], DIAMETER=['0.0'])
+    with pytest.raises(ValueError, match='DIAMETER'):
+        writeCcx.writeDeck(badDia, _boltMeshInfo(), loadCases, outDir=str(tmp_path / 'bad1'))
+
+    badPreload = dict(cfg)
+    badPreload['BOLT-m8'] = dict(cfg['BOLT-m8'], PRELOAD=['-100.0'])
+    with pytest.raises(ValueError, match='PRELOAD'):
+        writeCcx.writeDeck(badPreload, _boltMeshInfo(), loadCases, outDir=str(tmp_path / 'bad2'))
+
+    badPts = dict(cfg)
+    badPts['BOLT-m8'] = dict(cfg['BOLT-m8'], HEAD_POINT=['0 0 0'], NUT_POINT=['0 0 0'])
+    with pytest.raises(ValueError, match='coincide'):
+        writeCcx.writeDeck(badPts, _boltMeshInfo(), loadCases, outDir=str(tmp_path / 'bad3'))

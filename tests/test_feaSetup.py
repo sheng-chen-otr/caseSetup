@@ -334,3 +334,47 @@ def test_endToEndPass1Pass2(tmp_path):
         assert proc.returncode == 0, proc.stdout[-1000:] + proc.stderr[-500:]
         vr = writeCcx.verifyReactions(str(tmp_path / 'master.dat'), expectedFz=-400.62784, tol=0.05)
         assert vr['passed'] is True
+
+
+def test_boltDiscoveryValidationAndSync(tmp_path):
+    execDir = feaSetup.getExecDir()
+    for setupName in ('fea', 'fea-alliance'):
+        tmplPath = os.path.join(execDir, 'setupTemplates', setupName, 'defaultBCTemplates', 'defaultBolt')
+        assert os.path.isfile(tmplPath)
+
+    #1-part BOLT- PID must fail paired validation
+    onePart = {'topPlate': {'geomFile': '/tmp/topPlate.step', 'geomType': 'step', 'pids': ['BOLT-m8']}}
+    with pytest.raises(ValueError, match='Paired PID BOLT-m8'):
+        feaSetup.validatePairedPids(onePart)
+
+    #3-part BOLT- PID must fail paired validation
+    threeParts = {
+        'topPlate': {'geomFile': '/tmp/topPlate.step', 'geomType': 'step', 'pids': ['BOLT-m8']},
+        'spacer': {'geomFile': '/tmp/spacer.step', 'geomType': 'step', 'pids': ['BOLT-m8']},
+        'bottomPlate': {'geomFile': '/tmp/bottomPlate.step', 'geomType': 'step', 'pids': ['BOLT-m8']},
+    }
+    with pytest.raises(ValueError, match='Paired PID BOLT-m8'):
+        feaSetup.validatePairedPids(threeParts)
+
+    #2-part BOLT- PID passes validation and populates [BOLT-m8] via syncFeaSetup
+    geomDir = tmp_path / 'geometry'
+    geomDir.mkdir()
+    (geomDir / 'topPlate.stl').write_text('solid BOLT-m8\nendsolid BOLT-m8\n')
+    (geomDir / 'bottomPlate.stl').write_text('solid BOLT-m8\nendsolid BOLT-m8\n')
+
+    feaSetup.main(['-c', str(tmp_path), '-s', 'fea', '--new'])
+    with pytest.raises(SystemExit):
+        feaSetup.main(['-c', str(tmp_path), '-s', 'fea'])
+
+    cfg = _readIni(str(tmp_path / 'feaSetup'))
+    assert cfg.has_section('BOLT-m8')
+    assert cfg.get('BOLT-m8', 'PART_A') == 'bottomPlate'
+    assert cfg.get('BOLT-m8', 'PART_B') == 'topPlate'
+    assert cfg.get('BOLT-m8', 'PRELOAD') == '5000.0'
+    assert cfg.get('BOLT-m8', 'DIAMETER') == '0.008'
+    assert cfg.get('BOLT-m8', 'MATERIAL') == 'STEEL4140'
+    assert cfg.get('BOLT-m8', 'COUPLING') == 'DISTRIBUTING'
+    assert cfg.get('BOLT-m8', 'LOCK') == 'true'
+    assert cfg.get('BOLT-m8', 'BOLT_TEMP') == ''
+    assert cfg.get('BOLT-m8', 'HEAD_POINT') == 'auto'
+    assert cfg.get('BOLT-m8', 'NUT_POINT') == 'auto'

@@ -1,0 +1,31 @@
+[PV_POST_MAIN]
+VARIABLE_DICT = default
+RESOLUTION = 1920 1080
+EVERY = 1
+SURFACE_IMG = True
+SLICE_IMG = True
+CLIP_IMG = True
+CREATE_SCALAR_BAR = True
+WARP_SCALE = 10.0
+SHOW_EDGES = False
+
+[SURFACE]
+VIEWS = Iso Front Side Top
+VARIABLES = Mises Umag T
+
+[SLICE]
+NAMES = yMid xMid zMid
+NORMALS = Y X Z
+ORIGINS = center center center
+VARIABLES = Mises Umag T
+
+[CLIP]
+#half of the solid volume cut by a plane, NORMALS X Y Z -X -Y -Z point to the removed half (the camera side)
+NAMES = yClip
+NORMALS = -Y
+ORIGINS = center
+VARIABLES = Mises T
+
+[MOVIES]
+ENABLE = True
+FPS = 10
