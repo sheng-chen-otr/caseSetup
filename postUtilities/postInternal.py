@@ -285,15 +285,15 @@ def segmentMeshTime(segDir):
     return sum(times) if times else None
 
 
-def segmentStats(values, prefix):
-    #average, standard deviation and median in hours when there are multiple segments
+def segmentStats(values, prefix, convert=hours):
+    #average, standard deviation and median when there are multiple segments
     if len(values) <= 1:
         return {}
     arr = np.asarray(values, dtype=float)
     return {
-        '%s_AVG' % (prefix): hours(float(np.mean(arr))),
-        '%s_STD' % (prefix): hours(float(np.std(arr))),
-        '%s_MEDIAN' % (prefix): hours(float(np.median(arr))),
+        '%s_AVG' % (prefix): convert(float(np.mean(arr))),
+        '%s_STD' % (prefix): convert(float(np.std(arr))),
+        '%s_MEDIAN' % (prefix): convert(float(np.median(arr))),
     }
 
 
@@ -607,6 +607,8 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     summary['CELL_COUNT'] = cellCount(caseDir)
     segDirs = meshSegmentDirs(caseDir)
     summary['MESH_COUNT'] = len(segDirs)
+    cellCounts = [c for c in (cellCount(d) for d in segDirs) if isinstance(c, int)]
+    summary.update(segmentStats(cellCounts, 'CELL_COUNT', convert=lambda v: round(v, 1)))
     meshTimes = [t for t in (segmentMeshTime(d) for d in segDirs) if t is not None]
     summary['MESH_TIME'] = hours(sum(meshTimes)) if meshTimes else ''
     summary.update(segmentStats(meshTimes, 'MESH_TIME'))
