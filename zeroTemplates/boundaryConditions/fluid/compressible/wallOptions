@@ -86,6 +86,84 @@ heatTransfer
             value       ${:VALUE.T};
         }
     }
+    //time-varying heat flux q(t) (W/m2, positive into the fluid) from a table file
+    heatFluxTable
+    {
+        T
+        {
+            type        externalWallHeatFluxTemperature;
+            mode        flux;
+            q
+            {
+                type        tableFile;
+                file        ${:VALUE.qFile};
+                outOfBounds clamp;
+            }
+            kappaMethod fluidThermo;
+            value       ${:VALUE.T};
+        }
+    }
+    heatFluxTableRepeat
+    {
+        T
+        {
+            type        externalWallHeatFluxTemperature;
+            mode        flux;
+            q
+            {
+                type        tableFile;
+                file        ${:VALUE.qFile};
+                outOfBounds repeat;
+            }
+            kappaMethod fluidThermo;
+            value       ${:VALUE.T};
+        }
+    }
+    //fixed total heat rate Q (W, positive into the fluid)
+    heatPower
+    {
+        T
+        {
+            type        externalWallHeatFluxTemperature;
+            mode        power;
+            Q           constant ${:VALUE.Q};
+            kappaMethod fluidThermo;
+            value       ${:VALUE.T};
+        }
+    }
+    //time-varying total heat rate Q(t) (W, positive into the fluid) from a table file
+    heatPowerTable
+    {
+        T
+        {
+            type        externalWallHeatFluxTemperature;
+            mode        power;
+            Q
+            {
+                type        tableFile;
+                file        ${:VALUE.QFile};
+                outOfBounds clamp;
+            }
+            kappaMethod fluidThermo;
+            value       ${:VALUE.T};
+        }
+    }
+    heatPowerTableRepeat
+    {
+        T
+        {
+            type        externalWallHeatFluxTemperature;
+            mode        power;
+            Q
+            {
+                type        tableFile;
+                file        ${:VALUE.QFile};
+                outOfBounds repeat;
+            }
+            kappaMethod fluidThermo;
+            value       ${:VALUE.T};
+        }
+    }
     thermalCoupled
     {
         T

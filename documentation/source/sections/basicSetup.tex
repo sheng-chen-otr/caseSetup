@@ -6,7 +6,7 @@ To start, you would need a case directory created in your \codeword{CASES} direc
 A fresh \codeword{caseSetup} file will be generated. The inside of the file will look like this:
 \begin{lstlisting}
     [DEFAULTS]
-    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultPost
+    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultRideHeight defaultCornering defaultPost
     ADDON_MODULES =
 
     [TITLES]
@@ -61,7 +61,7 @@ Each geometry that is required in this run and is in its own file should be list
 The wheels and tires are spinning and therefore should have a rotating wall boundary condition applied, therefore it MUST be in its own part. Example,
 \begin{lstlisting}
     [DEFAULTS]
-    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultPost
+    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultRideHeight defaultCornering defaultPost
     ADDON_MODULES =
 
     [TITLES]
@@ -110,7 +110,7 @@ Notice the prefix \codeword{ROTA}, it lets \codeword{caseSetup} know that this g
     \item \codeword{WH_RAD} [[\codeword{float,m}]] - wheel radius, distance from wheel center to ground (\codeword{r}, \codeword{default})
     \item \codeword{WH_CENTER} [[\codeword{float,m}]] [[\codeword{float,m}]] [[\codeword{float,m}]] - wheel center coordinates in global coordinates system (\codeword{x} \codeword{y} \codeword{z}, \codeword{default})
     \item \codeword{WH_AXIS} [[\codeword{float,m}]] [[\codeword{float,m}]] [[\codeword{float,m}]] - wheel axis of rotation from, using right hand rule with respect to the global coordinate system (\codeword{x} \codeword{y} \codeword{z}, \codeword{default})
-    \item \codeword{WH_AXIS} [\codeword{bool}] - activate rotating wall or use no-slip condition (\codeword{true}, \codeword{false})
+    \item \codeword{ROT_WH} [\codeword{bool}] - activate rotating wall or use no-slip condition (\codeword{true}, \codeword{false})
 \end{itemize}
 Using \codeword{default} option will trigger the automatic calculation but manual input of values is still possible. To speed up \codeword{caseSetup} it is recommended to copy the values output by the calculation in the termial and input them into the caseSetup if coordinates and axis values are not expected to change for subsequent runs.
 
@@ -139,7 +139,7 @@ Deleting the module \codeword{defaultGlobalControl} will expose the following bl
     
     \item \codeword{PURGEINT} [\codeword{int}] - number of written timesteps to keep, will only keep \codeword{PURGEINT} number of time steps (aside from \codeword{STARTTIME} or \codeword{0}) 
     
-    \item \codeword{DT} [\codeword{float/int,s}] - when to start averaging flow variables, must use \codeword{int} if steady run is used, or \codeword{float} if a transient run is selected
+    \item \codeword{AVGSTART} [\codeword{float/int,s}] - when to start averaging flow variables, must use \codeword{int} if steady run is used, or \codeword{float} if a transient run is selected
 \end{itemize}
 
 \subsection{Controlling Simulation Settings}
@@ -268,7 +268,7 @@ Deleting the module \codeword{defaultGlobalDecomposition} will expose the follow
 
 
 \subsection{Fluid Properties}
-Deleting the module \codeword{defaultMaterial} will expose the following block:
+Deleting the module \codeword{defaultGlobalMaterial} will expose the following block:
 \begin{lstlisting}
     [GLOBAL_MATERIAL]
     NPHASE = 1

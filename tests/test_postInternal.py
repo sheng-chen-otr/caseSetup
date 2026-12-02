@@ -722,3 +722,48 @@ def test_ideal_gas_limits(tmp_path):
     assert s['POLY_N'] == pytest.approx(gamma, abs=1e-6)
     assert abs(s['P_ISO_DEV_MAX']) > 0.1 and s['T_SWING'] > 100.0
     assert 'pV.png' in [os.path.basename(path) for path in postInternal.writePlots(str(case))]
+
+
+def test_smp_sample_summary(tmp_path):
+    case = makeCase(tmp_path)
+    post = case / 'postProcessing'
+    #surfaceFieldValue with scalar and vector (ux uy uz), plus a restart directory
+    s0 = post / 'smp_mid_areaAverage' / '0'
+    s0.mkdir(parents=True)
+    (s0 / 'surfaceFieldValue.dat').write_text(
+        '# Time areaAverage(p) areaAverage(U)\n'
+        '0.0   100.0  (1.0 2.0 3.0)\n'
+        '0.05  200.0  (3.0 4.0 5.0)\n'
+    )
+    s1 = post / 'smp_mid_areaAverage' / '0.05'
+    s1.mkdir(parents=True)
+    (s1 / 'surfaceFieldValue.dat').write_text(
+        '# Time areaAverage(p) areaAverage(U)\n'
+        '0.05  200.0  (3.0 4.0 5.0)\n'
+        '0.10  400.0  (5.0 6.0 7.0)\n'
+    )
+    #volFieldValue on cellZone
+    v0 = post / 'smp_box_volAverage' / '0'
+    v0.mkdir(parents=True)
+    (v0 / 'volFieldValue.dat').write_text(
+        '# Time volAverage(T)\n'
+        '0.0  300.0\n'
+        '0.1  500.0\n'
+    )
+    names, rows = postInternal.readSampleDat(str(post / 'smp_mid_areaAverage'))
+    assert names == ['Time', 'areaAverage(p)', 'areaAverage(U)_X', 'areaAverage(U)_Y', 'areaAverage(U)_Z']
+    assert rows.shape == (3, 5)
+
+    res = postInternal.sampleSummary(str(post), 0.0, 0.1)
+    assert res['SMP_mid_P_AREAAVERAGE'] == pytest.approx(225.0)
+    assert res['SMP_mid_U_X_AREAAVERAGE'] == pytest.approx(3.0)
+    assert res['SMP_mid_U_Y_AREAAVERAGE'] == pytest.approx(4.0)
+    assert res['SMP_mid_U_Z_AREAAVERAGE'] == pytest.approx(5.0)
+    assert res['SMP_box_T_VOLAVERAGE'] == pytest.approx(400.0)
+
+    #integrated into buildSummary
+    _dat(post / 'gasAvg' / '0' / 'volFieldValue.dat', ['Time', 'volAverage(p)', 'volAverage(T)', 'volAverage(rho)'],
+         [[0.0, 1e5, 300.0, 1.0], [0.1, 1e5, 300.0, 1.0]])
+    s = postInternal.buildSummary(str(case), avgCycles=1)
+    assert s['SMP_mid_P_AREAAVERAGE'] == pytest.approx(225.0)
+    assert s['SMP_box_T_VOLAVERAGE'] == pytest.approx(400.0)

@@ -5,7 +5,7 @@ There are 3 or 4 letter prefixs that allow special control of your geometry and 
 The \codeword{ROTA} prefix allows the assignment of rotating wall to geometries such as wheels. A usage example is shown below.
 \begin{lstlisting}
     [DEFAULTS]
-    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultPost
+    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultBCSetup defaultGlobalDecomposition defaultGlobalMaterial defaultGlobalRefinement defaultRideHeight defaultCornering defaultPost
     ADDON_MODULES =
 
     [TITLES]
@@ -54,7 +54,7 @@ Notice the prefix \codeword{ROTA}, it lets \codeword{caseSetup} know that this g
     \item \codeword{WH_RAD} [[\codeword{float,m}]] - wheel radius, distance from wheel center to ground (\codeword{r}, \codeword{default})
     \item \codeword{WH_CENTER} [[\codeword{float,m}]] [[\codeword{float,m}]] [[\codeword{float,m}]] - wheel center coordinates in global coordinates system (\codeword{x} \codeword{y} \codeword{z}, \codeword{default})
     \item \codeword{WH_AXIS} [[\codeword{float,m}]] [[\codeword{float,m}]] [[\codeword{float,m}]] - wheel axis of rotation from, using right hand rule with respect to the global coordinate system (\codeword{x} \codeword{y} \codeword{z}, \codeword{default})
-    \item \codeword{WH_AXIS} [\codeword{bool}] - activate rotating wall or use no-slip condition (\codeword{true}, \codeword{false})
+    \item \codeword{ROT_WH} [\codeword{bool}] - activate rotating wall or use no-slip condition (\codeword{true}, \codeword{false})
 \end{itemize}
 
 \subsection{Fan Pressure-Jump Condition}

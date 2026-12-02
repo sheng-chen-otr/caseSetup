@@ -20,6 +20,7 @@ and limitations.
 #all paths are relative to the case directory (the tool runs from inside the case)
 
 import os
+import csv
 import sys
 import json
 import math
@@ -42,8 +43,8 @@ gasPresets = {
     'hydrogen': {'MOL_WEIGHT': 2.016, 'CP': 14300.0, 'MU': 8.90e-6, 'PR': 0.69, 'MU0': 8.411e-6, 'T0': 273.15, 'S': 72.0},
 }
 
-#T options for BC groups: name -> number of arguments
-tModes = {'adiabatic': 0, 'fixed': 1, 'convective': 2, 'flux': 1}
+#T options for BC groups: name -> number of numeric arguments (flux and power also accept: file <path> [column] [clamp|repeat])
+tModes = {'adiabatic': 0, 'fixed': 1, 'convective': 2, 'flux': 1, 'power': 1}
 uModes = ['noSlip', 'slip']
 
 
@@ -152,7 +153,7 @@ def readGeomPIDs(geomDict, mshDir):
         if not os.path.isfile(geomPath):
             sys.exit('ERROR! Geometry %s not found in %s!' % (geom, mshDir))
         geomName = stripExt(geom)
-        if geomName.startswith('REF-'):
+        if geomName.startswith(('REF-', 'SMP')):
             pidDict[geomName] = []
             continue
         pids = geometryIO.readSurfacePIDs(geomPath)
@@ -162,14 +163,41 @@ def readGeomPIDs(geomDict, mshDir):
     return pidDict
 
 
+def isThermalTable(tSpec):
+    return bool(tSpec) and len(tSpec) > 1 and tSpec[1] == 'file'
+
+
+def thermalLabel(tSpec):
+    if isThermalTable(tSpec):
+        mode, _, filePath, column, oob = tSpec
+        colText = ' [%s]' % (column) if column else ''
+        return '%s file %s%s (%s)' % (mode, filePath, colText, oob)
+    return ' '.join(str(t) for t in tSpec)
+
+
 def parseThermal(tokens, where):
-    #T tokens: adiabatic | fixed <T> | convective <h> <Ta> | flux <q>
+    #T tokens: adiabatic | fixed <T> | convective <h> <Ta> | flux <q> | flux file <path> [col] [clamp|repeat]
+    #          | power <Q> | power file <path> [col] [clamp|repeat]
     if len(tokens) == 0:
         sys.exit('ERROR! %s: T needs a mode (%s)!' % (where, ' | '.join(tModes)))
     mode = tokens[0]
     if mode not in tModes:
         sys.exit('ERROR! %s: T mode %s is invalid, use one of %s!' % (where, mode, list(tModes.keys())))
     args = tokens[1:]
+    if mode in ('flux', 'power') and len(args) >= 1 and args[0].lower() == 'file':
+        rest = args[1:]
+        if len(rest) == 0:
+            sys.exit('ERROR! %s: T %s file needs a CSV path (<path> [column] [clamp|repeat])!' % (where, mode))
+        filePath = rest[0]
+        extra = rest[1:]
+        outOfBounds = 'clamp'
+        if extra and extra[-1].lower() in ('clamp', 'repeat'):
+            outOfBounds = extra[-1].lower()
+            extra = extra[:-1]
+        if len(extra) > 1:
+            sys.exit('ERROR! %s: T %s file takes <path> [column] [clamp|repeat], got %s!' % (where, mode, rest))
+        column = extra[0] if extra else None
+        return [mode, 'file', filePath, column, outOfBounds]
     if len(args) != tModes[mode]:
         sys.exit('ERROR! %s: T %s needs %d value(s), got %s!' % (where, mode, tModes[mode], args))
     try:
@@ -327,20 +355,24 @@ def getWallGroups(geomDict, fullCaseSetupDict, pidDict, movingPids=None):
         for group in groups:
             if group['name'] in [section for section, _, _, _ in fromBodies] and group['T'] != fileT:
                 print('\t\tNOTE: [%s] faces use its own T_DEFAULT (%s), not the %s default (%s)'
-                      % (group['name'], ' '.join(str(t) for t in group['T']), geomName, ' '.join(str(t) for t in fileT)))
+                      % (group['name'], thermalLabel(group['T']), geomName, thermalLabel(fileT)))
         moving = movingPids.get(geomName, [])
+        steady = 'GLOBAL_SIM_CONTROL' in fullCaseSetupDict and isSteady(fullCaseSetupDict)
         for group in groups:
             group['moving'] = [pid for pid in group['pids'] if pid in moving]
             if group['flow'] and group['moving']:
                 sys.exit('ERROR! [%s] %s is an %s but %s move with a body!' % (geomName, group['name'],
                                                                              group['flow']['kind'], group['moving']))
+            if steady and isThermalTable(group['T']):
+                sys.exit('ERROR! [%s] %s: time-varying T %s is not supported with steady solver %s (use rhoPimpleFoam)!'
+                         % (geomName, group['name'], group['T'][0], getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')))
             for pid in group['pids']:
                 if group['flow']:
                     uLabel = '%s: %s' % (group['flow']['kind'], flowLabel(group['flow']))
                     tLabel = 'T %g' % (group['T'][1]) if group['T'] else 'T INIT_T'
                 else:
                     uLabel = 'movingWall' if pid in moving else group['U']
-                    tLabel = ' '.join(str(t) for t in group['T'])
+                    tLabel = thermalLabel(group['T'])
                 print('\t\t%-32s %-20s %-14s %s' % ('%s_%s' % (geomName, pid), group['name'], uLabel, tLabel))
         wallGroups[geomName] = groups
     #BC_GROUPS of a FROM body are not used: its faces are one group, set by its own U_DEFAULT / T_DEFAULT
@@ -775,7 +807,7 @@ def writeBlockMeshInternal(templateLoc, geomDict, fullCaseSetupDict):
     baseCell = float(getVal(fullCaseSetupDict, 'GLOBAL_REFINEMENT', 'BASE_CELL'))
     allBox = []
     for geom in geomDict:
-        if stripExt(geom).startswith('REF-'):
+        if stripExt(geom).startswith(('REF-', 'SMP')):
             continue
         scale = float(geomDict[geom]['scale'])
         allBox.append(np.array(geometryIO.surfaceBoundingBox(caseGeomPath(geom)))*scale)
@@ -808,11 +840,12 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     #far (near a wall), a warning. The moved segment points sit in z-refined end gaps: shifted a little off any face
     baseCell = float(getVal(fullCaseSetupDict, 'GLOBAL_REFINEMENT', 'BASE_CELL'))
     meshGroups = meshGroups or {}
-    maxLevel = max([int(geomDict[geom]['refinement']) for geom in geomDict]
+    maxLevel = max([int(geomDict[geom]['refinement']) for geom in geomDict
+                    if not stripExt(geom).startswith('SMP')]
                    + [int(gapRef['level']) for gapRef in (motionInfo['gapRefs'] if motionInfo else [])]
                    + [group['level'][1] for groups in meshGroups.values() for group in groups if group['level']]
                    + [group['edgeLevel'] for groups in meshGroups.values() for group in groups
-                      if group['edgeLevel'] is not None])
+                      if group['edgeLevel'] is not None], default=0)
     point = [float(v) for v in locInMesh]
     onGrid, onFine = gridAxes(point, baseCell, 0), gridAxes(point, baseCell, maxLevel)
     if onGrid or onFine:
@@ -838,7 +871,7 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     #MESH_GROUPS EDGE_LEVEL: feature edges of the group's own STL (outline of its faces + sharp edges) at that level
     for geom in geomDict:
         geomName = stripExt(geom)
-        if not geomName.startswith('REF-'):
+        if not geomName.startswith(('REF-', 'SMP')):
             for group in meshGroups.get(geomName, []):
                 if group.get('edgeFile'):
                     featureArray.append('        { file "%s.eMesh"; scale %s; level %d; }'
@@ -857,6 +890,8 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     zeroLayers = -1 if zeroMode == 'slip' and groupLayers else 0
     for geom in geomDict:
         geomName = stripExt(geom)
+        if geomName.startswith('SMP'):
+            continue
         geomFile = geom.replace('.gz', '')
         level = geomDict[geom]['refinement']
         geometryArray.append('    %s { type triSurfaceMesh; name %s; file "%s"; scale %s; }'
@@ -918,7 +953,7 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     #gap faces: no layers, written after the file-wide entry (last matching regex wins)
     for geom in geomDict:
         geomName = stripExt(geom)
-        if not geomName.startswith('REF-'):
+        if not geomName.startswith(('REF-', 'SMP')):
             gapPids = [p for p in fullCaseSetupDict[geomName].get('GAP_PIDS', ['']) if p != '']
             for kw in gapPids:
                 layerArray.append('        "%s_.*%s.*" { nSurfaceLayers %d; }' % (geomName, kw, zeroLayers))
@@ -926,7 +961,7 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     reportLines = []
     for geom in geomDict:
         geomName = stripExt(geom)
-        if not geomName.startswith('REF-'):
+        if not geomName.startswith(('REF-', 'SMP')):
             for group in meshGroups.get(geomName, []):
                 entry = 'nSurfaceLayers %d;' % (zeroLayers) if group.get('autoNone') else group['entry']
                 if entry is None:
@@ -1082,11 +1117,85 @@ def flowEntry(geom, geomDict, group, fullCaseSetupDict, turbModel):
             % (group['name'], flow['kind'], patches, key, option, ' '.join(values)))
 
 
-def writeCasePropertiesInternal(templateLoc, geomDict, fullCaseSetupDict, wallGroups):
+def readHeatTable(filePath, column, where, caseDir):
+    #CSV with time (s) in column 0 and flux (W/m2) or power (W) in column 1 (or a named column)
+    path = os.path.expandvars(os.path.expanduser(filePath))
+    if not os.path.isabs(path):
+        path = os.path.join(caseDir, path)
+    path = os.path.normpath(path)
+    if not os.path.isfile(path):
+        sys.exit('ERROR! %s: heat table file %s not found (looked for %s)!' % (where, filePath, path))
+    rows = []
+    with open(path, newline='') as f:
+        for row in csv.reader(f):
+            row = [c.strip() for c in row]
+            if not row or all(c == '' for c in row) or row[0].startswith('#'):
+                continue
+            if len(row) == 1 and any(ch in row[0] for ch in (' ', '\t')):
+                row = row[0].split()
+            rows.append(row)
+    if not rows:
+        sys.exit('ERROR! %s: heat table file %s is empty!' % (where, filePath))
+    #detect header row: if row 0 is not all floats, treat as column names
+    try:
+        [float(v) for v in rows[0]]
+        hasHeader = False
+    except ValueError:
+        hasHeader = True
+    if hasHeader:
+        header = rows[0]
+        dataRows = rows[1:]
+        if column is not None:
+            if column not in header:
+                sys.exit('ERROR! %s: column "%s" not found in %s (columns: %s)!' % (where, column, filePath, header))
+            valCol = header.index(column)
+            if valCol == 0:
+                sys.exit('ERROR! %s: column "%s" is column 0 (reserved for time) in %s!' % (where, column, filePath))
+        else:
+            if len(header) != 2:
+                sys.exit('ERROR! %s: %s has %d columns (%s), specify which column to use!'
+                         % (where, filePath, len(header), header))
+            valCol = 1
+    else:
+        if column is not None:
+            sys.exit('ERROR! %s: column "%s" requested, but %s has no header row!' % (where, column, filePath))
+        dataRows = rows
+        if len(dataRows[0]) != 2:
+            sys.exit('ERROR! %s: headerless %s must have 2 columns (time, value), got %d!'
+                     % (where, filePath, len(dataRows[0])))
+        valCol = 1
+    if len(dataRows) == 0:
+        sys.exit('ERROR! %s: heat table file %s has no data rows!' % (where, filePath))
+    try:
+        times = np.array([float(r[0]) for r in dataRows], dtype=float)
+        values = np.array([float(r[valCol]) for r in dataRows], dtype=float)
+    except (ValueError, IndexError):
+        sys.exit('ERROR! %s: non-numeric or short row in heat table file %s!' % (where, filePath))
+    if not (np.all(np.isfinite(times)) and np.all(np.isfinite(values))):
+        sys.exit('ERROR! %s: non-finite values in heat table file %s!' % (where, filePath))
+    if len(times) > 1 and np.any(np.diff(times) <= 0):
+        sys.exit('ERROR! %s: time values in %s must increase strictly!' % (where, filePath))
+    return times, values
+
+
+def writeHeatTableFile(name, times, values, tableDir=os.path.join('constant', 'heatTables')):
+    #OpenFOAM tableFile: list of (time value) pairs under constant/heatTables/<name>
+    os.makedirs(tableDir, exist_ok=True)
+    with open(os.path.join(tableDir, name), 'w') as f:
+        f.write('%d\n(\n' % (len(times)))
+        for t, v in zip(times, values):
+            f.write('    (%.12g %.12g)\n' % (t, v))
+        f.write(')\n')
+    return '<constant>/heatTables/%s' % (name)
+
+
+def writeCasePropertiesInternal(templateLoc, geomDict, fullCaseSetupDict, wallGroups, caseDir=None):
     print('\n\tWriting caseProperties...')
+    caseDir = caseDir or os.getcwd()
     material = fullCaseSetupDict['GLOBAL_MATERIAL']
     pInit = float(material['CHARGE_PRESSURE'][0])
     tInit = float(material['INIT_T'][0])
+    steady = isSteady(fullCaseSetupDict)
     #incompressible: kinematic p relative to pRefValue 0, no T (wall thermal settings are ignored)
     incompressible = getFlow(fullCaseSetupDict) == 'incompressible'
     if incompressible:
@@ -1109,7 +1218,25 @@ def writeCasePropertiesInternal(templateLoc, geomDict, fullCaseSetupDict, wallGr
     #moving mesh: the points of static walls slide along them, slidingWallVelocity keeps the gas from leaking through
     #(noSlip leaks, movingWallVelocity drags the gas with the points)
     staticMotion = 'slidingMesh' if getMoveSections(fullCaseSetupDict) else 'stationary'
+    heatTableDir = os.path.join('constant', 'heatTables')
+    if os.path.isdir(heatTableDir):
+        shutil.rmtree(heatTableDir)
     bcArray = []
+
+    def appendWallEntry(entryName, pids, motion, uGroup, wallModel, heat, values):
+        patches = ' '.join('"%s_%s"' % (geomName, pid) for pid in pids)
+        uType = 'noSlip' if motion == 'movingMesh' else uGroup
+        if uType == 'slip':
+            options = '' if incompressible else 'heatTransfer %s;' % (heat)
+        else:
+            options = 'wallFunction %s; motion %s;' % (wallFunctionNames[wallModel], motion)
+            if not incompressible:
+                options += ' heatTransfer %s;' % (heat)
+        if incompressible:
+            values = '$:initialConditions;'
+        bcArray.append('    %s { category wall; type %s; patches (%s); options { %s } values { %s } }'
+                       % (entryName, uType, patches, options, values))
+
     for geom in geomDict:
         geomName = stripExt(geom)
         if geomName not in wallGroups:
@@ -1129,31 +1256,77 @@ def writeCasePropertiesInternal(templateLoc, geomDict, fullCaseSetupDict, wallGr
                 print('\t\tWARNING: %s group %s is slip on a moving mesh: its faces leak gas where their points slide '
                       '(about 0.5-1 %% of the mass per cycle in tests). Use noSlip for a sealed wall'
                       % (geomName, group['name']))
-            for pids, motion, suffix in ((static, staticMotion, ''), (moving, 'movingMesh', '_moving')):
-                if len(pids) == 0:
-                    continue
-                patches = ' '.join('"%s_%s"' % (geomName, pid) for pid in pids)
-                mode = group['T'][0]
-                heat = {'adiabatic': 'adiabatic', 'fixed': 'fixedTemperature',
-                        'convective': 'convective', 'flux': 'heatFlux'}[mode]
-                values = '$:initialConditions;'
+            mode = group['T'][0]
+            tableMode = isThermalTable(group['T'])
+            if steady and tableMode:
+                sys.exit('ERROR! [%s] %s: time-varying T %s is not supported with steady solver %s (use rhoPimpleFoam)!'
+                         % (geomName, group['name'], mode, getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')))
+            #power (W) applies per patch in OpenFOAM: for multi-PID groups, split total Q across PIDs by surface area
+            if mode == 'power' and not incompressible and len(group['pids']) > 1:
+                pidAreas = {pid: pidArea(geom, geomDict, [pid]) for pid in group['pids']}
+                totalArea = sum(pidAreas.values())
+                if totalArea <= 0.0:
+                    sys.exit('ERROR! [%s] %s: zero surface area for power BC!' % (geomName, group['name']))
+                if tableMode:
+                    _, _, filePath, column, oob = group['T']
+                    times, vals = readHeatTable(filePath, column, '[%s] %s' % (geomName, group['name']), caseDir)
+                    partsText = ', '.join('%s: %.3g%%' % (p, 100.0*pidAreas[p]/totalArea) for p in group['pids'])
+                    print('\t\tpower %s: time-varying table split by area across %d PIDs (%s)'
+                          % (group['name'], len(group['pids']), partsText))
+                    heatOpt = 'heatPowerTableRepeat' if oob == 'repeat' else 'heatPowerTable'
+                    for pid in group['pids']:
+                        frac = pidAreas[pid]/totalArea
+                        entryName = '%s_%s' % (group['name'], pid)
+                        tableName = entryName if entryName.startswith(geomName) else '%s_%s' % (geomName, entryName)
+                        tRef = writeHeatTableFile(tableName, times, vals*frac, heatTableDir)
+                        motion = 'movingMesh' if pid in moving else staticMotion
+                        values = '$:initialConditions; QFile "%s";' % (tRef)
+                        appendWallEntry(entryName, [pid], motion, group['U'], wallModel, heatOpt, values)
+                else:
+                    totalQ = group['T'][1]
+                    partsText = ', '.join('%s: %.4g W' % (p, totalQ*pidAreas[p]/totalArea) for p in group['pids'])
+                    print('\t\tpower %s: %.4g W split by area across %d PIDs (%s)'
+                          % (group['name'], totalQ, len(group['pids']), partsText))
+                    for pid in group['pids']:
+                        qPid = totalQ*pidAreas[pid]/totalArea
+                        entryName = '%s_%s' % (group['name'], pid)
+                        motion = 'movingMesh' if pid in moving else staticMotion
+                        values = '$:initialConditions; Q %.9g;' % (qPid)
+                        appendWallEntry(entryName, [pid], motion, group['U'], wallModel, 'heatPower', values)
+                continue
+            #single-PID power, or any adiabatic / fixed / convective / flux BC
+            oob = group['T'][4] if tableMode else 'clamp'
+            heat = {'adiabatic': 'adiabatic', 'fixed': 'fixedTemperature', 'convective': 'convective',
+                    'flux': ('heatFluxTableRepeat' if oob == 'repeat' else 'heatFluxTable') if tableMode else 'heatFlux',
+                    'power': ('heatPowerTableRepeat' if oob == 'repeat' else 'heatPowerTable') if tableMode else 'heatPower'}[mode]
+            values = '$:initialConditions;'
+            if not incompressible:
                 if mode == 'fixed':
                     values += ' T uniform %.9g;' % (group['T'][1])
                 elif mode == 'convective':
                     values += ' h %.9g; Ta %.9g;' % (group['T'][1], group['T'][2])
                 elif mode == 'flux':
-                    values += ' q %.9g;' % (group['T'][1])
-                uType = 'noSlip' if motion == 'movingMesh' else group['U']
-                if uType == 'slip':
-                    options = '' if incompressible else 'heatTransfer %s;' % (heat)
-                else:
-                    options = 'wallFunction %s; motion %s;' % (wallFunctionNames[wallModel], motion)
-                    if not incompressible:
-                        options += ' heatTransfer %s;' % (heat)
-                if incompressible:
-                    values = '$:initialConditions;'
-                bcArray.append('    %s%s { category wall; type %s; patches (%s); options { %s } values { %s } }'
-                               % (group['name'], suffix, uType, patches, options, values))
+                    if tableMode:
+                        _, _, filePath, column, oob = group['T']
+                        times, vals = readHeatTable(filePath, column, '[%s] %s' % (geomName, group['name']), caseDir)
+                        tableName = group['name'] if group['name'].startswith(geomName) else '%s_%s' % (geomName, group['name'])
+                        tRef = writeHeatTableFile(tableName, times, vals, heatTableDir)
+                        values += ' qFile "%s";' % (tRef)
+                    else:
+                        values += ' q %.9g;' % (group['T'][1])
+                elif mode == 'power':
+                    if tableMode:
+                        _, _, filePath, column, oob = group['T']
+                        times, vals = readHeatTable(filePath, column, '[%s] %s' % (geomName, group['name']), caseDir)
+                        tableName = group['name'] if group['name'].startswith(geomName) else '%s_%s' % (geomName, group['name'])
+                        tRef = writeHeatTableFile(tableName, times, vals, heatTableDir)
+                        values += ' QFile "%s";' % (tRef)
+                    else:
+                        values += ' Q %.9g;' % (group['T'][1])
+            for pids, motion, suffix in ((static, staticMotion, ''), (moving, 'movingMesh', '_moving')):
+                if len(pids) == 0:
+                    continue
+                appendWallEntry('%s%s' % (group['name'], suffix), pids, motion, group['U'], wallModel, heat, values)
     with open('%s/defaultDicts/system/caseProperties' % (templateLoc)) as f:
         text = f.read()
     text = text.replace('<INITIAL_CONDITIONS>', '\n'.join('    ' + s for s in initArray))
@@ -1239,6 +1412,97 @@ def writeFanBaffles(geomDict, fullCaseSetupDict):
         f.write('//fan baffles from the FAN faceZones (written by internalSetup)\ninternalFacesOnly true;\n\n')
         f.write('baffles\n{\n%s\n}\n' % ('\n'.join(baffles)))
     return fans
+
+
+#----- sample parts (SMP-<name>: surfaceFieldValue / volFieldValue function objects)
+
+smpTypes = ('surface', 'faceZone', 'volume')
+smpSurfaceOps = (
+    'min', 'max', 'sum', 'sumMag', 'average', 'areaAverage', 'areaIntegrate',
+    'areaNormalAverage', 'areaNormalIntegrate', 'CoV', 'uniformity',
+    'weightedSum', 'weightedAverage', 'weightedAreaAverage', 'weightedAreaIntegrate', 'weightedUniformity',
+    'absWeightedSum', 'absWeightedAverage', 'absWeightedAreaAverage', 'absWeightedAreaIntegrate', 'absWeightedUniformity',
+)
+smpVolumeOps = (
+    'min', 'max', 'sum', 'sumMag', 'average', 'volAverage', 'volIntegrate', 'CoV',
+    'weightedSum', 'weightedAverage', 'weightedVolAverage', 'weightedVolIntegrate',
+)
+
+
+def getSamples(geomDict, fullCaseSetupDict):
+    #one entry per SMP geometry: surface (sampledTriSurfaceMesh), faceZone, or volume (cellZone)
+    samples = []
+    smpGeoms = [geom for geom in geomDict if stripExt(geom).startswith('SMP')]
+    if not smpGeoms:
+        return samples
+    print('\n\tSetting up sample parts (SMP)...')
+    incompressible = getFlow(fullCaseSetupDict) == 'incompressible'
+    defaultFields = ['p', 'U'] if incompressible else ['p', 'T', 'U', 'rho']
+    for geom in smpGeoms:
+        geomName = stripExt(geom)
+        setup = fullCaseSetupDict.get(geomName, {})
+        smpType = setup.get('TYPE', ['surface'])[0].strip() or 'surface'
+        if smpType not in smpTypes:
+            sys.exit('ERROR! [%s] TYPE must be one of %s, got %s!' % (geomName, ' | '.join(smpTypes), smpType))
+        fields = [v for v in setup.get('FIELDS', ['auto']) if v != '']
+        if not fields or (len(fields) == 1 and fields[0].lower() == 'auto'):
+            fields = list(defaultFields)
+        if 'phi' in fields and smpType != 'faceZone':
+            sys.exit('ERROR! [%s] field "phi" requires TYPE = faceZone (or use U with areaNormalIntegrate for TYPE = surface)!'
+                     % (geomName))
+        ops = [v for v in setup.get('OPERATIONS', ['auto']) if v != '']
+        if not ops or (len(ops) == 1 and ops[0].lower() == 'auto'):
+            ops = ['volAverage'] if smpType == 'volume' else ['areaAverage']
+        validOps = smpVolumeOps if smpType == 'volume' else smpSurfaceOps
+        for op in ops:
+            if op not in validOps:
+                sys.exit('ERROR! [%s] operation "%s" is invalid for TYPE = %s (valid: %s)!'
+                         % (geomName, op, smpType, ', '.join(validOps)))
+        weightField = ''.join(setup.get('WEIGHT_FIELD', [''])).strip()
+        if any(op.startswith(('weighted', 'absWeighted')) for op in ops) and not weightField:
+            sys.exit('ERROR! [%s] weighted operation requires WEIGHT_FIELD!' % (geomName))
+        wfRaw = ''.join(setup.get('WRITE_FIELDS', ['no'])).strip().lower() or 'no'
+        if wfRaw not in ('yes', 'no', 'true', 'false'):
+            sys.exit('ERROR! [%s] WRITE_FIELDS must be yes or no, got %s!' % (geomName, wfRaw))
+        writeFields = wfRaw in ('yes', 'true')
+        writeControl = ''.join(setup.get('WRITE_CONTROL', ['timeStep'])).strip() or 'timeStep'
+        if writeControl not in ('timeStep', 'writeTime'):
+            sys.exit('ERROR! [%s] WRITE_CONTROL must be timeStep or writeTime, got %s!' % (geomName, writeControl))
+        wiRaw = ''.join(setup.get('WRITE_INTERVAL', ['1'])).strip() or '1'
+        try:
+            writeInterval = int(wiRaw)
+        except ValueError:
+            writeInterval = 0
+        if writeInterval < 1:
+            sys.exit('ERROR! [%s] WRITE_INTERVAL must be a positive integer, got %s!' % (geomName, wiRaw))
+        scale = float(geomDict[geom]['scale'])
+        shortName = geomName[4:] if geomName.startswith('SMP-') else geomName
+        surfaceFile = '%s.stl' % (geomName) if abs(scale - 1.0) > 1e-12 else geom.replace('.gz', '')
+        samples.append({
+            'name': geomName, 'shortName': shortName, 'geom': geom, 'surfaceFile': surfaceFile,
+            'scale': scale, 'type': smpType, 'fields': fields, 'operations': ops,
+            'weightField': weightField, 'writeFields': writeFields,
+            'writeControl': writeControl, 'writeInterval': writeInterval,
+        })
+        print('\t\t%s: type %s, fields (%s), operations (%s), %s'
+              % (geomName, smpType, ' '.join(fields), ' '.join(ops),
+                 'writeTime' if writeControl == 'writeTime' else 'every %d step(s)' % (writeInterval)))
+    return samples
+
+
+def writeSampleGeometry(samples, mshDir, triDir=os.path.join('constant', 'triSurface')):
+    #write scaled STL copies in triDir when scale != 1 (sampledTriSurfaceMesh and topoSet read unscaled STLs)
+    for s in samples:
+        if abs(s['scale'] - 1.0) <= 1e-12:
+            continue
+        os.makedirs(triDir, exist_ok=True)
+        tris = geometryIO.readSurfaceTriangles(os.path.join(mshDir, s['geom']))
+        scaled = dict((pid, t*s['scale']) for pid, t in tris.items())
+        for name in (s['geom'], s['surfaceFile']):
+            p = os.path.join(triDir, name)
+            if os.path.islink(p) or os.path.isfile(p):
+                os.remove(p)
+        motionUtilities.writeStlTriangles(os.path.join(triDir, s['surfaceFile']), scaled)
 
 
 #----- porous media (POR-<name>: Darcy-Forchheimer pressure drop, heat exchange with the matrix)
@@ -2715,14 +2979,16 @@ def getDecomp(fullCaseSetupDict):
     return method, n
 
 
-def functionObject(name, entries, fieldWriter=False):
-    #one function object block, written every time step
+def functionObject(name, entries, fieldWriter=False, writeControl='timeStep', writeInterval=1):
+    #one function object block, written every writeInterval time steps (or writeTime)
     #fieldWriter: execute every step but only write the field at write times (else a time dir every step)
     lines = ['%s' % (name), '{'] + ['    %-15s %s' % (key, val) for key, val in entries]
     if fieldWriter:
         lines += ['    executeControl  timeStep;', '    executeInterval 1;', '    writeControl    writeTime;', '}']
+    elif writeControl == 'writeTime':
+        lines += ['    writeControl    writeTime;', '}']
     else:
-        lines += ['    writeControl    timeStep;', '    writeInterval   1;', '}']
+        lines += ['    writeControl    %s;' % (writeControl), '    writeInterval   %d;' % (writeInterval), '}']
     return '\n'.join(lines)
 
 
@@ -2740,7 +3006,7 @@ def minMaxFields(fullCaseSetupDict):
     return fields
 
 
-def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None, porous=None):
+def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None, porous=None, samples=None):
     #gas averages, mass (must stay constant in a closed volume) and wall heat flux for compressible runs,
     #pressure force per moving body and area-averaged p on each motion face (both flow types)
     #gas volume for post: V = volIntegrate(rho)/volAverage(rho), no extra function object needed
@@ -2830,6 +3096,39 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                                                               ('regionType', 'patch;'), ('name', '%s;' % (zone.patch)),
                                                               ('operation', 'areaAverage;'), ('fields', '(p);'),
                                                               ('writeFields', 'false;')]))
+    for s in (samples or []):
+        if s['writeFields'] and s['writeControl'] == 'timeStep':
+            print('\t\tNOTE: [%s] WRITE_FIELDS yes with WRITE_CONTROL timeStep writes %s fields every %d step(s)'
+                  % (s['name'], 'volume' if s['type'] == 'volume' else 'surface', s['writeInterval']))
+        for op in s['operations']:
+            foName = 'smp_%s_%s' % (s['shortName'], op)
+            weighted = op.startswith(('weighted', 'absWeighted'))
+            if s['type'] == 'volume':
+                entries = [('type', 'volFieldValue;'), ('libs', '(fieldFunctionObjects);'),
+                           ('regionType', 'cellZone;'), ('name', '%s;' % (s['name'])),
+                           ('operation', '%s;' % (op))]
+                if s['weightField'] and weighted:
+                    entries.append(('weightField', '%s;' % (s['weightField'])))
+                entries += [('fields', '(%s);' % (' '.join(s['fields']))),
+                            ('writeFields', 'true;' if s['writeFields'] else 'false;')]
+            else:
+                entries = [('type', 'surfaceFieldValue;'), ('libs', '(fieldFunctionObjects);')]
+                if s['type'] == 'surface':
+                    entries += [('regionType', 'sampledSurface;'), ('name', '%s;' % (s['name'])),
+                                ('sampledSurfaceDict',
+                                 '{ type sampledTriSurfaceMesh; surface "%s"; source cells; interpolate true; }'
+                                 % (s['surfaceFile']))]
+                else:
+                    entries += [('regionType', 'faceZone;'), ('name', '%s;' % (s['name']))]
+                entries.append(('operation', '%s;' % (op)))
+                if s['weightField'] and weighted:
+                    entries.append(('weightField', '%s;' % (s['weightField'])))
+                entries += [('fields', '(%s);' % (' '.join(s['fields']))),
+                            ('writeFields', 'true;' if s['writeFields'] else 'false;')]
+                if s['writeFields']:
+                    entries.append(('surfaceFormat', 'vtk;'))
+            fos.append(functionObject(foName, entries, writeControl=s['writeControl'],
+                                      writeInterval=s['writeInterval']))
     with open('system/internalFunctionObjects', 'w') as f:
         f.write('\n'.join(fos) + '\n')
 
@@ -3356,7 +3655,35 @@ def writeRemeshMeshes(motionInfo, mshDir):
         print('\t\tmeshes/%s: geometry at %.1f deg' % (name, np.mod(mAngle, 360.0)))
 
 
-def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
+def writeTopoSetDict(motionInfo, samples=None):
+    actions = []
+    if motionInfo:
+        for zone in motionInfo['zones']:
+            actions.append('    { name %sSet; type faceSet; action new; source patchToFace; patch "%s"; }'
+                           % (zone.name, zone.patch))
+            actions.append('    { name %s; type faceZoneSet; action new; source setToFaceZone; faceSet %sSet; }'
+                           % (zone.name, zone.name))
+    for s in (samples or []):
+        if s['type'] == 'faceZone':
+            actions.append('    { name %s; type faceZoneSet; action new; source searchableSurfaceToFaceZone; '
+                           'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (s['name'], s['surfaceFile']))
+        elif s['type'] == 'volume':
+            actions.append('    { name %sSet; type cellSet; action new; source searchableSurfaceToCell; '
+                           'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (s['name'], s['surfaceFile']))
+            actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
+                           % (s['name'], s['name']))
+    path = os.path.join('system', 'topoSetDict')
+    if actions:
+        os.makedirs('system', exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('FoamFile { version 2.0; format ascii; class dictionary; object topoSetDict; }\n\n')
+            f.write('//motion and sample zones (written by internalSetup)\nactions\n(\n%s\n);\n'
+                    % ('\n'.join(actions)))
+    elif os.path.isfile(path):
+        os.remove(path)
+
+
+def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None):
     #tables, dynamicMeshDict, topoSetDict (motion zones), pointDisplacement, controlDictMotion
     print('\n\tWriting mesh motion dicts...')
     zones = motionInfo['zones']
@@ -3408,15 +3735,7 @@ def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict):
                       for zone in zones]
         copyTemplate(templateLoc, 'constant/dynamicMeshDict', 'constant/dynamicMeshDict',
                      {'INTERPOLATION_TABLES': '\n'.join(tableLines)})
-    actions = []
-    for zone in zones:
-        actions.append('    { name %sSet; type faceSet; action new; source patchToFace; patch "%s"; }'
-                       % (zone.name, zone.patch))
-        actions.append('    { name %s; type faceZoneSet; action new; source setToFaceZone; faceSet %sSet; }'
-                       % (zone.name, zone.name))
-    with open('system/topoSetDict', 'w') as f:
-        f.write('FoamFile { version 2.0; format ascii; class dictionary; object topoSetDict; }\n\n')
-        f.write('//motion zones from the zone patches (written by internalSetup)\nactions\n(\n%s\n);\n' % ('\n'.join(actions)))
+    writeTopoSetDict(motionInfo, samples)
     copyTemplate(templateLoc, 'system/pointDisplacement', 'system/pointDisplacement', {})
     #one cycle of mesh motion only for the dry run: written MOTION_FRAMES times (mesh images), steps of 5 deg or less
     freq = motionInfo['freq']
@@ -3568,7 +3887,7 @@ def clusterSettings(fullCaseSetupDict):
 
 
 def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=None, fanNames=None, motionInfo=None,
-                        warmStart=None):
+                        warmStart=None, samples=None):
     #writing runScript, postScript, motionCheckScript and submitScript from clusterDict
     print('\n\tWriting scripts...')
     os.makedirs('system', exist_ok=True)
@@ -3577,7 +3896,11 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
         clusterDict = json.load(f)
     solver = getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')
     motionSteps = ['topoSet', 'reorderFaceZones', 'pointDisplacement', 'motionCheck', 'meshImages']
-    skipSteps = list(motionSteps) if not motionZones else []
+    hasSampleTopoSet = bool(samples and any(s['type'] in ('faceZone', 'volume') for s in samples))
+    if motionZones:
+        skipSteps = []
+    else:
+        skipSteps = [s for s in motionSteps if not (s == 'topoSet' and hasSampleTopoSet)]
     #the library (crank drive, slidingWallVelocity) is compiled in the job for moving meshes (wmake skips it when up to date)
     if not motionZones:
         skipSteps.append('compileLib')
@@ -3708,7 +4031,7 @@ def hasPressureBC(wallGroups):
                for groups in wallGroups.values() for group in groups)
 
 
-def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None):
+def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None):
     #marker for postRun, resolved BC groups and the start crank angle for post
     fullCaseSetupDict['SETUP_INFO'] = {'TOOL': ['internal'], 'VERSION': [__version__],
                                         'FLOW': [getFlow(fullCaseSetupDict)],
@@ -3734,4 +4057,9 @@ def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None):
                 kindDict[group['name']] = ['wall']
     fullCaseSetupDict['BC_GROUPS_RESOLVED'] = groupDict
     fullCaseSetupDict['BC_GROUP_KINDS'] = kindDict
+    if samples:
+        fullCaseSetupDict['SMP_RESOLVED'] = {
+            s['name']: [s['type']] + ['smp_%s_%s' % (s['shortName'], op) for op in s['operations']]
+            for s in samples
+        }
     return fullCaseSetupDict

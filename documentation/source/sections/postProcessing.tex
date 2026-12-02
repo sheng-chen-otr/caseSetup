@@ -155,7 +155,7 @@ The name in each \codeword{VIEWS} list must exactly match a key in the custom vi
 \begin{lstlisting}
     [FRONT_WING_PRESSURE]
     ENABLE = True
-    PATCH_PATTERN = frontWing.*
+    PATCH_PATTERN = .*fw.*
     NORMAL = default
     Y_RANGE = default
     N_PLANES = 11
@@ -164,7 +164,7 @@ The name in each \codeword{VIEWS} list must exactly match a key in the custom vi
 
     [REAR_WING_PRESSURE]
     ENABLE = True
-    PATCH_PATTERN = rearWing.*
+    PATCH_PATTERN = .*rw.*
     NORMAL = default
     Y_RANGE = default
     N_PLANES = 11
@@ -173,13 +173,13 @@ The name in each \codeword{VIEWS} list must exactly match a key in the custom vi
 \end{lstlisting}
 The default patch patterns are case-insensitive regular expressions. The default \codeword{NORMAL} is the SAE y direction, \codeword{(0 1 0)}. \codeword{Y_RANGE = default} samples from \codeword{CREF_y - 0.5 WREF} to \codeword{CREF_y + 0.5 WREF}; an explicit range can be supplied as two values, for example \codeword{[-0.4,0.4]}. \codeword{N_PLANES} controls the number of evenly spaced planes. A different three-component plane normal can be supplied instead of \codeword{default}.
 
-Each intersection is written as a CSV file containing \codeword{x}, \codeword{y}, \codeword{z} and \codeword{CpMean} columns under \codeword{OUTPUT_DIR}. Both sections are disabled by default. This feature writes CSV data only and does not alter the existing surface, slice or LIC image generation.
+Each intersection is written as a CSV file containing \codeword{x}, \codeword{y}, \codeword{z} and \codeword{CpMean} columns under \codeword{OUTPUT_DIR}. Both sections are enabled by default in \codeword{postUtilities/default/pvPostSetup} (and omitted from \codeword{setupTemplates/default/defaultPost/pvPostSetup}). This feature writes CSV data only and does not alter the existing surface, slice or LIC image generation.
 
-For a generated cluster case, enable the required sections in the case copy of \codeword{pvPostSetup} before submitting the post-processing job. The standard \codeword{postPro} workflow runs \codeword{pvPost.py} first, creating the CSV files when the sections are enabled, and then runs \codeword{postRun.py --wingPressure} to create the plots. No additional cluster setting is required beyond enabling the relevant section; the command is included in the \codeword{post} section of the selected \codeword{clusterDict} template.
+For a generated cluster case, enable the required sections in the case copy of \codeword{pvPostSetup} before submitting the post-processing job. The standard \codeword{postPro} workflow runs \codeword{pvPost.py} first, creating the CSV files when the sections are enabled, and then runs \codeword{postRun.py --wingPlots} to create the plots. No additional cluster setting is required beyond enabling the relevant section; the command is included in the \codeword{post} section of the selected \codeword{clusterDict} template.
 
 For local or manual processing, run \codeword{postRun.py} after \codeword{pvPost.py} has completed. The selected cases are supplied with \codeword{--trial}:
 \begin{lstlisting}
-    python postUtilities/postRun.py --wingPressure \
+    python postUtilities/postRun.py --wingPlots \
         --trial case001 case002 --saveFormat png
 \end{lstlisting}
 For each selected case, \codeword{postRun.py} reads the available wing CSV files, plots \codeword{CpMean} against \codeword{x} for each y plane, and writes \codeword{frontWing_CpMean_vs_x.png} and \codeword{rearWing_CpMean_vs_x.png} under \codeword{postProcessing/wingPressure}. The pressure-coefficient axis is inverted using the conventional aerodynamic presentation. Cases without enabled wing extraction or matching CSV files are reported and skipped.

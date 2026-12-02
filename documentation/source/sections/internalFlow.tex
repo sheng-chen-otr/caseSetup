@@ -67,8 +67,9 @@ Every geometry file needs a prefix that says what the whole body is:
     \item \codeword{FAN} - an internal planar disk across a duct or pipe. The fan creates a pressure jump; it is described in the Fans section.
     \item \codeword{POR} - a closed porous region for Darcy--Forchheimer drag and optional matrix heat transfer.
     \item \codeword{REF} - a closed surface used to request refinement inside it, at the level in the GEOM column. It does not create patches, PIDs or an addon section.
+    \item \codeword{SMP} - a sample surface or closed volume used to sample fields over time (not meshed by \codeword{snappyHexMesh}; see Section~\ref{sec:smp}).
 \end{itemize}
-\codeword{REGN} and \codeword{SMP} prefixes are not supported yet. Set up a regenerator as a \codeword{POR} zone; sample surfaces are not available.
+\codeword{REGN} is not supported yet; set up a regenerator as a \codeword{POR} zone.
 
 Name each face group in an STL \codeword{solid} or OBJ group. These names are the PIDs. \codeword{snappyHexMesh} writes each PID as a patch named \codeword{<fileName>_<pid>}, for example \codeword{WALL-chamber_hot}. Select PIDs in the setup file with keywords; each keyword matches every PID that contains it, without case sensitivity. Before writing the case, the tool checks the matches and prints the patch, group, U and T conditions.
 
@@ -99,7 +100,10 @@ Add a section for each \codeword{WALL} or \codeword{MOVE} geometry. Use the geom
         \item \codeword{adiabatic} - zero gradient.
         \item \codeword{fixed <T>} - fixed temperature in K.
         \item \codeword{convective <h> <Ta>} - heat transfer coefficient (W/m$^2$K) to an ambient temperature (K).
-        \item \codeword{flux <q>} - fixed heat flux in W/m$^2$.
+        \item \codeword{flux <q>} - fixed heat flux in W/m$^2$ (positive into the fluid).
+        \item \codeword{power <Q>} - fixed total heat rate in W (positive into the fluid; split by surface area when a group matches multiple PIDs).
+        \item \codeword{flux file <path> [column] [clamp|repeat]} - time-varying heat flux in W/m$^2$ from a CSV file (time in column 0; defaults to \codeword{clamp} outside the table range, transient solvers only).
+        \item \codeword{power file <path> [column] [clamp|repeat]} - time-varying total heat rate in W from a CSV file (same format as \codeword{flux file}, split by surface area across multi-PID groups, transient solvers only).
     \end{itemize}
     A PID cannot belong to two groups, and every keyword must match at least one PID. PIDs that are not assigned to a group go into \codeword{<file>_default}.
     \item \codeword{ANCHOR_PIDS} [\codeword{str}] - flat faces that hold the mesh still for the motion solver, normally the hot and cold end faces (\codeword{WALL} only). Add any fixed step or port end that lies between an anchor and a moving body, otherwise its faces move with the mesh. The setup warns about such faces.
@@ -108,6 +112,29 @@ Add a section for each \codeword{WALL} or \codeword{MOVE} geometry. Use the geom
     \item \codeword{MESH_GROUPS} [\codeword{str}] - surface refinement and wall layers per PID, see below.
 \end{itemize}
 Moving faces always use \codeword{movingWallVelocity}, regardless of the U setting. An incompressible \codeword{pimpleFoam} case has no temperature field, so the T settings are ignored and the setup prints a note.
+
+\subsection{Sample Parts (SMP)}
+\label{sec:smp}
+An \codeword{SMP-<name>} geometry file in \codeword{[GEOMETRY] GEOM} defines a sampling surface or closed volume that is never meshed by \codeword{snappyHexMesh} (the refinement/layers/expansion/wallmodel columns are ignored, though \codeword{scale} is applied to a copy in \codeword{constant/triSurface} when $\neq 1$). Each part gets an \codeword{[SMP-<name>]} section:
+\begin{lstlisting}
+    [SMP-mid]
+    TYPE = surface
+    FIELDS = auto
+    OPERATIONS = auto
+    WEIGHT_FIELD =
+    WRITE_FIELDS = no
+    WRITE_CONTROL = timeStep
+    WRITE_INTERVAL = 1
+\end{lstlisting}
+\begin{itemize}
+    \item \codeword{TYPE} - \codeword{surface} (default: \codeword{surfaceFieldValue} on a \codeword{sampledTriSurfaceMesh}), \codeword{faceZone} (\codeword{topoSet} \codeword{searchableSurfaceToFaceZone}, required for \codeword{phi}), or \codeword{volume} (closed STL; \codeword{topoSet} \codeword{searchableSurfaceToCell} to \codeword{cellZone} with \codeword{volFieldValue}).
+    \item \codeword{FIELDS} - \codeword{auto} (\codeword{p T U rho} for compressible, \codeword{p U} for incompressible) or a space-separated list of fields.
+    \item \codeword{OPERATIONS} - \codeword{auto} (\codeword{areaAverage} for \codeword{surface}/\codeword{faceZone}, \codeword{volAverage} for \codeword{volume}) or one or more OpenFOAM \codeword{surfaceFieldValue}/\codeword{volFieldValue} operations (e.g. \codeword{areaIntegrate}, \codeword{areaNormalIntegrate}, \codeword{sum}, \codeword{volIntegrate}, \codeword{weightedAreaAverage}). Each operation writes a function object \codeword{smp_<name>_<operation>}.
+    \item \codeword{WEIGHT_FIELD} - weighting field (required for \codeword{weighted*} / \codeword{absWeighted*} operations).
+    \item \codeword{WRITE_FIELDS} - \codeword{yes} or \codeword{no} (default). When \codeword{yes} on \codeword{surface}/\codeword{faceZone}, writes VTK surface fields.
+    \item \codeword{WRITE_CONTROL}, \codeword{WRITE_INTERVAL} - \codeword{timeStep} (default, every \codeword{WRITE_INTERVAL} steps) or \codeword{writeTime}.
+\end{itemize}
+\codeword{postInternal.py} time-averages every \codeword{smp_*} output over the averaging window and adds \codeword{SMP_<name>_<FIELD>[_<COMP>]_<OP>} to \codeword{summary.csv}.
 
 \subsection{Mesh Groups}
 The \codeword{GEOM} line sets the surface level and layer settings for the whole file. Use \codeword{MESH_GROUPS} to override them for selected PIDs. As with \codeword{BC_GROUPS}, define mesh groups in the \codeword{WALL} or \codeword{MOVE} section. For a \codeword{FROM} body, set the groups in the section for the geometry file that contains its faces:
@@ -794,7 +821,7 @@ Each image has a title with the case, panel, variable, time and crank angle. Run
 \end{lstlisting}
 
 \subsubsection{Copy Back to Google Drive}
-\codeword{postUtilities/copyBackInternal.py} uploads the run data of a case to \codeword{<folder>/<JOB>/<case>/} on Google Drive, keeping the case's own sub-paths: logs and Slurm \codeword{.out} files, \codeword{internalSetup}, \codeword{fullCaseSetupDict}, \codeword{pvPostInternalSetup}, \codeword{summary.csv} and the plots, every \codeword{postProcessing/**/*.dat}, the images and the videos. Only new or changed files are uploaded (MD5 compared with the copy on Drive). It is the last step of \codeword{postScript} when \codeword{COPY_BACK = True} (\codeword{[GLOBAL_COMPUTE_SETUP]}), and can be run by hand:
+\codeword{postUtilities/copyBackInternal.py} uploads the run data of a case to \codeword{<folder>/<JOB>/<case>/} on Google Drive, keeping the case's own sub-paths: logs and Slurm \codeword{.out} files, \codeword{internalSetup}, \codeword{fullCaseSetupDict}, \codeword{pvPostInternalSetup}, \codeword{summary.csv} and the plots, every \codeword{postProcessing/**/*.dat}, the images and the videos. Only new or changed files are uploaded (MD5 compared with the copy on Drive). It is the last step of \codeword{postScript} when \codeword{COPY_BACK = True} (\codeword{[CLUSTER_ENVIRONMENT]}), and can be run by hand:
 \begin{lstlisting}
     python3 /path/to/caseSetup/postUtilities/copyBackInternal.py [cases ...] [--dryRun] [--noImages]
 \end{lstlisting}
@@ -1070,7 +1097,7 @@ p = p_m + p_a \cos(\theta - \varphi), \qquad p_a = 20\,\textrm{kPa}, \quad \varp
 \subsection{Limitations}
 \begin{itemize}
     \item Motion is along z. Bodies must be in line; side-by-side alpha engines are not supported.
-    \item The mesh-motion methods are \codeword{displacementInterpolation} and the custom crank-driven version. Sample surfaces (\codeword{SMP}) are not available.
+    \item The mesh-motion methods are \codeword{displacementInterpolation} and the custom crank-driven version.
     \item Model a regenerator or heater/cooler core as a porous zone (Section~\ref{sec:porous}). For a supported porous matrix, set two \codeword{SOLID_T} values for a linear start temperature, for example \codeword{SOLID_T = 600 300}. The random-fibre model takes one start temperature.
     \item There is no \codeword{--continue} option. For crank-driven runs, update \codeword{N_CYCLES} and rewrite the controlDict with \codeword{-d}; the crank table repeats. For prescribed motion, rerun the full setup to extend the motion tables.
     \item Remeshing does not support \codeword{FAN} baffles.

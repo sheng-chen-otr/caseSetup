@@ -569,7 +569,92 @@ def porousSummary(post, t0, t1):
     return results
 
 
-#----- summary
+def readSampleDat(foDir):
+    #surfaceFieldValue*.dat or volFieldValue*.dat in <foDir>/<startTime>/, keeping vector (x y z) components aligned
+    files = []
+    for timeDir in glob.glob(os.path.join(foDir, '*')):
+        try:
+            start = float(os.path.basename(timeDir))
+        except ValueError:
+            continue
+        for pat in ('surfaceFieldValue*.dat', 'volFieldValue*.dat'):
+            for path in glob.glob(os.path.join(timeDir, pat)):
+                files.append((start, os.path.getmtime(path), path))
+    columns, data = None, []
+    for start, mtime, path in sorted(files):
+        names, rows, expNames = None, [], None
+        with open(path, errors='replace') as f:
+            for line in f:
+                if line.startswith('#'):
+                    if re.match(r'^#\s*Time\b', line):
+                        names = line.lstrip('#').split()
+                        expNames = None
+                    continue
+                tokens = re.findall(r'\([^)]*\)|\S+', line)
+                if not tokens or names is None or len(tokens) != len(names):
+                    continue
+                try:
+                    rowVals = []
+                    curNames = [] if expNames is None else None
+                    for colName, tok in zip(names, tokens):
+                        if tok.startswith('(') and tok.endswith(')'):
+                            parts = [float(v) for v in tok[1:-1].split()]
+                            rowVals.extend(parts)
+                            if curNames is not None:
+                                if len(parts) == 3:
+                                    curNames.extend(['%s_X' % (colName), '%s_Y' % (colName), '%s_Z' % (colName)])
+                                else:
+                                    curNames.extend(['%s_%d' % (colName, idx) for idx in range(len(parts))])
+                        else:
+                            rowVals.append(float(tok))
+                            if curNames is not None:
+                                curNames.append(colName)
+                    if expNames is None:
+                        expNames = curNames
+                    rows.append(rowVals)
+                except ValueError:
+                    continue
+        if not rows or expNames is None:
+            continue
+        rows = np.array(rows)
+        columns = expNames
+        if data:
+            data = [d[d[:, 0] < rows[0, 0]] for d in data]
+        data.append(rows)
+    if not data:
+        return None, None
+    return columns, np.vstack(data)
+
+
+def sampleSummary(post, t0, t1):
+    #SMP sample parts over t0..t1: SMP_<name>_<FIELD>[_<COMP>]_<OP>
+    results = {}
+    for foDir in sorted(glob.glob(os.path.join(post, 'smp_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        base = os.path.basename(foDir)[len('smp_'):]
+        if '_' not in base:
+            continue
+        smpName = base.rsplit('_', 1)[0]
+        names, rows = readSampleDat(foDir)
+        if rows is None:
+            continue
+        sel = window(rows[:, 0], t0, t1)
+        for k, col in enumerate(names[1:], start=1):
+            m = re.match(r'^([^(]+)\(([^)]+)\)(?:_([XYZ0-9]+))?$', col)
+            if m:
+                op, field, comp = m.group(1), m.group(2), m.group(3)
+                key = 'SMP_%s_%s%s_%s' % (smpName, field.upper(), '_%s' % (comp) if comp else '', op.upper())
+            else:
+                key = 'SMP_%s_%s' % (smpName, col.upper())
+            if t1 > t0 and sel.sum() >= 2:
+                val = timeMean(rows[:, 0], rows[:, k], t0, t1)
+            elif sel.sum() >= 1:
+                val = float(np.mean(rows[sel, k]))
+            else:
+                val = float(rows[-1, k])
+            results[key] = val
+    return results
 
 def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     start = time.time()
@@ -814,9 +899,10 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
                                                t0, t1))
         summary.update(heatSummary(config, post, t0, t1))
 
-    #inlets and outlets of a through-flow case, porous zones
+    #inlets and outlets of a through-flow case, porous zones, sample parts
     summary.update(flowSummary(caseDir, config, t0, t1, compressible))
     summary.update(porousSummary(post, t0, t1))
+    summary.update(sampleSummary(post, t0, t1))
     summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
     return summary
 

@@ -1874,3 +1874,279 @@ def test_snappy_gap_level_parsing_and_writing(tmp_path, monkeypatch, repo_root):
     full['GLOBAL_REFINEMENT']['GAP_REFINEMENT'] = ['distance']
     writeInternal.writeSnappyInternal(templateLoc, geomDict, full, None, meshGroups)
     assert 'gapLevel' not in (tmp_path / 'system/snappyHexMeshDict').read_text()
+
+
+def test_parse_thermal_power_and_time_varying():
+    assert writeInternal.parseThermal(['power', '250'], 't') == ['power', 250.0]
+    assert writeInternal.parseThermal(['power', '-12.5'], 't') == ['power', -12.5]
+    assert writeInternal.parseThermal(['flux', 'file', 'q.csv'], 't') == ['flux', 'file', 'q.csv', None, 'clamp']
+    assert writeInternal.parseThermal(['flux', 'file', 'q.csv', 'repeat'], 't') == ['flux', 'file', 'q.csv', None, 'repeat']
+    assert writeInternal.parseThermal(['flux', 'file', 'q.csv', 'q_hot'], 't') == ['flux', 'file', 'q.csv', 'q_hot', 'clamp']
+    assert writeInternal.parseThermal(['power', 'file', 'heat.csv', 'Q_in', 'repeat'], 't') == ['power', 'file', 'heat.csv', 'Q_in', 'repeat']
+    assert writeInternal.parseThermal(['power', 'file', 'heat.csv', 'clamp'], 't') == ['power', 'file', 'heat.csv', None, 'clamp']
+    with pytest.raises(SystemExit, match='needs 1 value'):
+        writeInternal.parseThermal(['power'], 't')
+    with pytest.raises(SystemExit, match='needs a CSV path'):
+        writeInternal.parseThermal(['flux', 'file'], 't')
+    with pytest.raises(SystemExit, match='takes <path>'):
+        writeInternal.parseThermal(['flux', 'file', 'a.csv', 'col1', 'col2', 'repeat'], 't')
+
+
+def test_read_heat_table_formats_and_errors(tmp_path):
+    #2-column CSV with header and comments
+    f1 = tmp_path / 'q.csv'
+    f1.write_text('# comment\ntime,q\n0.0,100\n0.5,200\n1.0,150\n')
+    t, v = writeInternal.readHeatTable('q.csv', None, 'test', str(tmp_path))
+    assert list(t) == [0.0, 0.5, 1.0] and list(v) == [100.0, 200.0, 150.0]
+    #headerless 2-column file
+    f2 = tmp_path / 'plain.csv'
+    f2.write_text('0.0, -50\n1.0, 50\n')
+    t, v = writeInternal.readHeatTable('plain.csv', None, 'test', str(tmp_path))
+    assert list(t) == [0.0, 1.0] and list(v) == [-50.0, 50.0]
+    #multi-column CSV with named column
+    f3 = tmp_path / 'multi.csv'
+    f3.write_text('time,q_hot,q_cold\n0,500,-100\n1,600,-200\n')
+    t, v = writeInternal.readHeatTable('multi.csv', 'q_cold', 'test', str(tmp_path))
+    assert list(v) == [-100.0, -200.0]
+    with pytest.raises(SystemExit, match='specify which column'):
+        writeInternal.readHeatTable('multi.csv', None, 'test', str(tmp_path))
+    with pytest.raises(SystemExit, match='not found'):
+        writeInternal.readHeatTable('multi.csv', 'missing', 'test', str(tmp_path))
+    #non-increasing time
+    f4 = tmp_path / 'bad.csv'
+    f4.write_text('time,q\n0,10\n0,20\n')
+    with pytest.raises(SystemExit, match='increase strictly'):
+        writeInternal.readHeatTable('bad.csv', None, 'test', str(tmp_path))
+    #missing file
+    with pytest.raises(SystemExit, match='not found'):
+        writeInternal.readHeatTable('nope.csv', None, 'test', str(tmp_path))
+
+
+def _heatBoxCase(tmp_path, monkeypatch):
+    #WALL-box.stl with 4 PIDs: small (0.01 m2), large (0.03 m2), side (0.02 m2), rest (0.01 m2)
+    monkeypatch.chdir(tmp_path)
+    surf = tmp_path / 'constant' / 'triSurface'
+    surf.mkdir(parents=True)
+    (tmp_path / 'system').mkdir()
+    rect = lambda w, h, z: (
+        'facet normal 0 0 1\n outer loop\n  vertex 0 0 %g\n  vertex %g 0 %g\n  vertex %g %g %g\n endloop\nendfacet\n'
+        'facet normal 0 0 1\n outer loop\n  vertex 0 0 %g\n  vertex %g %g %g\n  vertex 0 %g %g\n endloop\nendfacet\n'
+        % (z, w, z, w, h, z, z, w, h, z, h, z)
+    )
+    stl = ('solid small\n%sendsolid small\nsolid large\n%sendsolid large\n'
+           'solid side\n%sendsolid side\nsolid rest\n%sendsolid rest\n'
+           % (rect(0.1, 0.1, 0), rect(0.3, 0.1, 1), rect(0.2, 0.1, 0.5), rect(0.1, 0.1, 2)))
+    (surf / 'WALL-box.stl').write_text(stl)
+    geomDict = {'WALL-box.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'}}
+    return geomDict
+
+
+def test_power_and_time_varying_heat_case_properties(tmp_path, monkeypatch, repo_root):
+    geomDict = _heatBoxCase(tmp_path, monkeypatch)
+    (tmp_path / 'flux.csv').write_text('time,q\n0,1000\n0.1,2000\n')
+    (tmp_path / 'power.csv').write_text('time,Q_tot\n0,400\n0.1,800\n')
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    wallSetup = {
+        'U_DEFAULT': ['noSlip'],
+        'T_DEFAULT': ['flux', 'file', 'flux.csv', 'repeat'],
+        'BC_GROUPS': ['heater', 'single'],
+        'heater': 'PIDS small large T power file power.csv Q_tot'.split(),
+        'single': 'PIDS side T power 150'.split(),
+    }
+    pids = ['small', 'large', 'side', 'rest']
+    groups = writeInternal.resolveBCGroups('WALL-box', wallSetup, pids)
+    for g in groups:
+        g['moving'] = []
+    #transient solver: writes heatFluxTable, heatPowerTable (split 25%/75% by area), and heatPower
+    writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, full, {'WALL-box': groups})
+    text = (tmp_path / 'system/caseProperties').read_text()
+    #default group: time-varying flux with repeat
+    defaultLine = [l for l in text.splitlines() if 'WALL-box_default' in l][0]
+    assert 'heatTransfer heatFluxTableRepeat;' in defaultLine
+    assert 'qFile "<constant>/heatTables/WALL-box_default";' in defaultLine
+    fluxTable = (tmp_path / 'constant/heatTables/WALL-box_default').read_text()
+    assert '(0 1000)' in fluxTable and '(0.1 2000)' in fluxTable
+    #single-PID constant power
+    singleLine = [l for l in text.splitlines() if 'single {' in l][0]
+    assert 'heatTransfer heatPower;' in singleLine and 'Q 150;' in singleLine
+    #multi-PID time-varying power: small = 25% (100 -> 200 W), large = 75% (300 -> 600 W)
+    smallLine = [l for l in text.splitlines() if 'heater_small {' in l][0]
+    largeLine = [l for l in text.splitlines() if 'heater_large {' in l][0]
+    assert 'heatTransfer heatPowerTable;' in smallLine
+    assert 'heatTransfer heatPowerTable;' in largeLine
+    assert '(0 100)' in (tmp_path / 'constant/heatTables/WALL-box_heater_small').read_text()
+    assert '(0.1 200)' in (tmp_path / 'constant/heatTables/WALL-box_heater_small').read_text()
+    assert '(0 300)' in (tmp_path / 'constant/heatTables/WALL-box_heater_large').read_text()
+    assert '(0.1 600)' in (tmp_path / 'constant/heatTables/WALL-box_heater_large').read_text()
+
+    #constant multi-PID power works on steady solvers (rhoSimpleFoam & buoyantSimpleFoam)
+    wallSteady = {
+        'U_DEFAULT': ['noSlip'],
+        'T_DEFAULT': ['adiabatic'],
+        'BC_GROUPS': ['heater'],
+        'heater': 'PIDS small large T power 400'.split(),
+    }
+    steadyGroups = writeInternal.resolveBCGroups('WALL-box', wallSteady, pids)
+    for g in steadyGroups:
+        g['moving'] = []
+    for solver in ('rhoSimpleFoam', 'buoyantSimpleFoam'):
+        templateLoc, fullS = _fullDefaults(repo_root, solver)
+        writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, fullS, {'WALL-box': steadyGroups})
+        textS = (tmp_path / 'system/caseProperties').read_text()
+        assert 'heater_small' in textS and 'Q 100;' in textS
+        assert 'heater_large' in textS and 'Q 300;' in textS
+
+    #time-varying flux/power is rejected on all steady solvers (both getWallGroups and writeCasePropertiesInternal)
+    for solver in ('rhoSimpleFoam', 'buoyantSimpleFoam', 'simpleFoam'):
+        templateLoc, fullS = _fullDefaults(repo_root, solver)
+        fullS['WALL-box'] = wallSetup
+        with pytest.raises(SystemExit, match='not supported with steady solver'):
+            writeInternal.getWallGroups(geomDict, fullS, {'WALL-box': pids})
+        with pytest.raises(SystemExit, match='not supported with steady solver'):
+            writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, fullS, {'WALL-box': groups})
+
+    #wallOptions templates define the new heatTransfer options
+    for flow in ('compressible', 'buoyant'):
+        with open(os.path.join(repo_root, 'zeroTemplates', 'boundaryConditions', 'fluid', flow, 'wallOptions')) as f:
+            tpl = f.read()
+        for opt in ('heatFluxTable', 'heatFluxTableRepeat', 'heatPower', 'heatPowerTable', 'heatPowerTableRepeat'):
+            assert opt in tpl
+
+
+def test_smp_get_samples_and_validation(repo_root):
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    geomDict = {
+        'WALL-ch.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'SMP-mid.stl.gz': {'scale': '1', 'refinement': 'none', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+        'SMP-flux.stl': {'scale': '0.001', 'refinement': '0', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+        'SMP-box.stl': {'scale': '1', 'refinement': '0', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+    }
+    full['SMP-mid'] = {'TYPE': ['surface'], 'FIELDS': ['auto'], 'OPERATIONS': ['auto'], 'WEIGHT_FIELD': [''],
+                       'WRITE_FIELDS': ['no'], 'WRITE_CONTROL': ['timeStep'], 'WRITE_INTERVAL': ['1']}
+    full['SMP-flux'] = {'TYPE': ['faceZone'], 'FIELDS': ['phi', 'T'], 'OPERATIONS': ['sum', 'weightedAreaAverage'],
+                        'WEIGHT_FIELD': ['rho'], 'WRITE_FIELDS': ['yes'], 'WRITE_CONTROL': ['writeTime'],
+                        'WRITE_INTERVAL': ['1']}
+    full['SMP-box'] = {'TYPE': ['volume'], 'FIELDS': ['auto'], 'OPERATIONS': ['volAverage', 'volIntegrate'],
+                       'WEIGHT_FIELD': [''], 'WRITE_FIELDS': ['no'], 'WRITE_CONTROL': ['timeStep'],
+                       'WRITE_INTERVAL': ['5']}
+    samples = writeInternal.getSamples(geomDict, full)
+    assert len(samples) == 3
+    assert samples[0]['surfaceFile'] == 'SMP-mid.stl' and samples[0]['fields'] == ['p', 'T', 'U', 'rho']
+    assert samples[0]['operations'] == ['areaAverage']
+    assert samples[1]['surfaceFile'] == 'SMP-flux.stl' and samples[1]['writeFields'] is True
+    assert samples[1]['writeControl'] == 'writeTime' and samples[1]['weightField'] == 'rho'
+    assert samples[2]['type'] == 'volume' and samples[2]['operations'] == ['volAverage', 'volIntegrate']
+    assert samples[2]['writeInterval'] == 5
+
+    #incompressible defaults
+    _, fullInc = _fullDefaults(repo_root, 'pimpleFoam')
+    fullInc['SMP-mid'] = full['SMP-mid']
+    assert writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, fullInc)[0]['fields'] == ['p', 'U']
+
+    #validation errors
+    bad = dict(full)
+    bad['SMP-mid'] = dict(full['SMP-mid'], FIELDS=['phi'])
+    with pytest.raises(SystemExit, match='TYPE = faceZone'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+    bad['SMP-mid'] = dict(full['SMP-mid'], OPERATIONS=['weightedAreaAverage'], WEIGHT_FIELD=[''])
+    with pytest.raises(SystemExit, match='WEIGHT_FIELD'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+    bad['SMP-mid'] = dict(full['SMP-mid'], OPERATIONS=['volAverage'])
+    with pytest.raises(SystemExit, match='invalid for TYPE = surface'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+    bad['SMP-mid'] = dict(full['SMP-mid'], TYPE=['bad'])
+    with pytest.raises(SystemExit, match='TYPE must be'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+    bad['SMP-mid'] = dict(full['SMP-mid'], WRITE_CONTROL=['bad'])
+    with pytest.raises(SystemExit, match='WRITE_CONTROL'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+    bad['SMP-mid'] = dict(full['SMP-mid'], WRITE_INTERVAL=['0'])
+    with pytest.raises(SystemExit, match='WRITE_INTERVAL'):
+        writeInternal.getSamples({'SMP-mid.stl': geomDict['SMP-mid.stl.gz']}, bad)
+
+
+def test_smp_mesh_exclusion_scaling_toposet_fos_and_scripts(tmp_path, monkeypatch, repo_root):
+    monkeypatch.chdir(tmp_path)
+    mshDir = tmp_path / 'msh'
+    mshDir.mkdir()
+    triDir = tmp_path / 'constant' / 'triSurface'
+    triDir.mkdir(parents=True)
+    rect = lambda z, w=0.1: (
+        'solid s\n'
+        'facet normal 0 0 1\n outer loop\n  vertex 0 0 %g\n  vertex %g 0 %g\n  vertex %g %g %g\n endloop\nendfacet\n'
+        'facet normal 0 0 1\n outer loop\n  vertex 0 0 %g\n  vertex %g %g %g\n  vertex 0 %g %g\n endloop\nendfacet\n'
+        'endsolid s\n' % (z, w, z, w, w, z, z, w, w, z, w, z)
+    )
+    (mshDir / 'WALL-ch.stl').write_text(rect(0) + rect(0.1))
+    (triDir / 'WALL-ch.stl').write_text(rect(0) + rect(0.1))
+    #SMP with huge coordinates at scale 0.001 should be excluded from blockMesh bbox and scaled when copied
+    (mshDir / 'SMP-mid.stl').write_text(rect(50.0, 100.0))
+    (mshDir / 'SMP-zone.stl').write_text(rect(0.05, 0.1))
+    (mshDir / 'SMP-box.stl').write_text(rect(0.05, 0.1))
+
+    geomDict = {
+        'WALL-ch.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'SMP-mid.stl': {'scale': '0.001', 'refinement': 'none', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+        'SMP-zone.stl': {'scale': '1', 'refinement': '0', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+        'SMP-box.stl': {'scale': '1', 'refinement': '0', 'layers': '0', 'expansion': '0', 'wallmodel': 'none'},
+    }
+    pidDict = writeInternal.readGeomPIDs(geomDict, str(mshDir))
+    assert pidDict['SMP-mid'] == [] and pidDict['WALL-ch'] == ['s']
+
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    full['GLOBAL_REFINEMENT']['LOC_IN_MESH'] = ['0.013', '0.013', '0.013']
+    full['WALL-ch'] = {'U_DEFAULT': ['noSlip'], 'T_DEFAULT': ['adiabatic'], 'BC_GROUPS': [''], 'GAP_PIDS': ['']}
+    full['SMP-mid'] = {'TYPE': ['surface'], 'FIELDS': ['p', 'U'], 'OPERATIONS': ['areaAverage', 'areaNormalIntegrate'],
+                       'WEIGHT_FIELD': [''], 'WRITE_FIELDS': ['yes'], 'WRITE_CONTROL': ['writeTime'], 'WRITE_INTERVAL': ['1']}
+    full['SMP-zone'] = {'TYPE': ['faceZone'], 'FIELDS': ['phi', 'p'], 'OPERATIONS': ['sum'],
+                        'WEIGHT_FIELD': [''], 'WRITE_FIELDS': ['no'], 'WRITE_CONTROL': ['timeStep'], 'WRITE_INTERVAL': ['2']}
+    full['SMP-box'] = {'TYPE': ['volume'], 'FIELDS': ['T'], 'OPERATIONS': ['weightedVolAverage'],
+                       'WEIGHT_FIELD': ['rho'], 'WRITE_FIELDS': ['no'], 'WRITE_CONTROL': ['timeStep'], 'WRITE_INTERVAL': ['1']}
+
+    samples = writeInternal.getSamples(geomDict, full)
+    writeInternal.writeSampleGeometry(samples, str(mshDir))
+    scaledTris = geometryIO.readSurfaceTriangles(str(triDir / 'SMP-mid.stl'))
+    assert np.allclose(scaledTris['s'][0, :, 2], 0.05)
+
+    bbox = writeInternal.writeBlockMeshInternal(templateLoc, geomDict, full)
+    assert bbox[5] == pytest.approx(0.1)
+
+    writeInternal.writeSnappyInternal(templateLoc, geomDict, full, None, {})
+    snappy = (tmp_path / 'system/snappyHexMeshDict').read_text()
+    assert 'SMP-' not in snappy
+
+    #static case with faceZone + volume: writes topoSetDict and keeps topoSet in runScript
+    writeInternal.writeTopoSetDict(None, samples)
+    topo = (tmp_path / 'system/topoSetDict').read_text()
+    assert 'source searchableSurfaceToFaceZone; surfaceType triSurfaceMesh; surfaceName "SMP-zone.stl";' in topo
+    assert 'source searchableSurfaceToCell; surfaceType triSurfaceMesh; surfaceName "SMP-box.stl";' in topo
+    assert 'source setToCellZone; set SMP-boxSet;' in topo
+
+    writeInternal.writeFunctionObjectsInternal({}, full, None, None, samples)
+    fos = (tmp_path / 'system/internalFunctionObjects').read_text()
+    assert 'smp_mid_areaAverage' in fos and 'sampledTriSurfaceMesh; surface "SMP-mid.stl";' in fos
+    assert 'surfaceFormat   vtk;' in fos and 'writeControl    writeTime;' in fos
+    assert 'smp_zone_sum' in fos and 'regionType      faceZone;' in fos and 'writeInterval   2;' in fos
+    assert 'smp_box_weightedVolAverage' in fos and 'regionType      cellZone;' in fos and 'weightField     rho;' in fos
+
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', None, samples=samples)
+    run = (tmp_path / 'runScript').read_text()
+    assert 'topoSet -parallel' in run and 'reorderFaceZones' not in run and 'pointDisplacement' not in run
+
+    #surface-only static case: removes topoSetDict and skips topoSet in runScript
+    surfOnly = [s for s in samples if s['type'] == 'surface']
+    writeInternal.writeTopoSetDict(None, surfOnly)
+    assert not (tmp_path / 'system/topoSetDict').exists()
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', None, samples=surfOnly)
+    assert 'topoSet' not in (tmp_path / 'runScript').read_text()
+
+    #moving-mesh case: motion zones come before SMP zones in topoSetDict
+    class _Zone:
+        def __init__(self, name, patch):
+            self.name, self.patch = name, patch
+    writeInternal.writeTopoSetDict({'zones': [_Zone('hotAnchor', 'WALL-ch_s')]}, samples)
+    topoMove = (tmp_path / 'system/topoSetDict').read_text()
+    assert topoMove.index('hotAnchor') < topoMove.index('SMP-zone')
+
+    info = writeInternal.addSetupInfo(full, {}, None, samples)
+    assert info['SMP_RESOLVED']['SMP-mid'] == ['surface', 'smp_mid_areaAverage', 'smp_mid_areaNormalIntegrate']

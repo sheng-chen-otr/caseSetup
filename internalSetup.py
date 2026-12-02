@@ -30,7 +30,7 @@ import writeInternal
 
 #available addon keywords (REGN, SMP come in a later phase)
 addonKeyWords = ['WALL', 'MOVE', 'FAN', 'POR', 'REGN', 'SMP','REF']
-supportedPrefixes = ['WALL', 'MOVE', 'FAN', 'POR','REF']
+supportedPrefixes = ['WALL', 'MOVE', 'FAN', 'POR', 'REF', 'SMP']
 geomColumnNames = ['scale', 'refinement', 'layers', 'expansion', 'wallmodel']
 configName = 'internalSetup'
 
@@ -178,7 +178,8 @@ def main(argv=None):
     geomDict = setupCore.geomToDict({}, geometryList, geomColumnNames)
     checkGeomPrefixes(geomDict)
     for prefix, template, header in (('WALL', 'defaultWall', 'WALL_SETUP'), ('MOVE', 'defaultMove', 'MOVE_SETUP'),
-                                     ('FAN', 'defaultFan', 'FAN_SETUP'), ('POR', 'defaultPorous', 'POR_SETUP')):
+                                     ('FAN', 'defaultFan', 'FAN_SETUP'), ('POR', 'defaultPorous', 'POR_SETUP'),
+                                     ('SMP', 'defaultSmp', 'SMP_SETUP')):
         writeCaseSetupDict, flag = setupCore.checkAddonDefaults(
             geomDict, writeCaseSetupDict, templateLoc, prefix, template, header, keepExtra=True)
         updateFlag = updateFlag or flag
@@ -205,8 +206,10 @@ def main(argv=None):
     wallGroups = writeInternal.getWallGroups(geomDict, fullCaseSetupDict, pidDict, movingPids)
     meshGroups = writeInternal.getMeshGroups(geomDict, fullCaseSetupDict, pidDict, wallGroups, motionInfo)
     edgeRefs = writeInternal.getEdgeRefs(meshGroups, geomDict, mshDir)
+    samples = writeInternal.getSamples(geomDict, fullCaseSetupDict)
 
     setupCore.linkGeomFiles(geomDict, caseDir, jobPath)
+    writeInternal.writeSampleGeometry(samples, mshDir)
     if motionInfo:
         motionInfo['edgeRefs'] = edgeRefs
         writeInternal.writeMotionGeometry(motionInfo, mshDir)
@@ -225,13 +228,17 @@ def main(argv=None):
     writeInternal.writeTurbulenceInternal(templateLoc, fullCaseSetupDict)
     writeInternal.writeControlDictInternal(templateLoc, fullCaseSetupDict)
     writeInternal.writeNumericsInternal(templateLoc, fullCaseSetupDict, writeInternal.hasPressureBC(wallGroups))
-    writeInternal.writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo, porous)
-    motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict) if motionInfo else None
+    writeInternal.writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo, porous, samples)
+    if motionInfo:
+        motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples)
+    else:
+        motionZones = None
+        writeInternal.writeTopoSetDict(None, samples)
     writeInternal.makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones, fanNames, motionInfo,
-                                      warmStart)
+                                      warmStart, samples)
 
     copyPostSetup(execDir, caseDir)
-    fullCaseSetupDict = writeInternal.addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo)
+    fullCaseSetupDict = writeInternal.addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo, samples)
     setupCore.writeToCaseSetup(fullCaseSetupDict, caseDir, 'fullCaseSetupDict')
     print('\nCase setup completed successfully! runScript does mesh + solve + export in one job')
     if motionInfo:
