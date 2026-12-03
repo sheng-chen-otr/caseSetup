@@ -1,9 +1,9 @@
 [GLOBAL_MATERIAL]
 GAS = air
-CHARGE_PRESSURE = 1e5
-INIT_T = 300
+CHARGE_PRESSURE = 1.5e5
+INIT_T = 450
 INIT_T_FIELD = uniform
-TRANSPORT = const
+TRANSPORT = sutherland
 MOL_WEIGHT = default
 CP = default
 MU = default
