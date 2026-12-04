@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -390,12 +391,13 @@ class ParquetCacheManager:
             "channel_specs": channel_specs,
         }
 
-        tmp_parquet = edir / "channels.parquet.tmp"
+        tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_parquet = edir / f"channels.parquet{tmp_suffix}"
         final_parquet = edir / "channels.parquet"
         pq.write_table(table, tmp_parquet, compression="snappy")
         os.replace(tmp_parquet, final_parquet)
 
-        tmp_manifest = edir / "manifest.json.tmp"
+        tmp_manifest = edir / f"manifest.json{tmp_suffix}"
         final_manifest = edir / "manifest.json"
         tmp_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         os.replace(tmp_manifest, final_manifest)

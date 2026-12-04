@@ -17,7 +17,7 @@ from ..core.models import (
     RunEvent,
     TelemetryRun,
 )
-from ..core.units import display_to_si, infer_unit
+from ..core.units import INCOMPRESSIBLE_SOLVERS, display_to_si, infer_unit
 from .base_loader import BaseDataLoader, default_registry
 from .log_parser import parse_case_logs
 
@@ -81,7 +81,7 @@ def _flatten_metadata(config: Optional[configparser.ConfigParser]) -> Dict[str, 
     return meta
 
 
-def _parse_summary_csv(path: Path) -> Dict[str, Any]:
+def parse_summary_csv(path: Path) -> Dict[str, Any]:
     """Read `summary.csv` key-value rows into a typed dictionary."""
     summary: Dict[str, Any] = {}
     with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
@@ -103,6 +103,9 @@ def _parse_summary_csv(path: Path) -> Dict[str, Any]:
                 except ValueError:
                     summary[key] = val_str
     return summary
+
+
+_parse_summary_csv = parse_summary_csv
 
 
 def _classify_run_mode(
@@ -653,11 +656,12 @@ class InternalSetupLoader(BaseDataLoader):
                 source_file="postProcessing/gasMass",
                 group="gasMass",
             )
-            if gas_arr is not None and gas_names is not None and "volAverage(rho)" in gas_names:
-                rho_col = gas_names.index("volAverage(rho)")
-                rho_interp = np.interp(mass_arr[:, 0], gas_arr[:, 0], gas_arr[:, rho_col])
+            rho_ch = channels.get("gasAvg/volAverage(rho)")
+            mass_ch = channels.get("gasMass/mass")
+            if gas_arr is not None and rho_ch is not None and mass_ch is not None:
+                rho_interp = np.interp(mass_arr[:, 0], gas_arr[:, 0], rho_ch.values_si)
                 with np.errstate(divide="ignore", invalid="ignore"):
-                    vol = np.where(rho_interp > 0.0, mass_arr[:, 1] / rho_interp, np.nan)
+                    vol = np.where(rho_interp > 0.0, mass_ch.values_si / rho_interp, np.nan)
                 _add_channel(
                     "gasState/volume",
                     mass_arr[:, 0],
@@ -742,7 +746,12 @@ class InternalSetupLoader(BaseDataLoader):
                             )
 
         # 8. Aggregate through-flow BC groups (MDOT_<group>, P_<group>, T_<group>, MDOT_IMBALANCE, P_DROP)
-        compressible = (flow_type or "compressible").lower() != "incompressible"
+        if flow_type:
+            compressible = flow_type.strip().lower() != "incompressible"
+        elif solver:
+            compressible = solver.strip().lower() not in INCOMPRESSIBLE_SOLVERS
+        else:
+            compressible = True
         if compressible:
             flow_prefix, flux_scale, p_scale, p_offset = "MDOT", 1.0, 1.0, 0.0
             flow_dim, flow_unit = "mass_flow", "kg/s"
@@ -773,22 +782,24 @@ class InternalSetupLoader(BaseDataLoader):
                         flux_sum = np.zeros_like(ref_x, dtype=np.float64)
                     f_vals = f_arr[:, 1] if len(f_arr) == len(ref_x) and np.allclose(f_arr[:, 0], ref_x) else np.interp(ref_x, f_arr[:, 0], f_arr[:, 1])
                     flux_sum = flux_sum - flux_scale * f_vals
-                if a_arr is not None and a_names is not None and "areaAverage(p)" in a_names:
-                    if ref_x is None:
-                        ref_x = a_arr[:, 0]
-                    area = _patch_area(post_dir / f"avg_{patch}") or 1.0
-                    p_idx = a_names.index("areaAverage(p)")
-                    p_vals = a_arr[:, p_idx] if len(a_arr) == len(ref_x) and np.allclose(a_arr[:, 0], ref_x) else np.interp(ref_x, a_arr[:, 0], a_arr[:, p_idx])
-                    if p_sum is None:
-                        p_sum = np.zeros_like(ref_x, dtype=np.float64)
-                    p_sum = p_sum + area * (p_offset + p_scale * p_vals)
-                    if "areaAverage(T)" in a_names:
-                        t_idx = a_names.index("areaAverage(T)")
-                        t_vals = a_arr[:, t_idx] if len(a_arr) == len(ref_x) and np.allclose(a_arr[:, 0], ref_x) else np.interp(ref_x, a_arr[:, 0], a_arr[:, t_idx])
-                        if t_sum is None:
-                            t_sum = np.zeros_like(ref_x, dtype=np.float64)
-                        t_sum = t_sum + area * t_vals
-                    weight += area
+                if a_arr is not None and a_names is not None:
+                    clean_a_names = [_strip_unit_suffix(c) for c in a_names]
+                    if "areaAverage(p)" in clean_a_names:
+                        if ref_x is None:
+                            ref_x = a_arr[:, 0]
+                        area = _patch_area(post_dir / f"avg_{patch}") or 1.0
+                        p_idx = clean_a_names.index("areaAverage(p)")
+                        p_vals = a_arr[:, p_idx] if len(a_arr) == len(ref_x) and np.allclose(a_arr[:, 0], ref_x) else np.interp(ref_x, a_arr[:, 0], a_arr[:, p_idx])
+                        if p_sum is None:
+                            p_sum = np.zeros_like(ref_x, dtype=np.float64)
+                        p_sum = p_sum + area * (p_offset + p_scale * p_vals)
+                        if "areaAverage(T)" in clean_a_names:
+                            t_idx = clean_a_names.index("areaAverage(T)")
+                            t_vals = a_arr[:, t_idx] if len(a_arr) == len(ref_x) and np.allclose(a_arr[:, 0], ref_x) else np.interp(ref_x, a_arr[:, 0], a_arr[:, t_idx])
+                            if t_sum is None:
+                                t_sum = np.zeros_like(ref_x, dtype=np.float64)
+                            t_sum = t_sum + area * t_vals
+                        weight += area
             if ref_x is None:
                 continue
             if flux_sum is not None:

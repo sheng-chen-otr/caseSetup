@@ -214,11 +214,16 @@ class DriveBrowserDialog(QDialog):
         self.status_label.setText("Listing Drive job folders...")
         worker = _DriveJobsWorker(client, self._cancel_event)
         self._active_workers.append(worker)
-        worker.signals.finished.connect(self._on_jobs_loaded)
-        worker.signals.failed.connect(self._on_worker_failed)
+        worker.signals.finished.connect(lambda jobs, w=worker: self._on_jobs_loaded(w, jobs))
+        worker.signals.failed.connect(lambda msg, w=worker: self._on_worker_failed(w, msg))
         QThreadPool.globalInstance().start(worker)
 
-    def _on_jobs_loaded(self, jobs: List[DriveItem]) -> None:
+    def _drop_worker(self, worker: QRunnable) -> None:
+        if worker in self._active_workers:
+            self._active_workers.remove(worker)
+
+    def _on_jobs_loaded(self, worker: QRunnable, jobs: List[DriveItem]) -> None:
+        self._drop_worker(worker)
         self.tree.clear()
         self._job_items.clear()
         for job in jobs:
@@ -248,11 +253,12 @@ class DriveBrowserDialog(QDialog):
         self.status_label.setText(f"Listing cases in {job.name}...")
         worker = _DriveCasesWorker(client, job.id, job.name, self._cancel_event)
         self._active_workers.append(worker)
-        worker.signals.finished.connect(self._on_cases_loaded)
-        worker.signals.failed.connect(self._on_worker_failed)
+        worker.signals.finished.connect(lambda jid, cases, w=worker: self._on_cases_loaded(w, jid, cases))
+        worker.signals.failed.connect(lambda msg, w=worker: self._on_worker_failed(w, msg))
         QThreadPool.globalInstance().start(worker)
 
-    def _on_cases_loaded(self, job_id: str, cases: List[DriveCaseRef]) -> None:
+    def _on_cases_loaded(self, worker: QRunnable, job_id: str, cases: List[DriveCaseRef]) -> None:
+        self._drop_worker(worker)
         parent = self._job_items.get(job_id)
         if parent is None:
             return
@@ -297,11 +303,12 @@ class DriveBrowserDialog(QDialog):
         )
         self._active_workers.append(worker)
         worker.signals.progress.connect(self.status_label.setText)
-        worker.signals.finished.connect(self._on_sync_finished)
-        worker.signals.failed.connect(self._on_worker_failed)
+        worker.signals.finished.connect(lambda summary, w=worker: self._on_sync_finished(w, summary))
+        worker.signals.failed.connect(lambda msg, w=worker: self._on_worker_failed(w, msg))
         QThreadPool.globalInstance().start(worker)
 
-    def _on_sync_finished(self, summary: DriveDownloadSummary) -> None:
+    def _on_sync_finished(self, worker: QRunnable, summary: DriveDownloadSummary) -> None:
+        self._drop_worker(worker)
         self.sync_btn.setEnabled(True)
         self.status_label.setText(
             f"Synced {len(summary.downloaded)} file(s), "
@@ -311,7 +318,8 @@ class DriveBrowserDialog(QDialog):
         self.case_synced.emit(str(summary.case_dir))
         self.accept()
 
-    def _on_worker_failed(self, msg: str) -> None:
+    def _on_worker_failed(self, worker: QRunnable, msg: str) -> None:
+        self._drop_worker(worker)
         self.sync_btn.setEnabled(True)
         self.status_label.setText(f"Error: {msg}")
 

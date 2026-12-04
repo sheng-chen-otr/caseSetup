@@ -323,3 +323,36 @@ def test_iter_dat_files_deduplicates_overlapping_patterns(tmp_path):
 
 def test_default_registry_includes_internal_loader():
     assert any(loader.name == "internalSetup" for loader in default_registry.loaders)
+
+
+def test_incompressible_throughflow_inferred_from_solver_without_flow_flag(tmp_path):
+    case = tmp_path / "incomp_duct"
+    (case / "postProcessing" / "flow_inlet" / "0").mkdir(parents=True)
+    (case / "postProcessing" / "avg_inlet" / "0").mkdir(parents=True)
+    (case / "postProcessing" / "avg_outlet" / "0").mkdir(parents=True)
+    (case / "internalSetup").write_text(
+        "[TITLES]\nCASENAME = incomp_duct\n"
+        "[GLOBAL_SIM_CONTROL]\nSOLVER = simpleFoam\n"
+        "[GLOBAL_CONTROL]\nN_ITER = 10\n"
+        "[BC_GROUP_KINDS]\ninlet = inlet\noutlet = outlet\n"
+        "[BC_GROUPS_RESOLVED]\ninlet = inlet\noutlet = outlet\n",
+        encoding="utf-8",
+    )
+    (case / "postProcessing" / "flow_inlet" / "0" / "surfaceFieldValue.dat").write_text(
+        "# Time\tsum(phi)\n1\t-0.25\n2\t-0.25\n",
+        encoding="utf-8",
+    )
+    (case / "postProcessing" / "avg_inlet" / "0" / "surfaceFieldValue.dat").write_text(
+        "# Area : 1.0\n# Time\tareaAverage(p)\n1\t10.0\n2\t10.0\n",
+        encoding="utf-8",
+    )
+    (case / "postProcessing" / "avg_outlet" / "0" / "surfaceFieldValue.dat").write_text(
+        "# Area : 1.0\n# Time\tareaAverage(p)\n1\t2.0\n2\t2.0\n",
+        encoding="utf-8",
+    )
+    run = InternalSetupLoader().load(case)
+    assert run.run_mode == "steady"
+    assert "flow/VOLUME_FLOW_inlet" in run.channels
+    assert run.channels["flow/P_DROP"].dimension == "kinematic_pressure"
+    assert run.channels["flow/P_DROP"].values_si == pytest.approx([8.0, 8.0])
+

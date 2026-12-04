@@ -47,6 +47,7 @@ class _PlottedPVLoop:
     loop: PVLoopResult
     v_unit: str
     p_unit: str
+    p_dim: str
     halo_scatter: pg.ScatterPlotItem
     core_scatter: pg.ScatterPlotItem
 
@@ -71,6 +72,7 @@ class PVDiagramWidget(QWidget):
         self._cursor_x: Optional[float] = None
         self._v_unit: str = "m³"
         self._p_unit: str = "Pa"
+        self._p_dim: str = "pressure"
 
         self.readout_label = QLabel("P–V State: —")
         self.readout_label.setStyleSheet(
@@ -92,6 +94,7 @@ class PVDiagramWidget(QWidget):
         scene = self.plot_widget.scene()
         scene.sigMouseMoved.connect(self._on_scene_mouse_moved)
         scene.sigMouseClicked.connect(self._on_scene_mouse_clicked)
+        self._scene_connected: bool = True
 
         cols = ["Case", "∮ P dV (J)", "AVG_POWER (W)", "P_mean", "P_ratio"]
         self.kpi_table = QTableWidget(0, len(cols), self)
@@ -126,6 +129,9 @@ class PVDiagramWidget(QWidget):
 
     def close_cleanup(self) -> None:
         """Disconnect scene signals before widget destruction."""
+        if not self._scene_connected:
+            return
+        self._scene_connected = False
         scene = self.plot_widget.scene()
         if scene is not None:
             try:
@@ -137,8 +143,12 @@ class PVDiagramWidget(QWidget):
             except (RuntimeError, TypeError):
                 pass
 
-    def _resolve_units(self, runs: Dict[str, TelemetryRun], case_configs: List[CaseConfig]) -> Tuple[str, str]:
-        v_unit, p_unit = "m³", "Pa"
+    def _resolve_units(
+        self,
+        runs: Dict[str, TelemetryRun],
+        case_configs: List[CaseConfig],
+    ) -> Tuple[str, str, str]:
+        v_unit, p_unit, p_dim = "m³", "Pa", "pressure"
         for cfg in case_configs:
             if not cfg.visible:
                 continue
@@ -151,9 +161,10 @@ class PVDiagramWidget(QWidget):
                 v_unit = v_ch.display_unit
             if p_ch is not None:
                 p_unit = p_ch.display_unit
+                p_dim = p_ch.dimension
             if cfg.run_id == self._baseline_run_id:
                 break
-        return v_unit, p_unit
+        return v_unit, p_unit, p_dim
 
     def set_data(
         self,
@@ -169,7 +180,7 @@ class PVDiagramWidget(QWidget):
         self._loops.clear()
         self.plot_item.clear()
 
-        self._v_unit, self._p_unit = self._resolve_units(runs, case_configs)
+        self._v_unit, self._p_unit, self._p_dim = self._resolve_units(runs, case_configs)
         self.plot_item.setLabel("bottom", "Gas Volume", units=self._v_unit)
         self.plot_item.setLabel("left", "Pressure", units=self._p_unit)
 
@@ -183,12 +194,16 @@ class PVDiagramWidget(QWidget):
             if loop is None:
                 continue
 
+            p_dim = loop.pressure_dimension or self._p_dim
+            p_unit = self._p_unit if p_dim == self._p_dim else (
+                "m²/s²" if p_dim == "kinematic_pressure" else "Pa"
+            )
             v_disp = np.asarray(
                 si_to_display(loop.volume_si, self._v_unit, dimension="volume"),
                 dtype=np.float64,
             )
             p_disp = np.asarray(
-                si_to_display(loop.pressure_si, self._p_unit, dimension="pressure"),
+                si_to_display(loop.pressure_si, p_unit, dimension=p_dim),
                 dtype=np.float64,
             )
             if loop.closed and len(v_disp) >= 3:
@@ -231,7 +246,8 @@ class PVDiagramWidget(QWidget):
                     color=cfg.color,
                     loop=loop,
                     v_unit=self._v_unit,
-                    p_unit=self._p_unit,
+                    p_unit=p_unit,
+                    p_dim=p_dim,
                     halo_scatter=halo,
                     core_scatter=core,
                 )
@@ -253,7 +269,9 @@ class PVDiagramWidget(QWidget):
                 case_item.setForeground(QColor(TEXT_PRIMARY))
                 self.kpi_table.setItem(idx, 0, case_item)
 
-                p_mean_disp = float(si_to_display(lp.mean_pressure_pa, self._p_unit, dimension="pressure"))
+                p_mean_disp = float(
+                    si_to_display(lp.mean_pressure_pa, entry.p_unit, dimension=entry.p_dim)
+                )
                 vals = [
                     format_value(lp.work_j),
                     format_value(lp.avg_power_w),
@@ -289,7 +307,7 @@ class PVDiagramWidget(QWidget):
                 continue
             v_si, p_si = state
             v_disp = float(si_to_display(v_si, entry.v_unit, dimension="volume"))
-            p_disp = float(si_to_display(p_si, entry.p_unit, dimension="pressure"))
+            p_disp = float(si_to_display(p_si, entry.p_unit, dimension=entry.p_dim))
             entry.halo_scatter.setData([v_disp], [p_disp])
             entry.core_scatter.setData([v_disp], [p_disp])
             entry.halo_scatter.show()
@@ -320,7 +338,7 @@ class PVDiagramWidget(QWidget):
             return None
         view_pt = self.plot_item.getViewBox().mapSceneToView(scene_pos)
         v_si = float(display_to_si(float(view_pt.x()), primary.v_unit, dimension="volume"))
-        p_si = float(display_to_si(float(view_pt.y()), primary.p_unit, dimension="pressure"))
+        p_si = float(display_to_si(float(view_pt.y()), primary.p_unit, dimension=primary.p_dim))
         target_mode = (
             self._x_mode
             if self._x_mode in ("crank_angle", "unwrapped_theta", "time", "cycle_fold")

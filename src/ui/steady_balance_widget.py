@@ -218,7 +218,11 @@ class SteadyBalanceWidget(QWidget):
             if res.mdot_imbalance is not None:
                 rows.append((cfg.name, "MDOT_IMBALANCE", res.mdot_imbalance.mean * 100.0, res.mdot_imbalance.std * 100.0, "%"))
             if res.p_drop_pa is not None:
-                _add_stat_row("P_DROP", res.p_drop_pa, "pressure", p_unit, is_delta=True)
+                p_drop_ch = run.channels.get("flow/P_DROP")
+                if p_drop_ch is not None and p_drop_ch.dimension == "kinematic_pressure":
+                    _add_stat_row("P_DROP", res.p_drop_pa, "kinematic_pressure", p_drop_ch.display_unit, is_delta=True)
+                else:
+                    _add_stat_row("P_DROP", res.p_drop_pa, "pressure", p_unit, is_delta=True)
             for grp, st in res.t_groups.items():
                 _add_stat_row(f"T_{grp}", st, "temperature", t_unit)
             if res.delta_t_k is not None:

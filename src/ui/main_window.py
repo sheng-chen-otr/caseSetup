@@ -6,8 +6,9 @@ from pathlib import Path
 import sys
 import threading
 from typing import Dict, List, Optional, Union
+import uuid
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -53,9 +54,14 @@ from ..core.workspace import (
     PlotPaneConfig,
     WorksheetConfig,
     WorkspaceState,
+    map_time_to_theta,
 )
 from ..io.base_loader import default_registry
 from ..io.cache_manager import ParquetCacheManager
+from ..io.internal_loader import InternalSetupLoader
+from ..io.ssh_tailer import SSHTailSource
+from ..io.tail_source import IncrementalTailSession, LocalTailSource, TailPollResult
+from .cluster_monitor_dialog import ClusterMonitorDialog, ClusterTailRequest
 from .cursor_table import CursorTableWidget, format_value
 from .doe_scatter import DOEScatterWidget
 from .drive_browser_dialog import DriveBrowserDialog
@@ -69,6 +75,7 @@ from .export_utils import (
     render_steady_summary_image,
 )
 from .math_channel_dialog import MathChannelDialog
+from .media_scrubber import MediaFrame, MediaScrubberWidget
 from .plot_stack import PlotStackWidget, _FALLBACK_OVERRIDE_DIMENSIONS
 from .pv_widget import PVDiagramWidget
 from .setup_diff_widget import SetupDiffWidget
@@ -122,6 +129,52 @@ class CaseLoadWorker(QRunnable):
             self.signals.loaded.emit(self.path, run)
 
 
+class _LiveTailPollSignals(QObject):
+    """Qt signals emitted by `_LiveTailPollWorker`."""
+
+    polled = Signal(str, object, object)
+    failed = Signal(str, str)
+
+
+class _LiveTailPollWorker(QRunnable):
+    """Background `QRunnable` that polls an `IncrementalTailSession` and reloads on new data."""
+
+    def __init__(
+        self,
+        session_id: str,
+        session: IncrementalTailSession,
+        cancel_event: threading.Event,
+        *,
+        force_parse: bool = False,
+    ) -> None:
+        super().__init__()
+        self.session_id = session_id
+        self.session = session
+        self.cancel_event = cancel_event
+        self.force_parse = force_parse
+        self.signals = _LiveTailPollSignals()
+
+    def run(self) -> None:
+        if self.cancel_event.is_set():
+            return
+        try:
+            poll_result = self.session.poll()
+            if self.cancel_event.is_set():
+                return
+            run: Optional[TelemetryRun] = None
+            case_dir = self.session.local_case_dir
+            if (poll_result.updated_files or self.force_parse) and case_dir is not None and case_dir.is_dir():
+                loader = InternalSetupLoader()
+                if loader.can_load(case_dir):
+                    run = loader.load(case_dir)
+        except Exception as exc:  # pragma: no cover - defensive
+            if not self.cancel_event.is_set():
+                self.signals.failed.emit(self.session_id, str(exc))
+            return
+        if not self.cancel_event.is_set():
+            self.signals.polled.emit(self.session_id, run, poll_result)
+
+
 class MainWindow(QMainWindow):
     """MoTeC i2 Pro CFD telemetry analysis main window."""
 
@@ -144,7 +197,13 @@ class MainWindow(QMainWindow):
         self._active_workers: List[CaseLoadWorker] = []
         self._pending_case_configs: Dict[str, CaseConfig] = {}
         self._syncing_pv_cursor: bool = False
+        self._syncing_media_cursor: bool = False
         self._overlay_actions: Dict[str, QAction] = {}
+        self._tail_sessions: Dict[str, IncrementalTailSession] = {}
+        self._tail_timers: Dict[str, QTimer] = {}
+        self._tail_cancel_events: Dict[str, threading.Event] = {}
+        self._tail_in_flight: set[str] = set()
+        self._tail_workers: List[_LiveTailPollWorker] = []
 
         self._setup_ui()
         self._connect_signals()
@@ -165,6 +224,24 @@ class MainWindow(QMainWindow):
         doe_act = QAction("Scan DOE Job Folder…", self)
         doe_act.triggered.connect(self._open_doe_scan_dialog)
         file_menu.addAction(doe_act)
+
+        cluster_act = QAction("Cluster Monitor (SSH/Slurm)…", self)
+        cluster_act.triggered.connect(self._open_cluster_monitor_dialog)
+        file_menu.addAction(cluster_act)
+
+        tail_local_act = QAction("Live Tail Local Folder…", self)
+        tail_local_act.triggered.connect(self._open_live_tail_local_dialog)
+        file_menu.addAction(tail_local_act)
+
+        stop_tail_act = QAction("Stop Live Tailing", self)
+        stop_tail_act.triggered.connect(lambda: self.stop_live_tail())
+        file_menu.addAction(stop_tail_act)
+
+        view_menu = menu_bar.addMenu("&View")
+        self.media_view_act = QAction("Media Scrubber", self)
+        self.media_view_act.setCheckable(True)
+        self.media_view_act.setChecked(False)
+        view_menu.addAction(self.media_view_act)
 
         file_menu.addSeparator()
 
@@ -208,6 +285,15 @@ class MainWindow(QMainWindow):
         self.drive_btn = QPushButton("Drive…", self)
         self.drive_btn.clicked.connect(self._open_drive_dialog)
         toolbar.addWidget(self.drive_btn)
+
+        self.cluster_btn = QPushButton("Cluster…", self)
+        self.cluster_btn.clicked.connect(self._open_cluster_monitor_dialog)
+        toolbar.addWidget(self.cluster_btn)
+
+        self.media_btn = QPushButton("Media", self)
+        self.media_btn.setCheckable(True)
+        self.media_btn.setChecked(False)
+        toolbar.addWidget(self.media_btn)
 
         self.save_ws_btn = QPushButton("Save Workspace", self)
         self.save_ws_btn.clicked.connect(self._save_workspace_dialog)
@@ -411,6 +497,16 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self.right_dock)
         self.resizeDocks([self.right_dock], [380], Qt.Horizontal)
 
+        # Optional Dock: Synchronized Media Scrubber
+        self.media_dock = QDockWidget("Media Scrubber", self)
+        self.media_dock.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea | Qt.BottomDockWidgetArea)
+        self.media_scrubber = MediaScrubberWidget(self.media_dock)
+        self.media_dock.setWidget(self.media_scrubber)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.media_dock)
+        self.tabifyDockWidget(self.right_dock, self.media_dock)
+        self.right_dock.raise_()
+        self.media_dock.hide()
+
         self.statusBar().showMessage("Ready")
 
     def _connect_signals(self) -> None:
@@ -427,6 +523,7 @@ class MainWindow(QMainWindow):
         self.plot_stack.source_unit_overridden.connect(self.override_source_unit)
         self.plot_stack.annotation_requested.connect(self._on_annotation_requested)
         self.plot_stack.panes_changed.connect(self._refresh_cursor_table)
+        self.plot_stack.focused_pane_changed.connect(self._on_focused_pane_changed)
         self.plot_stack.log_y_changed.connect(self._on_plot_log_y_changed)
         self.plot_stack.convergence_window_changed.connect(self._on_conv_window_changed)
 
@@ -434,6 +531,10 @@ class MainWindow(QMainWindow):
         self.pv_widget.theta_clicked.connect(self._on_pv_theta_clicked)
         self.steady_widget.window_size_requested.connect(self._on_steady_window_size_requested)
         self.doe_widget.case_selected.connect(self.load_case_async)
+        self.media_btn.toggled.connect(self._on_media_dock_toggled)
+        self.media_view_act.toggled.connect(self._on_media_dock_toggled)
+        self.media_dock.visibilityChanged.connect(self._on_media_dock_visibility_changed)
+        self.media_scrubber.frame_scrubbed.connect(self._on_media_frame_scrubbed)
 
     # ------------------------------------------------------------------
     # Case Loading (Background QThreadPool + Synchronous Add)
@@ -534,7 +635,44 @@ class MainWindow(QMainWindow):
         self._rebuild_case_tree()
         self._rebuild_channel_tree()
         self._refresh_plot_data()
+        self.media_scrubber.set_runs_async(self.runs)
         return existing
+
+    def update_run_live(self, run: TelemetryRun) -> None:
+        """Update an already-loaded run in-place without resetting zoom, channels, or cursors."""
+        existing_cfg = next((c for c in self.workspace.cases if c.run_id == run.run_id), None)
+        if existing_cfg is None or run.run_id not in self.runs:
+            self.add_run(run)
+            return
+
+        if existing_cfg.source_unit_overrides:
+            for ch_key, src_unit in existing_cfg.source_unit_overrides.items():
+                ch = run.get_channel(ch_key)
+                if ch is not None:
+                    ch.override_source_unit(src_unit)
+
+        if self.workspace.unit_preset and self.workspace.unit_preset != "SI Base":
+            run.apply_unit_preset(self.workspace.unit_preset)
+
+        if existing_cfg.display_unit_overrides:
+            for ch_key, disp_unit in existing_cfg.display_unit_overrides.items():
+                ch = run.get_channel(ch_key)
+                if ch is not None:
+                    try:
+                        ch.set_display_unit(disp_unit)
+                    except ValueError:
+                        pass
+
+        self.runs[run.run_id] = run
+        for spec in self.workspace.math_channels:
+            self._evaluate_math_on_run(run, spec)
+
+        self._rebuild_channel_tree()
+        mode_runs, mode_cases = self._active_mode_data()
+        self.plot_stack.update_runs_live(mode_runs, mode_cases, self.workspace.baseline_run_id)
+        self._refresh_physics_and_diff()
+        self._refresh_cursor_table()
+        self.media_scrubber.set_runs_async(self.runs)
 
     def _evaluate_math_on_run(self, run: TelemetryRun, spec: MathChannelSpec) -> None:
         try:
@@ -1021,6 +1159,9 @@ class MainWindow(QMainWindow):
         ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
         if ws.run_mode in ("cyclic", None) and not self._syncing_pv_cursor:
             self.pv_widget.set_cursor_x(self.plot_stack.cursor_a_x, ws.x_mode)
+        if self.media_scrubber.has_frames() and not self._syncing_media_cursor:
+            active_run = self.runs.get(self.workspace.baseline_run_id or "")
+            self.media_scrubber.sync_to_cursor(self.plot_stack.cursor_a_x, ws.x_mode, active_run)
         self._refresh_cursor_table()
 
     def _on_pv_theta_hovered(self, x_val: float) -> None:
@@ -1070,6 +1211,10 @@ class MainWindow(QMainWindow):
     def _on_plot_log_y_changed(self, pane_idx: int, enabled: bool) -> None:
         if pane_idx == self.plot_stack.focused_pane_index:
             self.log_y_btn.setChecked(enabled)
+
+    def _on_focused_pane_changed(self, pane_idx: int) -> None:
+        if 0 <= pane_idx < len(self.plot_stack.panes):
+            self.log_y_btn.setChecked(self.plot_stack.panes[pane_idx].config.y_log)
 
     def _on_overlay_toggled(self, event_type: str, visible: bool) -> None:
         self.workspace.overlay_visibility[event_type] = bool(visible)
@@ -1137,7 +1282,7 @@ class MainWindow(QMainWindow):
             if not cfg.source_path:
                 continue
             if sync_load:
-                run = default_registry.load(cfg.source_path)
+                run, _hit = self.cache_manager.load_or_parse(cfg.source_path)
                 self.add_run(
                     run,
                     color=cfg.color,
@@ -1189,6 +1334,156 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "Select Job Directory for DOE Scan")
         if folder:
             self.doe_widget.scan_job_async(folder)
+
+    def _on_media_dock_toggled(self, visible: bool) -> None:
+        if self.media_dock.isVisible() != bool(visible):
+            self.media_dock.setVisible(bool(visible))
+        if visible:
+            self.media_dock.raise_()
+
+    def _on_media_dock_visibility_changed(self, visible: bool) -> None:
+        for widget in (self.media_btn, self.media_view_act):
+            widget.blockSignals(True)
+            widget.setChecked(bool(visible))
+            widget.blockSignals(False)
+
+    def _on_media_frame_scrubbed(self, frame: MediaFrame) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        target_x: Optional[float] = None
+        if ws.x_mode == "time":
+            target_x = frame.timestamp_s
+        elif ws.x_mode in ("crank_angle", "cycle_fold", "unwrapped_theta"):
+            theta_val = frame.theta_deg
+            if theta_val is None and frame.timestamp_s is not None:
+                sel_run_id = self.media_scrubber.case_combo.currentData()
+                run = self.runs.get(sel_run_id) or self.runs.get(self.workspace.baseline_run_id or "")
+                if run is not None:
+                    theta_val = map_time_to_theta(run, frame.timestamp_s)
+            if theta_val is not None:
+                target_x = float(theta_val) % 360.0 if ws.x_mode in ("crank_angle", "cycle_fold") else float(theta_val)
+        if target_x is not None:
+            self._syncing_media_cursor = True
+            try:
+                self.plot_stack.set_cursor_a(target_x)
+            finally:
+                self._syncing_media_cursor = False
+
+    def _open_cluster_monitor_dialog(self) -> None:
+        dlg = ClusterMonitorDialog(parent=self)
+        dlg.tail_requested.connect(self.start_ssh_tail)
+        dlg.exec()
+
+    def _open_live_tail_local_dialog(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Local Case Directory to Live Tail")
+        if folder:
+            session = IncrementalTailSession(LocalTailSource(folder))
+            self.start_live_tail(session, poll_interval_s=2.0, label=Path(folder).name)
+
+    def start_ssh_tail(self, req: ClusterTailRequest) -> str:
+        """Start background SSH/SFTP incremental tailing into a local mirror folder."""
+        safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in req.job_id) or "job"
+        safe_job = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in req.job_name) or safe_id
+        mirror_dir = Path.home() / ".cache" / "caseSetup" / "ssh_mirror" / f"{safe_id}_{safe_job}"
+        source = SSHTailSource(
+            req.host,
+            req.remote_case_dir,
+            backend=req.backend,
+            user=req.user or None,
+            control_path=req.control_path,
+        )
+        session = IncrementalTailSession(source, local_mirror_dir=mirror_dir)
+        return self.start_live_tail(
+            session,
+            poll_interval_s=req.poll_interval_s,
+            label=f"{req.host}:{req.job_name}",
+        )
+
+    def start_live_tail(
+        self,
+        session: IncrementalTailSession,
+        *,
+        poll_interval_s: float = 3.0,
+        label: str = "",
+    ) -> str:
+        """Register an `IncrementalTailSession` and poll it periodically in `QThreadPool`."""
+        session_id = uuid.uuid4().hex[:10]
+        self._tail_sessions[session_id] = session
+        self._tail_cancel_events[session_id] = threading.Event()
+
+        timer = QTimer(self)
+        timer.setInterval(max(500, int(poll_interval_s * 1000)))
+        timer.timeout.connect(lambda sid=session_id: self._dispatch_tail_poll(sid))
+        self._tail_timers[session_id] = timer
+        timer.start()
+
+        self.statusBar().showMessage(f"Live tailing {label or session_id}…")
+        self._dispatch_tail_poll(session_id, force_parse=True)
+        return session_id
+
+    def _dispatch_tail_poll(self, session_id: str, *, force_parse: bool = False) -> None:
+        if session_id in self._tail_in_flight:
+            return
+        session = self._tail_sessions.get(session_id)
+        cancel_ev = self._tail_cancel_events.get(session_id)
+        if session is None or cancel_ev is None or cancel_ev.is_set():
+            return
+
+        self._tail_in_flight.add(session_id)
+        worker = _LiveTailPollWorker(session_id, session, cancel_ev, force_parse=force_parse)
+        self._tail_workers.append(worker)
+        worker.signals.polled.connect(
+            lambda sid, run, res, w=worker: self._on_tail_polled(w, sid, run, res)
+        )
+        worker.signals.failed.connect(
+            lambda sid, err, w=worker: self._on_tail_failed(w, sid, err)
+        )
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_tail_polled(
+        self,
+        worker: _LiveTailPollWorker,
+        session_id: str,
+        run: Optional[TelemetryRun],
+        poll_result: TailPollResult,
+    ) -> None:
+        if worker in self._tail_workers:
+            self._tail_workers.remove(worker)
+        self._tail_in_flight.discard(session_id)
+
+        if run is not None:
+            if run.run_id in self.runs:
+                self.update_run_live(run)
+            else:
+                self.add_run(run)
+            self.statusBar().showMessage(
+                f"Live tail updated {run.name} (+{poll_result.bytes_read} B)"
+            )
+        elif poll_result.errors:
+            self.statusBar().showMessage(f"Live tail warning: {poll_result.errors[0]}")
+
+    def _on_tail_failed(self, worker: _LiveTailPollWorker, session_id: str, error_msg: str) -> None:
+        if worker in self._tail_workers:
+            self._tail_workers.remove(worker)
+        self._tail_in_flight.discard(session_id)
+        self.statusBar().showMessage(f"Live tail error ({session_id}): {error_msg}")
+
+    def stop_live_tail(self, session_id: Optional[str] = None) -> None:
+        """Stop one (or all) active live-tail sessions cleanly."""
+        target_ids = [session_id] if session_id is not None else list(self._tail_sessions.keys())
+        for sid in target_ids:
+            cancel_ev = self._tail_cancel_events.pop(sid, None)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            timer = self._tail_timers.pop(sid, None)
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+            session = self._tail_sessions.pop(sid, None)
+            if session is not None:
+                session.close()
+            self._tail_in_flight.discard(sid)
+        if not self._tail_sessions:
+            self.statusBar().showMessage("Live tailing stopped.")
 
     def copy_plot_stack_for_report(self) -> bool:
         """Render active plot stack in white-background light theme and copy to clipboard."""
@@ -1314,6 +1609,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Cancel pending workers and wait for thread pool before closing."""
+        self.stop_live_tail()
+        self.media_scrubber.close_cleanup()
         for worker in self._active_workers:
             worker.cancel()
         QThreadPool.globalInstance().waitForDone(5000)

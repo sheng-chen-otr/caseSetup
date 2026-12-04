@@ -152,7 +152,11 @@ def _build_light_pv_widget(
             dtype=np.float64,
         )
         p_disp = np.asarray(
-            si_to_display(item.loop.pressure_si, item.p_unit, dimension="pressure"),
+            si_to_display(
+                item.loop.pressure_si,
+                item.p_unit,
+                dimension=getattr(item, "p_dim", item.loop.pressure_dimension),
+            ),
             dtype=np.float64,
         )
         if item.loop.closed and len(v_disp) >= 3:

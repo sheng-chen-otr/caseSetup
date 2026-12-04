@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..io.internal_loader import _parse_summary_csv
+from ..io.internal_loader import parse_summary_csv
 from .cursor_table import format_value
 from .theme import (
     ACCENT_CYAN,
@@ -204,7 +204,7 @@ def scan_job_directory(
         summary_path = subdir / "summary.csv"
         if summary_path.is_file():
             try:
-                outputs = _parse_summary_csv(summary_path)
+                outputs = parse_summary_csv(summary_path)
             except Exception:
                 outputs = {}
 

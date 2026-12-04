@@ -161,6 +161,7 @@ class PlotPaneWidget(QWidget):
         scene = self.plot_widget.scene()
         scene.sigMouseMoved.connect(self._on_scene_mouse_moved)
         scene.sigMouseClicked.connect(self._on_scene_mouse_clicked)
+        self._scene_connected: bool = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -170,6 +171,9 @@ class PlotPaneWidget(QWidget):
 
     def disconnect_scene_signals(self) -> None:
         """Disconnect pyqtgraph scene signals before widget removal."""
+        if not self._scene_connected:
+            return
+        self._scene_connected = False
         scene = self.plot_widget.scene()
         if scene is not None:
             try:
@@ -257,8 +261,18 @@ class PlotPaneWidget(QWidget):
         x_mode: str,
         cycle_filter: Optional[int],
         show_x_axis_label: bool = False,
+        preserve_view: bool = False,
     ) -> None:
         """Re-plot all channels assigned to this pane."""
+        vb = self.plot_item.getViewBox()
+        saved_x = saved_y = None
+        auto_x = auto_y = True
+        if preserve_view:
+            saved_x, saved_y = vb.viewRange()
+            auto_state = vb.autoRangeEnabled()
+            auto_x = bool(auto_state[0])
+            auto_y = bool(auto_state[1])
+
         self._runs = runs
         self._x_mode = x_mode
         self._baseline_run_id = baseline_run_id
@@ -322,7 +336,14 @@ class PlotPaneWidget(QWidget):
         else:
             self.plot_item.setLabel("bottom", "")
 
-        if not self.config.y_auto and self.config.y_range is not None:
+        if preserve_view:
+            if not auto_x and saved_x is not None:
+                vb.setXRange(saved_x[0], saved_x[1], padding=0.0)
+            if not auto_y and saved_y is not None:
+                vb.setYRange(saved_y[0], saved_y[1], padding=0.0)
+            elif self.config.y_auto:
+                self.plot_item.enableAutoRange(axis="y", enable=True)
+        elif not self.config.y_auto and self.config.y_range is not None:
             self.plot_item.setYRange(self.config.y_range[0], self.config.y_range[1], padding=0.0)
         else:
             self.plot_item.enableAutoRange(axis="y", enable=True)
@@ -627,6 +648,7 @@ class PlotStackWidget(QWidget):
     source_unit_overridden = Signal(str, str)
     annotation_requested = Signal(float, object)
     panes_changed = Signal()
+    focused_pane_changed = Signal(int)
     log_y_changed = Signal(int, bool)
     convergence_window_changed = Signal(float, float)
 
@@ -712,6 +734,7 @@ class PlotStackWidget(QWidget):
 
     def _on_pane_focused(self, pane_index: int) -> None:
         self._focused_pane_index = pane_index
+        self.focused_pane_changed.emit(pane_index)
 
     def _on_pane_conv_window_changed(self, source_pane: PlotPaneWidget, lo: float, hi: float) -> None:
         self._conv_window_bounds = (lo, hi)
@@ -817,12 +840,38 @@ class PlotStackWidget(QWidget):
         runs: Dict[str, TelemetryRun],
         case_configs: List[CaseConfig],
         baseline_run_id: Optional[str],
+        *,
+        preserve_view: bool = False,
     ) -> None:
         """Update dataset references and re-render all panes."""
         self._runs = runs
         self._case_configs = case_configs
         self._baseline_run_id = baseline_run_id
-        self.render_all()
+        self.render_all(preserve_view=preserve_view)
+
+    def update_runs_live(
+        self,
+        runs: Dict[str, TelemetryRun],
+        case_configs: List[CaseConfig],
+        baseline_run_id: Optional[str],
+    ) -> None:
+        """Non-disruptively refresh plots on live data append without resetting zoom or cursors."""
+        anchor_x_range = None
+        anchor_auto_x = True
+        if self._panes:
+            vb0 = self._panes[0].plot_item.getViewBox()
+            anchor_x_range = vb0.viewRange()[0]
+            anchor_auto_x = bool(vb0.autoRangeEnabled()[0])
+
+        self._runs = runs
+        self._case_configs = case_configs
+        self._baseline_run_id = baseline_run_id
+        self.render_all(preserve_view=True)
+
+        if self._panes and not anchor_auto_x and anchor_x_range is not None:
+            self._panes[0].plot_item.getViewBox().setXRange(
+                anchor_x_range[0], anchor_x_range[1], padding=0.0
+            )
 
     def set_x_mode(self, x_mode: str, cycle_filter: Optional[int] = None) -> None:
         """Switch X-axis mode and re-render all panes."""
@@ -865,7 +914,7 @@ class PlotStackWidget(QWidget):
             self.render_all()
             self.display_unit_changed.emit(pane_index, channel_key, unit)
 
-    def render_all(self) -> None:
+    def render_all(self, *, preserve_view: bool = False) -> None:
         """Re-render every pane, cursors, and annotations."""
         last_idx = len(self._panes) - 1
         for idx, pane in enumerate(self._panes):
@@ -876,6 +925,7 @@ class PlotStackWidget(QWidget):
                 x_mode=self._x_mode,
                 cycle_filter=self._cycle_filter,
                 show_x_axis_label=(idx == last_idx),
+                preserve_view=preserve_view,
             )
             pane.set_cursors(self._cursor_a_x, self._cursor_b_x)
             pane.set_annotations(self._annotations, self._x_mode)

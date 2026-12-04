@@ -185,6 +185,7 @@ class PVLoopResult:
     max_volume_m3: float
     volume_ratio: Optional[float]
     freq_hz: Optional[float]
+    pressure_dimension: str = "pressure"
 
 
 def integrate_pv_work(
@@ -369,6 +370,7 @@ def extract_pv_loop(
         max_volume_m3=max_v,
         volume_ratio=v_ratio,
         freq_hz=freq_hz,
+        pressure_dimension=p_ch.dimension,
     )
 
 
@@ -613,12 +615,21 @@ def compute_steady_balance(
                     bc_heat_w[patch] = st
 
     porous_heat_w: Dict[str, WindowedStat] = {}
-    for ch_name, ch in sorted(run.channels.items()):
-        if ch_name.startswith(("HEAT_POR-", "porHeat")) and ch.dimension == "power":
-            zone = ch_name.split("/", 1)[0]
-            st = compute_windowed_stat(ch, win_start, win_end)
-            if st is not None:
-                porous_heat_w[zone] = st
+    por_candidates = [
+        (ch_name, ch)
+        for ch_name, ch in sorted(run.channels.items())
+        if ch_name.startswith(("HEAT_POR-", "porHeat")) and ch.dimension == "power"
+    ]
+    prefix_counts: Dict[str, int] = {}
+    for ch_name, _ch in por_candidates:
+        prefix = ch_name.split("/", 1)[0]
+        prefix_counts[prefix] = prefix_counts.get(prefix, 0) + 1
+    for ch_name, ch in por_candidates:
+        prefix = ch_name.split("/", 1)[0]
+        zone_key = prefix if prefix_counts.get(prefix, 0) == 1 else ch_name
+        st = compute_windowed_stat(ch, win_start, win_end)
+        if st is not None:
+            porous_heat_w[zone_key] = st
 
     mdot_groups: Dict[str, WindowedStat] = {}
     t_groups: Dict[str, WindowedStat] = {}
@@ -879,7 +890,10 @@ def infer_math_dimension(
             tree = ast.parse(spec.expression.strip(), mode="eval")
             ops = {type(n.op) for n in ast.walk(tree) if isinstance(n, ast.BinOp)}
             if ops and ops.issubset({ast.Add, ast.Sub}):
-                disp_u = spec.display_unit or next(iter(resolved_channels.values())).display_unit
+                if only_dim == "temperature" and ast.Sub in ops:
+                    disp_u = spec.display_unit or "K"
+                else:
+                    disp_u = spec.display_unit or next(iter(resolved_channels.values())).display_unit
                 return only_dim, disp_u
         except SyntaxError:
             pass
@@ -943,7 +957,7 @@ def evaluate_math_channel(run: TelemetryRun, spec: MathChannelSpec) -> ChannelSe
             ch.values_si if ch is ref_ch else _align_channel_to_reference(ref_ch, ch)
         )
     for const_name, const_val in _MATH_CONSTANTS.items():
-        if const_name in spec.expression:
+        if const_name not in local_dict and const_name in spec.expression:
             local_dict[const_name] = const_val
 
     try:

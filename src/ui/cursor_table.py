@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import List, Optional
 
 from PySide6.QtCore import Qt
@@ -48,8 +49,8 @@ class CursorStatRow:
 
 
 def format_value(value: Optional[float]) -> str:
-    """Format a numeric readout in compact tabular notation, or `'—'` if None."""
-    if value is None:
+    """Format a numeric readout in compact tabular notation, or `'—'` if None/non-finite."""
+    if value is None or not math.isfinite(value):
         return "—"
     abs_val = abs(value)
     if abs_val == 0.0:

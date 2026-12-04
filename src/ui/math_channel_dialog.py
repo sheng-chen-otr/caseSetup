@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
@@ -250,10 +251,13 @@ class MathChannelDialog(QDialog):
             )
             ch = evaluate_math_channel(self._sample_run, spec)
             vals = ch.values_display()
+            finite = vals[np.isfinite(vals)]
+            min_v = float(np.min(finite)) if len(finite) > 0 else None
+            max_v = float(np.max(finite)) if len(finite) > 0 else None
             self.preview_label.setStyleSheet(f"color: {ACCENT_GREEN};")
             self.preview_label.setText(
-                f"Valid ({len(vals)} pts) — min: {format_value(float(vals.min()))}, "
-                f"max: {format_value(float(vals.max()))} {ch.display_unit}"
+                f"Valid ({len(vals)} pts) — min: {format_value(min_v)}, "
+                f"max: {format_value(max_v)} {ch.display_unit}"
             )
         except Exception as exc:
             self.preview_label.setStyleSheet(f"color: {ACCENT_RED};")

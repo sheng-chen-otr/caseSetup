@@ -476,3 +476,102 @@ def test_mixed_mode_workspace_restore_preserves_active_tab(motec_window: MainWin
     finally:
         reloaded.close()
 
+
+def test_crank_theta_event_span_uses_degrees_not_radians():
+    from src.core.workspace import event_x_span
+
+    run = _make_pv_cyclic_run(freq=10.0, n_pts=360, with_events=True)
+    # Add crank/theta stored in SI radians (matching InternalSetupLoader)
+    theta_deg = np.linspace(0.0, 360.0, 360, endpoint=False)
+    time_s = theta_deg / 3600.0
+    run.channels["crank/theta"] = ChannelSeries(
+        name="crank/theta",
+        canonical_key="crank.theta",
+        dimension="angle",
+        source_unit="deg",
+        display_unit="deg",
+        time_s=time_s,
+        theta_deg=theta_deg,
+        cycle_idx=np.ones(360, dtype=np.int64),
+        iteration=None,
+        values_si=np.deg2rad(theta_deg),
+    )
+
+    co_ev = next(ev for ev in run.events if ev.event_type == "courant_exceeded")
+    # time_s=0.02 -> 72 deg, t_end=0.03 -> 108 deg
+    span = event_x_span(co_ev, run, "crank_angle", cycle_filter=1)
+    assert span is not None
+    assert span[0] == pytest.approx(72.0, abs=0.5)
+    assert span[1] == pytest.approx(108.0, abs=0.5)
+
+
+def test_porous_heat_multiple_columns_and_temp_diff_math():
+    run = _make_steady_stack_run(q_por=1000.0)
+    n = 100
+    iters = np.arange(1, n + 1, dtype=np.int64)
+    # Replace single HEAT_POR channel with two columns under shared `porHeat/` prefix
+    del run.channels["HEAT_POR-regen/volIntegrate(Qs)"]
+    run.channels["porHeat/Qs_regen1"] = ChannelSeries(
+        "porHeat/Qs_regen1", "porHeat/Qs_regen1", "power", "W", "W", None, None, None, iters, np.full(n, 400.0)
+    )
+    run.channels["porHeat/Qs_regen2"] = ChannelSeries(
+        "porHeat/Qs_regen2", "porHeat/Qs_regen2", "power", "W", "W", None, None, None, iters, np.full(n, 600.0)
+    )
+
+    bal = compute_steady_balance(run, iter_start=51, iter_end=100)
+    assert len(bal.porous_heat_w) == 2
+    assert bal.q_porous_total_w == pytest.approx(1000.0)
+
+    # Temperature subtraction on °C-displayed channels must not subtract 273.15 offset
+    cyc = _make_pv_cyclic_run()
+    spec_dt = MathChannelSpec(
+        name="dT_regen",
+        expression="T_hot - T_cold",
+        variables={
+            "T_hot": "SMP_hot/areaAverage(T)",
+            "T_cold": "SMP_cold/areaAverage(T)",
+        },
+    )
+    ch_dt = evaluate_math_channel(cyc, spec_dt)
+    assert ch_dt.display_unit == "K"
+    assert ch_dt.values_display()[0] == pytest.approx(600.0)
+
+
+def test_incompressible_cyclic_pv_and_focus_log_y_sync(motec_window: MainWindow):
+    from src.ui.cursor_table import format_value
+    from src.ui.export_utils import render_pv_image
+
+    assert format_value(float("nan")) == "—"
+    assert format_value(float("inf")) == "—"
+    assert format_value(float("-inf")) == "—"
+
+    # Incompressible cyclic case (kinematic_pressure in m²/s²)
+    run = _make_pv_cyclic_run(run_id="incomp_cyc", name="IncompCyc")
+    p_ch = run.channels["gasAvg/volAverage(p)"]
+    run.channels["gasAvg/volAverage(p)"] = ChannelSeries(
+        p_ch.name,
+        p_ch.canonical_key,
+        "kinematic_pressure",
+        "m²/s²",
+        "m²/s²",
+        p_ch.time_s,
+        p_ch.theta_deg,
+        p_ch.cycle_idx,
+        None,
+        p_ch.values_si / 1000.0,
+    )
+    motec_window.add_run(run)
+    assert len(motec_window.pv_widget.loops) == 1
+    assert motec_window.pv_widget.loops[0].pressure_dimension == "kinematic_pressure"
+    img = render_pv_image(motec_window.pv_widget, width=400, height=300, dpi_scale=1.0)
+    assert not img.isNull()
+
+    # Focusing a different pane syncs toolbar Log Y toggle
+    motec_window.plot_stack.set_pane_log_y(0, True)
+    assert motec_window.log_y_btn.isChecked() is True
+    motec_window.plot_stack.panes[1].focused.emit(1)
+    assert motec_window.log_y_btn.isChecked() is False
+    motec_window.plot_stack.panes[0].focused.emit(0)
+    assert motec_window.log_y_btn.isChecked() is True
+
+

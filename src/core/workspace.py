@@ -479,11 +479,17 @@ def find_next_sample_x(
     return float(unique_x[idx])
 
 
-def _map_time_to_theta(run: TelemetryRun, time_s: float) -> Optional[float]:
+def map_time_to_theta(run: TelemetryRun, time_s: float) -> Optional[float]:
+    """Interpolate unwrapped crank angle (deg) for `time_s` using `crank/theta` or `FREQ`."""
     theta_ch = run.get_channel("crank/theta") or run.get_channel("crank.theta")
     if theta_ch is not None and theta_ch.time_s is not None and len(theta_ch.time_s) >= 2:
         order = np.argsort(theta_ch.time_s, kind="mergesort")
-        return float(np.interp(time_s, theta_ch.time_s[order], theta_ch.values_si[order]))
+        theta_deg = (
+            theta_ch.theta_deg
+            if theta_ch.theta_deg is not None
+            else theta_ch.values_display("deg")
+        )
+        return float(np.interp(time_s, theta_ch.time_s[order], theta_deg[order]))
     freq = resolve_cycle_frequency(run)
     if freq is not None and freq > 0.0:
         try:
@@ -492,6 +498,9 @@ def _map_time_to_theta(run: TelemetryRun, time_s: float) -> Optional[float]:
             theta0 = 0.0
         return theta0 + 360.0 * freq * time_s
     return None
+
+
+_map_time_to_theta = map_time_to_theta
 
 
 def event_x_span(

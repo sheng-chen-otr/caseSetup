@@ -51,6 +51,7 @@ from .workspace import (
     extract_xy_segments,
     find_next_sample_x,
     interpolate_at_x,
+    map_time_to_theta,
 )
 
 __all__ = [
@@ -93,6 +94,7 @@ __all__ = [
     "integrate_pv_work",
     "interpolate_at_x",
     "interpolate_pv_state",
+    "map_time_to_theta",
     "resolve_cycle_frequency",
     "resolve_gas_cp",
     "sanitize_identifier",
