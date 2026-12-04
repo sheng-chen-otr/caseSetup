@@ -9,8 +9,9 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QElapsedTimer, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
+    QColorDialog,
     QLabel,
     QMenu,
     QScrollArea,
@@ -81,6 +82,8 @@ class PlotPaneWidget(QWidget):
     annotation_requested = Signal(float, object)
     clear_annotations_requested = Signal(int)
     clear_channels_requested = Signal(int)
+    remove_channel_requested = Signal(int, str)
+    channel_color_requested = Signal(int, str, str)
     log_y_requested = Signal(int, bool)
     convergence_window_changed = Signal(float, float)
 
@@ -310,7 +313,8 @@ class PlotPaneWidget(QWidget):
                     is_last = seg_idx == len(segments) - 1
                     width = 1.6 if is_last else 1.0
                     alpha = 255 if is_last else 120
-                    qcolor = pg.mkColor(case_cfg.color)
+                    trace_color = self.config.channel_colors.get(ch_key, case_cfg.color)
+                    qcolor = pg.mkColor(trace_color)
                     qcolor.setAlpha(alpha)
                     pen = pg.mkPen(qcolor, width=width, style=pen_style)
                     y_plot = np.where(y_arr > 0.0, y_arr, np.nan) if self.config.y_log else y_arr
@@ -320,7 +324,7 @@ class PlotPaneWidget(QWidget):
                             _RenderedSeries(
                                 run_id=run.run_id,
                                 case_name=case_cfg.name,
-                                color=case_cfg.color,
+                                color=trace_color,
                                 channel_key=ch_key,
                                 unit=unit,
                                 x_arr=x_arr,
@@ -574,6 +578,12 @@ class PlotPaneWidget(QWidget):
                 return ch
         return None
 
+    def _pick_channel_color(self, channel_key: str) -> None:
+        current = self.config.channel_colors.get(channel_key, "#38BDF8")
+        chosen = QColorDialog.getColor(QColor(current), self, f"Color for {channel_key}")
+        if chosen.isValid():
+            self.channel_color_requested.emit(self.pane_index, channel_key, chosen.name())
+
     def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)
         for ch_key in self.config.channels:
@@ -608,6 +618,20 @@ class PlotPaneWidget(QWidget):
                         )
                     )
                     sub.addAction(act)
+
+            rm_act = QAction(f"Remove Channel ({ch_key})", menu)
+            rm_act.triggered.connect(
+                lambda _checked=False, ck=ch_key: self.remove_channel_requested.emit(
+                    self.pane_index, ck
+                )
+            )
+            menu.addAction(rm_act)
+
+            col_act = QAction(f"Set Channel Color ({ch_key})…", menu)
+            col_act.triggered.connect(
+                lambda _checked=False, ck=ch_key: self._pick_channel_color(ck)
+            )
+            menu.addAction(col_act)
 
         if self.config.channels:
             menu.addSeparator()
@@ -665,9 +689,9 @@ class PlotStackWidget(QWidget):
         self._annotations: List[AnnotationItem] = []
         self._focused_pane_index: int = 0
         self._overlay_visibility: Dict[str, bool] = {
-            "courant_exceeded": True,
-            "p_max_iter": True,
-            "remesh_mass_fix": True,
+            "courant_exceeded": False,
+            "p_max_iter": False,
+            "remesh_mass_fix": False,
         }
         self._conv_window_bounds: Optional[Tuple[float, float]] = None
         self._conv_window_visible: bool = False
@@ -727,6 +751,8 @@ class PlotStackWidget(QWidget):
         pane.annotation_requested.connect(self.annotation_requested.emit)
         pane.clear_annotations_requested.connect(self._clear_pane_annotations)
         pane.clear_channels_requested.connect(self._clear_pane_channels)
+        pane.remove_channel_requested.connect(self.remove_channel)
+        pane.channel_color_requested.connect(self.set_pane_channel_color)
         pane.log_y_requested.connect(self.set_pane_log_y)
         pane.convergence_window_changed.connect(
             lambda lo, hi, src=pane: self._on_pane_conv_window_changed(src, lo, hi)
@@ -907,6 +933,11 @@ class PlotStackWidget(QWidget):
             self.render_all()
             self.panes_changed.emit()
 
+    def set_pane_channel_color(self, pane_index: int, channel_key: str, color: str) -> None:
+        if 0 <= pane_index < len(self.panes):
+            self.panes[pane_index].config.channel_colors[channel_key] = color
+            self.render_all()
+
     def set_pane_display_unit(self, pane_index: int, channel_key: str, unit: str) -> None:
         """Override display unit for `channel_key` in `pane_index`."""
         if 0 <= pane_index < len(self._panes):
@@ -959,6 +990,53 @@ class PlotStackWidget(QWidget):
         """Lock Reference Cursor B at Cursor A's position (or clear if unset)."""
         if self._cursor_a_x is not None:
             self.set_cursor_b(self._cursor_a_x)
+
+    def fit_all(self) -> None:
+        """Fit X and Y ranges on all panes to all visible plotted data."""
+        global_x_min: Optional[float] = None
+        global_x_max: Optional[float] = None
+
+        for pane in self.panes:
+            y_min: Optional[float] = None
+            y_max: Optional[float] = None
+            for item in pane.plot_item.listDataItems():
+                if not item.isVisible():
+                    continue
+                x_data, y_data = item.getData()
+                if x_data is None or y_data is None or len(x_data) == 0:
+                    continue
+                finite_mask = np.isfinite(x_data) & np.isfinite(y_data)
+                if not np.any(finite_mask):
+                    continue
+                xf = x_data[finite_mask]
+                yf = y_data[finite_mask]
+                x0, x1 = float(np.min(xf)), float(np.max(xf))
+                y0, y1 = float(np.min(yf)), float(np.max(yf))
+                global_x_min = x0 if global_x_min is None else min(global_x_min, x0)
+                global_x_max = x1 if global_x_max is None else max(global_x_max, x1)
+                y_min = y0 if y_min is None else min(y_min, y0)
+                y_max = y1 if y_max is None else max(y_max, y1)
+
+            vb = pane.plot_widget.getViewBox()
+            x_range = (
+                (global_x_min, global_x_max)
+                if global_x_min is not None and global_x_max is not None
+                else None
+            )
+            if y_min is not None and y_max is not None:
+                if y_min == y_max:
+                    pad = abs(y_min) * 0.1 or 1.0
+                    y_min, y_max = y_min - pad, y_max + pad
+                if x_range is not None:
+                    if x_range[0] == x_range[1]:
+                        xpad = abs(x_range[0]) * 0.1 or 1.0
+                        x_range = (x_range[0] - xpad, x_range[1] + xpad)
+                    vb.setRange(xRange=x_range, yRange=(y_min, y_max), padding=0.04)
+                else:
+                    vb.setYRange(y_min, y_max, padding=0.04)
+            else:
+                vb.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
+                vb.autoRange()
 
     def clear_cursor_b(self) -> None:
         """Clear Reference Cursor B."""

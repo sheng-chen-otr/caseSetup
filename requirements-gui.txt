@@ -1,0 +1,16 @@
+# Core GUI dependencies (required for src/)
+PySide6
+pyqtgraph
+numpy
+numexpr
+pyarrow
+
+# Optional GUI dependencies
+# PyYAML                   - YAML support (src/core/models.py)
+# paramiko                 - SSH tailing for remote cluster monitoring (src/io/ssh_tailer.py)
+# google-api-python-client - Google Drive browser/download support (src/io/drive_client.py)
+# google-auth              - Google Drive authentication (src/io/drive_client.py)
+PyYAML
+paramiko
+google-api-python-client
+google-auth

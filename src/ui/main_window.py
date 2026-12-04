@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QSplitter,
@@ -58,7 +59,7 @@ from ..core.workspace import (
 )
 from ..io.base_loader import default_registry
 from ..io.cache_manager import ParquetCacheManager
-from ..io.internal_loader import InternalSetupLoader
+from ..io.internal_loader import InternalSetupLoader, apply_motion_file_to_run
 from ..io.ssh_tailer import SSHTailSource
 from ..io.tail_source import IncrementalTailSession, LocalTailSource, TailPollResult
 from .cluster_monitor_dialog import ClusterMonitorDialog, ClusterTailRequest
@@ -400,6 +401,9 @@ class MainWindow(QMainWindow):
         tab_row.setSpacing(4)
         self.worksheet_tabs = QTabBar(self)
         self.worksheet_tabs.setExpanding(False)
+        self.worksheet_tabs.setTabsClosable(True)
+        self.worksheet_tabs.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.worksheet_tabs.customContextMenuRequested.connect(self._show_worksheet_tab_context_menu)
         for ws in self.workspace.worksheets:
             self.worksheet_tabs.addTab(ws.name)
         self.add_tab_btn = QPushButton("+", self)
@@ -409,8 +413,13 @@ class MainWindow(QMainWindow):
         tab_row.addWidget(self.worksheet_tabs)
         tab_row.addWidget(self.add_tab_btn)
         tab_row.addStretch(1)
+        self.fit_view_btn = QPushButton("Fit View", self)
+        self.fit_view_btn.setToolTip("Auto-range all plot panes to fit all data in frame")
+        self.fit_view_btn.clicked.connect(lambda: self.plot_stack.fit_all())
+        tab_row.addWidget(self.fit_view_btn)
 
         self.plot_stack = PlotStackWidget(initial_panes=3, parent=center_widget)
+        self.plot_stack.set_all_overlay_visibility(self.workspace.overlay_visibility)
         center_layout.addLayout(tab_row)
         center_layout.addWidget(self.plot_stack, 1)
         self.setCentralWidget(center_widget)
@@ -436,6 +445,8 @@ class MainWindow(QMainWindow):
         self.case_tree.setColumnWidth(0, 32)
         self.case_tree.setColumnWidth(1, 34)
         self.case_tree.setColumnWidth(2, 38)
+        self.case_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.case_tree.customContextMenuRequested.connect(self._show_case_context_menu)
         self.baseline_group = QButtonGroup(self)
         self.baseline_group.setExclusive(True)
         cases_layout.addWidget(self.case_tree)
@@ -507,12 +518,21 @@ class MainWindow(QMainWindow):
         self.right_dock.raise_()
         self.media_dock.hide()
 
+        self._loading_progress = QProgressBar(self)
+        self._loading_progress.setRange(0, 0)
+        self._loading_progress.setFixedWidth(140)
+        self._loading_progress.setFixedHeight(14)
+        self._loading_progress.setTextVisible(False)
+        self._loading_progress.setVisible(False)
+        self.statusBar().addPermanentWidget(self._loading_progress)
         self.statusBar().showMessage("Ready")
 
     def _connect_signals(self) -> None:
         self.x_mode_combo.currentIndexChanged.connect(self._on_x_mode_changed)
         self.unit_preset_combo.currentIndexChanged.connect(self._on_unit_preset_changed)
         self.worksheet_tabs.currentChanged.connect(self._on_worksheet_tab_changed)
+        self.worksheet_tabs.tabCloseRequested.connect(self.close_worksheet)
+        self.worksheet_tabs.tabBarDoubleClicked.connect(self.rename_worksheet)
         self.channel_search.textChanged.connect(self._rebuild_channel_tree)
         self.channel_tree.itemDoubleClicked.connect(self._on_channel_double_clicked)
         self.channel_tree.customContextMenuRequested.connect(self._on_channel_context_menu)
@@ -544,6 +564,8 @@ class MainWindow(QMainWindow):
         """Load a local/network case directory in `QThreadPool` without blocking UI."""
         worker = CaseLoadWorker(path, cache_manager=self.cache_manager)
         self._active_workers.append(worker)
+        self._loading_progress.setVisible(True)
+        self.statusBar().showMessage(f"Loading {Path(path).name}…")
         worker.signals.progress.connect(self.statusBar().showMessage)
         worker.signals.loaded.connect(self._on_worker_loaded)
         worker.signals.failed.connect(self._on_worker_failed)
@@ -552,6 +574,8 @@ class MainWindow(QMainWindow):
 
     def _on_worker_loaded(self, path: str, run: TelemetryRun) -> None:
         self._active_workers = [w for w in self._active_workers if w.path != path]
+        if not self._active_workers:
+            self._loading_progress.setVisible(False)
         pending_cfg = self._pending_case_configs.pop(path, None)
         if pending_cfg is not None:
             self.add_run(
@@ -569,6 +593,8 @@ class MainWindow(QMainWindow):
 
     def _on_worker_failed(self, path: str, error_msg: str) -> None:
         self._active_workers = [w for w in self._active_workers if w.path != path]
+        if not self._active_workers:
+            self._loading_progress.setVisible(False)
         self._pending_case_configs.pop(path, None)
         self.statusBar().showMessage(f"Failed to load {Path(path).name}: {error_msg}")
         self.case_load_failed.emit(path, error_msg)
@@ -785,6 +811,93 @@ class MainWindow(QMainWindow):
             base_rb.toggled.connect(lambda checked, rid=cfg.run_id: self._on_baseline_selected(rid, checked))
             self.baseline_group.addButton(base_rb)
             self.case_tree.setItemWidget(item, 2, base_rb)
+
+    def _show_case_context_menu(self, pos) -> None:
+        item = self.case_tree.itemAt(pos)
+        if item is None:
+            return
+        run_id = item.data(3, Qt.UserRole)
+        if not run_id:
+            return
+
+        menu = QMenu(self)
+        col_act = QAction("Set Case Color…", menu)
+        col_act.triggered.connect(lambda _=False, rid=run_id: self._on_pick_case_color(rid))
+        menu.addAction(col_act)
+
+        base_act = QAction("Set as Baseline", menu)
+        base_act.triggered.connect(lambda _=False, rid=run_id: self._on_baseline_selected(rid, True))
+        menu.addAction(base_act)
+
+        menu.addSeparator()
+
+        mot_one_act = QAction("Set Motion File (This Case)…", menu)
+        mot_one_act.triggered.connect(lambda _=False, rid=run_id: self._set_motion_file(rid))
+        menu.addAction(mot_one_act)
+
+        mot_all_act = QAction("Set Motion File (All Cases)…", menu)
+        mot_all_act.triggered.connect(lambda _=False: self._set_motion_file(None))
+        menu.addAction(mot_all_act)
+
+        mot_rst_act = QAction("Reset Motion File", menu)
+        mot_rst_act.triggered.connect(lambda _=False, rid=run_id: self._reset_motion_file(rid))
+        menu.addAction(mot_rst_act)
+
+        menu.addSeparator()
+
+        rm_act = QAction("Remove Case", menu)
+        rm_act.triggered.connect(lambda _=False, rid=run_id: self._remove_case(rid))
+        menu.addAction(rm_act)
+
+        menu.exec(self.case_tree.viewport().mapToGlobal(pos))
+
+    def _set_motion_file(self, run_id: Optional[str]) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Motion CSV File",
+            "",
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not path:
+            return
+        targets = (
+            [c for c in self.workspace.cases if c.run_id == run_id]
+            if run_id is not None
+            else list(self.workspace.cases)
+        )
+        for cfg in targets:
+            cfg.motion_file_override = path
+            run = self.runs.get(cfg.run_id)
+            if run is not None:
+                apply_motion_file_to_run(run, path)
+        self._rebuild_channel_tree()
+        self._render_active_worksheet()
+        self._refresh_cursor_table()
+
+    def _reset_motion_file(self, run_id: str) -> None:
+        for cfg in self.workspace.cases:
+            if cfg.run_id == run_id:
+                cfg.motion_file_override = None
+                run = self.runs.get(cfg.run_id)
+                if run is not None:
+                    apply_motion_file_to_run(run, None)
+                break
+        self._rebuild_channel_tree()
+        self._render_active_worksheet()
+        self._refresh_cursor_table()
+
+    def _remove_case(self, run_id: str) -> None:
+        self.runs.pop(run_id, None)
+        self.workspace.cases = [c for c in self.workspace.cases if c.run_id != run_id]
+        if self.workspace.baseline_run_id == run_id:
+            self.workspace.baseline_run_id = (
+                self.workspace.cases[0].run_id if self.workspace.cases else None
+            )
+        self._rebuild_case_tree()
+        self._rebuild_channel_tree()
+        self._render_active_worksheet()
+        self._refresh_physics_and_diff()
+        self._refresh_cursor_table()
 
     def _rebuild_channel_tree(self) -> None:
         self.channel_tree.clear()
@@ -1067,6 +1180,64 @@ class MainWindow(QMainWindow):
         new_idx = self.worksheet_tabs.addTab(ws.name)
         self.worksheet_tabs.setCurrentIndex(new_idx)
         return new_idx
+
+    def rename_worksheet(self, idx: int) -> None:
+        """Prompt to rename the worksheet tab at `idx`."""
+        if idx < 0 or idx >= len(self.workspace.worksheets):
+            return
+        ws = self.workspace.worksheets[idx]
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Worksheet",
+            "Worksheet name:",
+            text=ws.name,
+        )
+        new_name = new_name.strip()
+        if ok and new_name:
+            ws.name = new_name
+            self.worksheet_tabs.setTabText(idx, new_name)
+
+    def _show_worksheet_tab_context_menu(self, pos) -> None:
+        idx = self.worksheet_tabs.tabAt(pos)
+        if idx < 0 or idx >= len(self.workspace.worksheets):
+            return
+        menu = QMenu(self)
+        rename_act = QAction("Rename Worksheet…", menu)
+        rename_act.triggered.connect(lambda _=False, i=idx: self.rename_worksheet(i))
+        menu.addAction(rename_act)
+        if len(self.workspace.worksheets) > 1:
+            close_act = QAction("Close Worksheet", menu)
+            close_act.triggered.connect(lambda _=False, i=idx: self.close_worksheet(i))
+            menu.addAction(close_act)
+        menu.exec(self.worksheet_tabs.mapToGlobal(pos))
+
+    def close_worksheet(self, idx: int) -> None:
+        """Close the worksheet tab at `idx`, keeping at least one worksheet."""
+        if len(self.workspace.worksheets) <= 1:
+            return
+        if idx < 0 or idx >= len(self.workspace.worksheets):
+            return
+
+        active_idx = self.workspace.active_worksheet_index
+        if idx != active_idx:
+            self._save_active_worksheet_state()
+
+        self.workspace.worksheets.pop(idx)
+        if idx < active_idx:
+            new_active = active_idx - 1
+        elif idx == active_idx:
+            new_active = min(idx, len(self.workspace.worksheets) - 1)
+        else:
+            new_active = active_idx
+
+        self.workspace.active_worksheet_index = new_active
+        self.worksheet_tabs.blockSignals(True)
+        self.worksheet_tabs.removeTab(idx)
+        self.worksheet_tabs.setCurrentIndex(new_active)
+        self.worksheet_tabs.blockSignals(False)
+
+        if idx == active_idx:
+            self._load_active_worksheet()
 
     def _on_worksheet_tab_changed(self, new_idx: int) -> None:
         if new_idx < 0 or new_idx >= len(self.workspace.worksheets):

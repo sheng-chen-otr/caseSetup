@@ -560,7 +560,11 @@ class InternalSetupLoader(BaseDataLoader):
             cycle_idx = np.where(
                 phase < -1e-9,
                 0,
-                np.floor(phase / 360.0 + 1e-9).astype(np.int64) + 1,
+                np.where(
+                    phase <= 1e-9,
+                    1,
+                    np.floor((phase - 1e-9) / 360.0).astype(np.int64) + 1,
+                ),
             )
             return time_s, theta_deg, cycle_idx, None
 
@@ -1017,6 +1021,52 @@ class InternalSetupLoader(BaseDataLoader):
                             group="residuals",
                         )
 
+        # 9. Part positions from [MOVE-*] MOTION_FILE / MOTION_COLUMN
+        if run_mode != "steady" and crank_arr is not None and len(crank_arr) > 0:
+            raw_t = crank_arr[:, 0]
+            raw_th = crank_arr[:, 1]
+            for sec in config.sections():
+                if not sec.upper().startswith("MOVE-"):
+                    continue
+                motion_file = _get_setting(config, sec, "MOTION_FILE")
+                motion_col = _get_setting(config, sec, "MOTION_COLUMN")
+                if not motion_file or not motion_col:
+                    continue
+                mpath = (root / motion_file).resolve()
+                if not mpath.is_file():
+                    continue
+                try:
+                    with mpath.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        reader = csv.DictReader(fh)
+                        rows = list(reader)
+                    if not rows or motion_col not in rows[0]:
+                        continue
+                    if "theta" in rows[0]:
+                        m_x = np.array([float(r["theta"]) for r in rows], dtype=np.float64)
+                        m_y = np.array([float(r[motion_col]) for r in rows], dtype=np.float64)
+                        order = np.argsort(m_x)
+                        m_x, m_y = m_x[order], m_y[order]
+                        query_th = np.mod(raw_th, 360.0) if np.max(m_x) <= 360.0 + 1e-6 else raw_th
+                        pos_vals = np.interp(query_th, m_x, m_y)
+                    elif "time" in rows[0]:
+                        m_x = np.array([float(r["time"]) for r in rows], dtype=np.float64)
+                        m_y = np.array([float(r[motion_col]) for r in rows], dtype=np.float64)
+                        order = np.argsort(m_x)
+                        m_x, m_y = m_x[order], m_y[order]
+                        pos_vals = np.interp(raw_t, m_x, m_y)
+                    else:
+                        continue
+                    _add_channel(
+                        f"position/{sec}",
+                        raw_t,
+                        pos_vals,
+                        source_file=mpath.name,
+                        group="position",
+                        unit_override=("length", "m"),
+                    )
+                except Exception as exc:
+                    warnings.append(f"Failed to load motion for {sec} from {mpath}: {exc}")
+
         # Map event timestamps to theta_deg and cycle_idx for cyclic runs
         events: List[RunEvent] = log_res.events
         if run_mode == "cyclic":
@@ -1049,6 +1099,128 @@ class InternalSetupLoader(BaseDataLoader):
             events=events,
             warnings=warnings,
         )
+
+
+def apply_motion_file_to_run(run: TelemetryRun, motion_file: Optional[str]) -> None:
+    """Apply or reset part-position channels on an already-loaded ``TelemetryRun``.
+
+    When ``motion_file`` is ``None``, any overridden ``position/*`` channels are
+    removed and the original ``[MOVE-*]`` ``MOTION_FILE`` entries from the case
+    setup (if any) are restored.
+    """
+    for k in [k for k in run.channels if k.startswith("position/")]:
+        del run.channels[k]
+
+    if run.run_mode == "steady":
+        return
+
+    ref_ch = run.channels.get("crank/theta")
+    if ref_ch is None:
+        for ch in run.channels.values():
+            if ch.time_s is not None and (ch.theta_deg is not None or run.run_mode == "transient"):
+                ref_ch = ch
+                break
+    if ref_ch is None or ref_ch.time_s is None:
+        return
+
+    raw_t = ref_ch.time_s
+    raw_th = ref_ch.theta_deg
+    cycle_idx = ref_ch.cycle_idx
+
+    root = Path(run.source_path) if run.source_path else None
+    config = configparser.ConfigParser()
+    if root is not None:
+        for cfg_name in ("internalSetup", "fullCaseSetupDict", "caseSetup"):
+            cfg_path = root / cfg_name
+            if cfg_path.is_file():
+                try:
+                    config.read(cfg_path, encoding="utf-8")
+                    break
+                except Exception:
+                    pass
+
+    def _interp_col(rows: List[Dict[str, str]], col: str) -> Optional[np.ndarray]:
+        if not rows or col not in rows[0]:
+            return None
+        if "theta" in rows[0] and raw_th is not None:
+            m_x = np.array([float(r["theta"]) for r in rows], dtype=np.float64)
+            m_y = np.array([float(r[col]) for r in rows], dtype=np.float64)
+            order = np.argsort(m_x)
+            m_x, m_y = m_x[order], m_y[order]
+            query_th = np.mod(raw_th, 360.0) if np.max(m_x) <= 360.0 + 1e-6 else raw_th
+            return np.interp(query_th, m_x, m_y)
+        if "time" in rows[0]:
+            m_x = np.array([float(r["time"]) for r in rows], dtype=np.float64)
+            m_y = np.array([float(r[col]) for r in rows], dtype=np.float64)
+            order = np.argsort(m_x)
+            m_x, m_y = m_x[order], m_y[order]
+            return np.interp(raw_t, m_x, m_y)
+        return None
+
+    def _register(name: str, vals: np.ndarray, src_name: str) -> None:
+        run.channels[name] = ChannelSeries(
+            name=name,
+            values_si=vals,
+            dimension="length",
+            native_unit="m",
+            display_unit="m",
+            time_s=raw_t,
+            theta_deg=raw_th,
+            cycle_idx=cycle_idx,
+            iteration=None,
+            source_file=src_name,
+            group="position",
+        )
+
+    if motion_file is None:
+        if root is None:
+            return
+        for sec in config.sections():
+            if not sec.upper().startswith("MOVE-"):
+                continue
+            mf = _get_setting(config, sec, "MOTION_FILE")
+            mc = _get_setting(config, sec, "MOTION_COLUMN")
+            if not mf or not mc:
+                continue
+            mpath = (root / mf).resolve()
+            if not mpath.is_file():
+                continue
+            with mpath.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            vals = _interp_col(rows, mc)
+            if vals is not None:
+                _register(f"position/{sec}", vals, mpath.name)
+        return
+
+    mpath = Path(motion_file)
+    if not mpath.is_file():
+        return
+    with mpath.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows:
+        return
+
+    matched = False
+    for sec in config.sections():
+        if not sec.upper().startswith("MOVE-"):
+            continue
+        mc = _get_setting(config, sec, "MOTION_COLUMN")
+        if mc and mc in rows[0]:
+            vals = _interp_col(rows, mc)
+            if vals is not None:
+                _register(f"position/{sec}", vals, mpath.name)
+                matched = True
+
+    if not matched:
+        for col in rows[0].keys():
+            if col.lower() in ("time", "theta", ""):
+                continue
+            try:
+                vals = _interp_col(rows, col)
+            except ValueError:
+                continue
+            if vals is not None:
+                _register(f"position/{col}", vals, mpath.name)
 
 
 default_registry.register(InternalSetupLoader())

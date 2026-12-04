@@ -69,6 +69,7 @@ class PlotPaneConfig:
     title: str = ""
     channels: List[str] = field(default_factory=list)
     display_units: Dict[str, str] = field(default_factory=dict)
+    channel_colors: Dict[str, str] = field(default_factory=dict)
     y_auto: bool = True
     y_range: Optional[Tuple[float, float]] = None
     y_log: bool = False
@@ -79,6 +80,7 @@ class PlotPaneConfig:
             "title": self.title,
             "channels": list(self.channels),
             "display_units": dict(self.display_units),
+            "channel_colors": dict(self.channel_colors),
             "y_auto": bool(self.y_auto),
             "y_range": list(self.y_range) if self.y_range is not None else None,
             "y_log": bool(self.y_log),
@@ -95,6 +97,7 @@ class PlotPaneConfig:
             title=str(data.get("title", "")),
             channels=[str(c) for c in data.get("channels", [])],
             display_units={str(k): str(v) for k, v in data.get("display_units", {}).items()},
+            channel_colors={str(k): str(v) for k, v in data.get("channel_colors", {}).items()},
             y_auto=bool(data.get("y_auto", True)),
             y_range=y_range,
             y_log=bool(data.get("y_log", False)),
@@ -175,6 +178,7 @@ class CaseConfig:
     visible: bool = True
     source_unit_overrides: Dict[str, str] = field(default_factory=dict)
     display_unit_overrides: Dict[str, str] = field(default_factory=dict)
+    motion_file_override: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -195,14 +199,15 @@ class CaseConfig:
             display_unit_overrides={
                 str(k): str(v) for k, v in data.get("display_unit_overrides", {}).items()
             },
+            motion_file_override=data.get("motion_file_override"),
         )
 
 
 def _default_overlay_visibility() -> Dict[str, bool]:
     return {
-        "courant_exceeded": True,
-        "p_max_iter": True,
-        "remesh_mass_fix": True,
+        "courant_exceeded": False,
+        "p_max_iter": False,
+        "remesh_mass_fix": False,
     }
 
 
