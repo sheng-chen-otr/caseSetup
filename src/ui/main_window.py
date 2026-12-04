@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Union
 import uuid
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QKeyEvent
+from PySide6.QtGui import QAction, QColor, QIcon, QKeyEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -459,7 +459,7 @@ class MainWindow(QMainWindow):
         self.channel_search.setPlaceholderText("Filter channels…")
         channels_layout.addWidget(self.channel_search)
         self.channel_tree = QTreeWidget(channels_panel)
-        self.channel_tree.setHeaderLabels(["Channel", "Unit"])
+        self.channel_tree.setHeaderLabels(["Channel", "Unit", "Cases"])
         self.channel_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         channels_layout.addWidget(self.channel_tree)
 
@@ -871,8 +871,7 @@ class MainWindow(QMainWindow):
             if run is not None:
                 apply_motion_file_to_run(run, path)
         self._rebuild_channel_tree()
-        self._render_active_worksheet()
-        self._refresh_cursor_table()
+        self._refresh_plot_data()
 
     def _reset_motion_file(self, run_id: str) -> None:
         for cfg in self.workspace.cases:
@@ -883,8 +882,7 @@ class MainWindow(QMainWindow):
                     apply_motion_file_to_run(run, None)
                 break
         self._rebuild_channel_tree()
-        self._render_active_worksheet()
-        self._refresh_cursor_table()
+        self._refresh_plot_data()
 
     def _remove_case(self, run_id: str) -> None:
         self.runs.pop(run_id, None)
@@ -895,35 +893,73 @@ class MainWindow(QMainWindow):
             )
         self._rebuild_case_tree()
         self._rebuild_channel_tree()
-        self._render_active_worksheet()
-        self._refresh_physics_and_diff()
-        self._refresh_cursor_table()
+        self._refresh_plot_data()
+        self.media_scrubber.set_runs_async(self.runs)
+
+    @staticmethod
+    def _make_case_dots_icon(colors: List[str]) -> QIcon:
+        """Render a compact horizontal row of colored dots for the cases providing a channel."""
+        n = min(len(colors), 6)
+        if n == 0:
+            return QIcon()
+        dot_d = 8
+        gap = 3
+        w = n * dot_d + (n - 1) * gap + 2
+        h = 12
+        pix = QPixmap(w, h)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        y = (h - dot_d) // 2
+        for idx in range(n):
+            painter.setBrush(QColor(colors[idx]))
+            painter.drawEllipse(1 + idx * (dot_d + gap), y, dot_d, dot_d)
+        painter.end()
+        return QIcon(pix)
 
     def _rebuild_channel_tree(self) -> None:
         self.channel_tree.clear()
         filter_text = self.channel_search.text().strip().lower()
 
         grouped: Dict[str, Dict[str, ChannelSeries]] = {}
+        ch_cases: Dict[str, Dict[str, List[CaseConfig]]] = {}
+        loaded_count = 0
         for cfg in self.workspace.cases:
             run = self.runs.get(cfg.run_id)
             if run is None:
                 continue
+            loaded_count += 1
             for grp, ch_names in run.channel_groups().items():
                 bucket = grouped.setdefault(grp, {})
+                case_bucket = ch_cases.setdefault(grp, {})
                 for ch_name in ch_names:
                     if ch_name not in bucket:
                         bucket[ch_name] = run.channels[ch_name]
+                    case_bucket.setdefault(ch_name, []).append(cfg)
 
         for grp in sorted(grouped):
-            parent_item = QTreeWidgetItem([grp, ""])
+            parent_item = QTreeWidgetItem([grp, "", ""])
             has_match = False
             for ch_name in sorted(grouped[grp]):
                 if filter_text and filter_text not in ch_name.lower() and filter_text not in grp.lower():
                     continue
                 ch = grouped[grp][ch_name]
+                cases_for_ch = ch_cases[grp].get(ch_name, [])
                 unit_label = ch.display_unit if ch.unit_verified else f"{ch.display_unit} (unverified)"
-                child = QTreeWidgetItem(parent_item, [ch_name, unit_label])
+                if len(cases_for_ch) == 1:
+                    cases_label = cases_for_ch[0].name
+                elif loaded_count > 1 and len(cases_for_ch) == loaded_count:
+                    cases_label = f"All ({loaded_count})"
+                else:
+                    cases_label = f"{len(cases_for_ch)}/{loaded_count}"
+                child = QTreeWidgetItem(parent_item, [ch_name, unit_label, cases_label])
                 child.setData(0, Qt.UserRole, ch_name)
+                if cases_for_ch:
+                    child.setIcon(2, self._make_case_dots_icon([c.color for c in cases_for_ch]))
+                    cases_tip = "Cases: " + ", ".join(c.name for c in cases_for_ch)
+                    child.setToolTip(0, cases_tip)
+                    child.setToolTip(2, cases_tip)
                 if not ch.unit_verified:
                     child.setForeground(1, QColor(ACCENT_AMBER))
                     child.setToolTip(
@@ -950,6 +986,7 @@ class MainWindow(QMainWindow):
         if picked.isValid():
             cfg.color = picked.name()
             self._rebuild_case_tree()
+            self._rebuild_channel_tree()
             self._refresh_plot_data()
 
     def _on_baseline_selected(self, run_id: str, checked: bool) -> None:
