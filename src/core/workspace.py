@@ -117,6 +117,7 @@ class WorksheetConfig:
     cycle_filter: Optional[int] = None
     run_mode: Optional[str] = None
     convergence_window: Optional[Tuple[float, float]] = None
+    view_type: str = "plots"
 
     def __post_init__(self) -> None:
         if self.x_mode not in VALID_X_MODES:
@@ -138,6 +139,7 @@ class WorksheetConfig:
                 if self.convergence_window is not None
                 else None
             ),
+            "view_type": self.view_type,
         }
 
     @classmethod
@@ -164,6 +166,7 @@ class WorksheetConfig:
             cycle_filter=int(cycle_filter) if cycle_filter is not None else None,
             run_mode=str(run_mode) if run_mode is not None else None,
             convergence_window=conv_win,
+            view_type=str(data.get("view_type", "plots")),
         )
 
 

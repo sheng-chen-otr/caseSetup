@@ -62,10 +62,17 @@ def format_value(value: Optional[float]) -> str:
     return f"{value:.4g}"
 
 
+_SWATCH_CACHE: dict[str, QIcon] = {}
+
+
 def _make_swatch_icon(hex_color: str) -> QIcon:
-    pix = QPixmap(10, 10)
-    pix.fill(QColor(hex_color))
-    return QIcon(pix)
+    icon = _SWATCH_CACHE.get(hex_color)
+    if icon is None:
+        pix = QPixmap(10, 10)
+        pix.fill(QColor(hex_color))
+        icon = QIcon(pix)
+        _SWATCH_CACHE[hex_color] = icon
+    return icon
 
 
 class CursorTableWidget(QWidget):
@@ -73,6 +80,7 @@ class CursorTableWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._row_keys: List[tuple[str, str, str, str]] = []
         self.table = QTableWidget(0, len(COLUMNS), self)
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.setAlternatingRowColors(True)
@@ -98,35 +106,51 @@ class CursorTableWidget(QWidget):
         layout.addWidget(self.table)
 
     def update_rows(self, rows: List[CursorStatRow]) -> None:
-        """Replace table contents with `rows`."""
+        """Replace or update table contents with `rows`."""
+        new_keys = [(r.case_name, r.channel_name, r.unit, r.color) for r in rows]
+        structure_same = new_keys == self._row_keys and self.table.rowCount() == len(rows)
+
         self.table.setUpdatesEnabled(False)
         try:
-            self.table.setRowCount(len(rows))
+            if not structure_same:
+                self._row_keys = new_keys
+                self.table.setRowCount(len(rows))
+                for r_idx, row in enumerate(rows):
+                    case_item = QTableWidgetItem(_make_swatch_icon(row.color), row.case_name)
+                    case_item.setForeground(QColor(TEXT_PRIMARY))
+                    self.table.setItem(r_idx, 0, case_item)
+
+                    chan_item = QTableWidgetItem(row.channel_name)
+                    self.table.setItem(r_idx, 1, chan_item)
+
+                    unit_item = QTableWidgetItem(row.unit)
+                    unit_item.setTextAlignment(Qt.AlignCenter)
+                    unit_item.setForeground(QColor(TEXT_SECONDARY))
+                    self.table.setItem(r_idx, 2, unit_item)
+
+                    for col in range(3, len(COLUMNS)):
+                        item = QTableWidgetItem("—")
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        self.table.setItem(r_idx, col, item)
+
             for r_idx, row in enumerate(rows):
-                case_item = QTableWidgetItem(_make_swatch_icon(row.color), row.case_name)
-                case_item.setForeground(QColor(TEXT_PRIMARY))
-                self.table.setItem(r_idx, 0, case_item)
-
-                chan_item = QTableWidgetItem(row.channel_name)
-                self.table.setItem(r_idx, 1, chan_item)
-
-                unit_item = QTableWidgetItem(row.unit)
-                unit_item.setTextAlignment(Qt.AlignCenter)
-                unit_item.setForeground(QColor(TEXT_SECONDARY))
-                self.table.setItem(r_idx, 2, unit_item)
-
-                numeric_cols = [
+                numeric_cols = (
                     (3, row.cursor_a, ACCENT_CYAN),
                     (4, row.ref_b, ACCENT_AMBER),
                     (5, row.delta, TEXT_PRIMARY),
                     (6, row.min_val, TEXT_PRIMARY),
                     (7, row.max_val, TEXT_PRIMARY),
                     (8, row.mean_val, TEXT_PRIMARY),
-                ]
+                )
                 for col, val, color_hex in numeric_cols:
-                    item = QTableWidgetItem(format_value(val))
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    item = self.table.item(r_idx, col)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        self.table.setItem(r_idx, col, item)
+                    txt = format_value(val)
+                    if item.text() != txt:
+                        item.setText(txt)
                     item.setForeground(QColor(color_hex if val is not None else TEXT_SECONDARY))
-                    self.table.setItem(r_idx, col, item)
         finally:
             self.table.setUpdatesEnabled(True)

@@ -205,6 +205,10 @@ class MainWindow(QMainWindow):
         self._tail_cancel_events: Dict[str, threading.Event] = {}
         self._tail_in_flight: set[str] = set()
         self._tail_workers: List[_LiveTailPollWorker] = []
+        self._cursor_table_timer = QTimer(self)
+        self._cursor_table_timer.setSingleShot(True)
+        self._cursor_table_timer.setInterval(40)
+        self._cursor_table_timer.timeout.connect(self._refresh_cursor_table)
 
         self._setup_ui()
         self._connect_signals()
@@ -240,8 +244,6 @@ class MainWindow(QMainWindow):
 
         view_menu = menu_bar.addMenu("&View")
         self.media_view_act = QAction("Media Scrubber", self)
-        self.media_view_act.setCheckable(True)
-        self.media_view_act.setChecked(False)
         view_menu.addAction(self.media_view_act)
 
         file_menu.addSeparator()
@@ -292,8 +294,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.cluster_btn)
 
         self.media_btn = QPushButton("Media", self)
-        self.media_btn.setCheckable(True)
-        self.media_btn.setChecked(False)
+        self.media_btn.setToolTip("Open or switch to the Media Scrubber worksheet")
         toolbar.addWidget(self.media_btn)
 
         self.save_ws_btn = QPushButton("Save Workspace", self)
@@ -418,10 +419,14 @@ class MainWindow(QMainWindow):
         self.fit_view_btn.clicked.connect(lambda: self.plot_stack.fit_all())
         tab_row.addWidget(self.fit_view_btn)
 
-        self.plot_stack = PlotStackWidget(initial_panes=3, parent=center_widget)
+        self.central_stack = QStackedWidget(center_widget)
+        self.plot_stack = PlotStackWidget(initial_panes=3, parent=self.central_stack)
         self.plot_stack.set_all_overlay_visibility(self.workspace.overlay_visibility)
+        self.media_scrubber = MediaScrubberWidget(self.central_stack)
+        self.central_stack.addWidget(self.plot_stack)
+        self.central_stack.addWidget(self.media_scrubber)
         center_layout.addLayout(tab_row)
-        center_layout.addWidget(self.plot_stack, 1)
+        center_layout.addWidget(self.central_stack, 1)
         self.setCentralWidget(center_widget)
 
         # Left Dock: Case & Channel Tree (NO health badges)
@@ -508,16 +513,6 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self.right_dock)
         self.resizeDocks([self.right_dock], [380], Qt.Horizontal)
 
-        # Optional Dock: Synchronized Media Scrubber
-        self.media_dock = QDockWidget("Media Scrubber", self)
-        self.media_dock.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea | Qt.BottomDockWidgetArea)
-        self.media_scrubber = MediaScrubberWidget(self.media_dock)
-        self.media_dock.setWidget(self.media_scrubber)
-        self.addDockWidget(Qt.RightDockWidgetArea, self.media_dock)
-        self.tabifyDockWidget(self.right_dock, self.media_dock)
-        self.right_dock.raise_()
-        self.media_dock.hide()
-
         self._loading_progress = QProgressBar(self)
         self._loading_progress.setRange(0, 0)
         self._loading_progress.setFixedWidth(140)
@@ -551,9 +546,8 @@ class MainWindow(QMainWindow):
         self.pv_widget.theta_clicked.connect(self._on_pv_theta_clicked)
         self.steady_widget.window_size_requested.connect(self._on_steady_window_size_requested)
         self.doe_widget.case_selected.connect(self.load_case_async)
-        self.media_btn.toggled.connect(self._on_media_dock_toggled)
-        self.media_view_act.toggled.connect(self._on_media_dock_toggled)
-        self.media_dock.visibilityChanged.connect(self._on_media_dock_visibility_changed)
+        self.media_btn.clicked.connect(self.open_media_worksheet)
+        self.media_view_act.triggered.connect(self.open_media_worksheet)
         self.media_scrubber.frame_scrubbed.connect(self._on_media_frame_scrubbed)
 
     # ------------------------------------------------------------------
@@ -1179,6 +1173,8 @@ class MainWindow(QMainWindow):
             return
         idx = max(0, min(self.workspace.active_worksheet_index, len(self.workspace.worksheets) - 1))
         ws = self.workspace.worksheets[idx]
+        if ws.view_type == "media":
+            return
         ws.panes = self.plot_stack.export_pane_configs()
         ws.annotations = self.plot_stack.export_annotations()
         ws.cursor_a_x = self.plot_stack.cursor_a_x
@@ -1188,6 +1184,14 @@ class MainWindow(QMainWindow):
         idx = max(0, min(self.workspace.active_worksheet_index, len(self.workspace.worksheets) - 1))
         self.workspace.active_worksheet_index = idx
         ws = self.workspace.worksheets[idx]
+
+        if ws.view_type == "media":
+            self.central_stack.setCurrentWidget(self.media_scrubber)
+            self.fit_view_btn.setEnabled(False)
+            return
+
+        self.central_stack.setCurrentWidget(self.plot_stack)
+        self.fit_view_btn.setEnabled(True)
 
         if ws.run_mode == "steady":
             ws.x_mode = "iteration"
@@ -1370,7 +1374,8 @@ class MainWindow(QMainWindow):
         if self.media_scrubber.has_frames() and not self._syncing_media_cursor:
             active_run = self.runs.get(self.workspace.baseline_run_id or "")
             self.media_scrubber.sync_to_cursor(self.plot_stack.cursor_a_x, ws.x_mode, active_run)
-        self._refresh_cursor_table()
+        if not self._cursor_table_timer.isActive():
+            self._cursor_table_timer.start()
 
     def _on_pv_theta_hovered(self, x_val: float) -> None:
         ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
@@ -1543,17 +1548,18 @@ class MainWindow(QMainWindow):
         if folder:
             self.doe_widget.scan_job_async(folder)
 
-    def _on_media_dock_toggled(self, visible: bool) -> None:
-        if self.media_dock.isVisible() != bool(visible):
-            self.media_dock.setVisible(bool(visible))
-        if visible:
-            self.media_dock.raise_()
-
-    def _on_media_dock_visibility_changed(self, visible: bool) -> None:
-        for widget in (self.media_btn, self.media_view_act):
-            widget.blockSignals(True)
-            widget.setChecked(bool(visible))
-            widget.blockSignals(False)
+    def open_media_worksheet(self) -> int:
+        """Switch to an existing Media Scrubber worksheet or create one."""
+        for idx, ws in enumerate(self.workspace.worksheets):
+            if ws.view_type == "media":
+                self.worksheet_tabs.setCurrentIndex(idx)
+                return idx
+        self._save_active_worksheet_state()
+        ws = WorksheetConfig(name="Media Scrubber", view_type="media")
+        self.workspace.worksheets.append(ws)
+        new_idx = self.worksheet_tabs.addTab(ws.name)
+        self.worksheet_tabs.setCurrentIndex(new_idx)
+        return new_idx
 
     def _on_media_frame_scrubbed(self, frame: MediaFrame) -> None:
         ws = self.workspace.worksheets[self.workspace.active_worksheet_index]

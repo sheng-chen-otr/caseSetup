@@ -579,10 +579,14 @@ class MediaScrubberWidget(QWidget):
         if matched is None:
             return None
         idx, frame = matched
+        if idx == self._current_index:
+            return frame
         self._syncing_programmatically = True
         try:
-            self.slider.setValue(idx)
-            self._display_frame_index(idx)
+            if self.slider.value() != idx:
+                self.slider.setValue(idx)
+            else:
+                self._display_frame_index(idx)
         finally:
             self._syncing_programmatically = False
         return frame
