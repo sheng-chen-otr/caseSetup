@@ -1,0 +1,1102 @@
+"""Main MoTeC i2 Pro telemetry window shell and background case loader."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import threading
+from typing import Dict, List, Optional, Union
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtGui import QAction, QColor, QKeyEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDockWidget,
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QSplitter,
+    QStackedWidget,
+    QTabBar,
+    QTabWidget,
+    QToolBar,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.models import ChannelSeries, TelemetryRun
+from ..core.thermo_math import (
+    MathChannelSpec,
+    evaluate_math_channel,
+    steady_iteration_bounds,
+)
+from ..core.units import UNIT_PRESETS, compatible_units
+from ..core.workspace import (
+    VALID_X_MODES,
+    X_MODE_LABELS,
+    AnnotationItem,
+    CaseConfig,
+    PlotPaneConfig,
+    WorksheetConfig,
+    WorkspaceState,
+)
+from ..io.base_loader import default_registry
+from .cursor_table import CursorTableWidget, format_value
+from .math_channel_dialog import MathChannelDialog
+from .plot_stack import PlotStackWidget
+from .pv_widget import PVDiagramWidget
+from .setup_diff_widget import SetupDiffWidget
+from .steady_balance_widget import SteadyBalanceWidget
+from .theme import TEXT_SECONDARY, TRACE_COLORS, apply_motec_theme, configure_pyqtgraph
+
+
+class CaseLoadSignals(QObject):
+    """Qt signals emitted by `CaseLoadWorker`."""
+
+    progress = Signal(str)
+    loaded = Signal(str, object)
+    failed = Signal(str, str)
+
+
+class CaseLoadWorker(QRunnable):
+    """Background `QRunnable` that loads a telemetry case off the GUI thread."""
+
+    def __init__(self, path: Union[str, Path]) -> None:
+        super().__init__()
+        self.path = str(path)
+        self.signals = CaseLoadSignals()
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cancellation before or after disk I/O."""
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        """Load the case via `default_registry` and emit `loaded` or `failed`."""
+        if self._cancel_event.is_set():
+            return
+        self.signals.progress.emit(f"Loading {Path(self.path).name}...")
+        try:
+            run = default_registry.load(self.path)
+        except Exception as exc:  # pragma: no cover - defensive error path
+            if not self._cancel_event.is_set():
+                self.signals.failed.emit(self.path, str(exc))
+            return
+        if not self._cancel_event.is_set():
+            self.signals.loaded.emit(self.path, run)
+
+
+class MainWindow(QMainWindow):
+    """MoTeC i2 Pro CFD telemetry analysis main window."""
+
+    case_loaded = Signal(str)
+    case_load_failed = Signal(str, str)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("internalSetup Telemetry Analyzer")
+        self.resize(1400, 880)
+
+        self.workspace: WorkspaceState = WorkspaceState.default_workspace()
+        self.runs: Dict[str, TelemetryRun] = {}
+        self._active_workers: List[CaseLoadWorker] = []
+        self._pending_case_configs: Dict[str, CaseConfig] = {}
+        self._syncing_pv_cursor: bool = False
+        self._overlay_actions: Dict[str, QAction] = {}
+
+        self._setup_ui()
+        self._connect_signals()
+        self._load_active_worksheet()
+
+    def _setup_ui(self) -> None:
+        # Menu bar
+        menu_bar = self.menuBar()
+        file_menu = menu_bar.addMenu("&File")
+        open_act = QAction("Open Case…", self)
+        open_act.triggered.connect(self._open_case_dialog)
+        file_menu.addAction(open_act)
+
+        save_ws_act = QAction("Save Workspace…", self)
+        save_ws_act.triggered.connect(self._save_workspace_dialog)
+        file_menu.addAction(save_ws_act)
+
+        load_ws_act = QAction("Load Workspace…", self)
+        load_ws_act.triggered.connect(self._load_workspace_dialog)
+        file_menu.addAction(load_ws_act)
+
+        # Toolbar
+        toolbar = QToolBar("Main Toolbar", self)
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+
+        self.open_btn = QPushButton("Open Case…", self)
+        self.open_btn.clicked.connect(self._open_case_dialog)
+        toolbar.addWidget(self.open_btn)
+
+        self.save_ws_btn = QPushButton("Save Workspace", self)
+        self.save_ws_btn.clicked.connect(self._save_workspace_dialog)
+        toolbar.addWidget(self.save_ws_btn)
+
+        self.load_ws_btn = QPushButton("Load Workspace", self)
+        self.load_ws_btn.clicked.connect(self._load_workspace_dialog)
+        toolbar.addWidget(self.load_ws_btn)
+
+        toolbar.addSeparator()
+        toolbar.addWidget(QLabel(" X-Axis: ", self))
+        self.x_mode_combo = QComboBox(self)
+        for mode in VALID_X_MODES:
+            self.x_mode_combo.addItem(X_MODE_LABELS[mode], userData=mode)
+        toolbar.addWidget(self.x_mode_combo)
+
+        toolbar.addWidget(QLabel(" Units: ", self))
+        self.unit_preset_combo = QComboBox(self)
+        for preset_name in UNIT_PRESETS:
+            self.unit_preset_combo.addItem(preset_name, userData=preset_name)
+        toolbar.addWidget(self.unit_preset_combo)
+
+        toolbar.addSeparator()
+        self.add_pane_btn = QPushButton("+ Pane", self)
+        self.add_pane_btn.clicked.connect(self._on_add_pane)
+        toolbar.addWidget(self.add_pane_btn)
+
+        self.remove_pane_btn = QPushButton("- Pane", self)
+        self.remove_pane_btn.clicked.connect(self._on_remove_pane)
+        toolbar.addWidget(self.remove_pane_btn)
+
+        self.add_ann_btn = QPushButton("Add Annotation", self)
+        self.add_ann_btn.clicked.connect(self._on_add_annotation_clicked)
+        toolbar.addWidget(self.add_ann_btn)
+
+        self.clear_ref_btn = QPushButton("Clear Ref B", self)
+        self.clear_ref_btn.clicked.connect(lambda: self.plot_stack.clear_cursor_b())
+        toolbar.addWidget(self.clear_ref_btn)
+
+        toolbar.addSeparator()
+        self.math_btn = QPushButton("Math Channel…", self)
+        self.math_btn.clicked.connect(self._open_math_channel_dialog)
+        toolbar.addWidget(self.math_btn)
+
+        self.log_y_btn = QPushButton("Log Y", self)
+        self.log_y_btn.setCheckable(True)
+        self.log_y_btn.clicked.connect(self._on_log_y_btn_clicked)
+        toolbar.addWidget(self.log_y_btn)
+
+        self.overlays_btn = QToolButton(self)
+        self.overlays_btn.setText("Overlays")
+        self.overlays_btn.setPopupMode(QToolButton.InstantPopup)
+        overlays_menu = QMenu(self.overlays_btn)
+        for ev_key, label in (
+            ("courant_exceeded", "Co > 1"),
+            ("p_max_iter", "P_MAX_ITER"),
+            ("remesh_mass_fix", "Remesh"),
+        ):
+            act = QAction(label, overlays_menu)
+            act.setCheckable(True)
+            act.setChecked(self.workspace.overlay_visibility.get(ev_key, True))
+            act.toggled.connect(lambda checked, k=ev_key: self._on_overlay_toggled(k, checked))
+            overlays_menu.addAction(act)
+            self._overlay_actions[ev_key] = act
+        self.overlays_btn.setMenu(overlays_menu)
+        toolbar.addWidget(self.overlays_btn)
+
+        # Center area: Worksheet TabBar + PlotStackWidget
+        center_widget = QWidget(self)
+        center_layout = QVBoxLayout(center_widget)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(0)
+
+        tab_row = QHBoxLayout()
+        tab_row.setContentsMargins(4, 4, 4, 0)
+        tab_row.setSpacing(4)
+        self.worksheet_tabs = QTabBar(self)
+        self.worksheet_tabs.setExpanding(False)
+        for ws in self.workspace.worksheets:
+            self.worksheet_tabs.addTab(ws.name)
+        self.add_tab_btn = QPushButton("+", self)
+        self.add_tab_btn.setFixedWidth(26)
+        self.add_tab_btn.setToolTip("Add Worksheet")
+        self.add_tab_btn.clicked.connect(self.add_worksheet)
+        tab_row.addWidget(self.worksheet_tabs)
+        tab_row.addWidget(self.add_tab_btn)
+        tab_row.addStretch(1)
+
+        self.plot_stack = PlotStackWidget(initial_panes=3, parent=center_widget)
+        center_layout.addLayout(tab_row)
+        center_layout.addWidget(self.plot_stack, 1)
+        self.setCentralWidget(center_widget)
+
+        # Left Dock: Case & Channel Tree (NO health badges)
+        self.left_dock = QDockWidget("Cases & Channels", self)
+        self.left_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        left_container = QWidget(self.left_dock)
+        left_layout = QVBoxLayout(left_container)
+        left_layout.setContentsMargins(4, 4, 4, 4)
+        left_layout.setSpacing(4)
+
+        left_splitter = QSplitter(Qt.Vertical, left_container)
+
+        # Cases tree
+        cases_panel = QWidget(left_splitter)
+        cases_layout = QVBoxLayout(cases_panel)
+        cases_layout.setContentsMargins(0, 0, 0, 0)
+        cases_layout.addWidget(QLabel("Cases (Baseline / Visible)", cases_panel))
+        self.case_tree = QTreeWidget(cases_panel)
+        self.case_tree.setHeaderLabels(["Vis", "Col", "Base", "Case"])
+        self.case_tree.setRootIsDecorated(False)
+        self.case_tree.setColumnWidth(0, 32)
+        self.case_tree.setColumnWidth(1, 34)
+        self.case_tree.setColumnWidth(2, 38)
+        self.baseline_group = QButtonGroup(self)
+        self.baseline_group.setExclusive(True)
+        cases_layout.addWidget(self.case_tree)
+
+        # Channels tree
+        channels_panel = QWidget(left_splitter)
+        channels_layout = QVBoxLayout(channels_panel)
+        channels_layout.setContentsMargins(0, 0, 0, 0)
+        self.channel_search = QLineEdit(channels_panel)
+        self.channel_search.setPlaceholderText("Filter channels…")
+        channels_layout.addWidget(self.channel_search)
+        self.channel_tree = QTreeWidget(channels_panel)
+        self.channel_tree.setHeaderLabels(["Channel", "Unit"])
+        self.channel_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        channels_layout.addWidget(self.channel_tree)
+
+        left_splitter.addWidget(cases_panel)
+        left_splitter.addWidget(channels_panel)
+        left_splitter.setStretchFactor(0, 1)
+        left_splitter.setStretchFactor(1, 2)
+
+        left_layout.addWidget(left_splitter)
+        self.left_dock.setWidget(left_container)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.left_dock)
+
+        # Bottom Dock: Cursor Statistics Table
+        self.bottom_dock = QDockWidget("Cursor Statistics", self)
+        self.bottom_dock.setAllowedAreas(Qt.BottomDockWidgetArea | Qt.TopDockWidgetArea)
+        self.cursor_table = CursorTableWidget(self.bottom_dock)
+        self.bottom_dock.setWidget(self.cursor_table)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.bottom_dock)
+
+        # Right Dock: Physics (P–V / Steady Balance) & Setup Diff
+        self.right_dock = QDockWidget("Physics & Diagnostics", self)
+        self.right_dock.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea)
+        self.right_tabs = QTabWidget(self.right_dock)
+
+        self.physics_stack = QStackedWidget(self.right_tabs)
+        self.pv_widget = PVDiagramWidget(self.physics_stack)
+        self.steady_widget = SteadyBalanceWidget(self.physics_stack)
+        self.transient_notice = QLabel(
+            "Transient Run Mode\n\nNo cyclic P–V loop or steady-state enthalpy balance.",
+            self.physics_stack,
+        )
+        self.transient_notice.setAlignment(Qt.AlignCenter)
+        self.transient_notice.setWordWrap(True)
+        self.transient_notice.setStyleSheet(f"color: {TEXT_SECONDARY}; padding: 16px;")
+
+        self.physics_stack.addWidget(self.pv_widget)       # index 0: cyclic
+        self.physics_stack.addWidget(self.steady_widget)   # index 1: steady
+        self.physics_stack.addWidget(self.transient_notice)  # index 2: transient
+
+        self.setup_diff_widget = SetupDiffWidget(self.right_tabs)
+        self.right_tabs.addTab(self.physics_stack, "Physics")
+        self.right_tabs.addTab(self.setup_diff_widget, "Setup Diff")
+        self.right_dock.setWidget(self.right_tabs)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.right_dock)
+        self.resizeDocks([self.right_dock], [380], Qt.Horizontal)
+
+        self.statusBar().showMessage("Ready")
+
+    def _connect_signals(self) -> None:
+        self.x_mode_combo.currentIndexChanged.connect(self._on_x_mode_changed)
+        self.unit_preset_combo.currentIndexChanged.connect(self._on_unit_preset_changed)
+        self.worksheet_tabs.currentChanged.connect(self._on_worksheet_tab_changed)
+        self.channel_search.textChanged.connect(self._rebuild_channel_tree)
+        self.channel_tree.itemDoubleClicked.connect(self._on_channel_double_clicked)
+        self.channel_tree.customContextMenuRequested.connect(self._on_channel_context_menu)
+
+        self.plot_stack.cursor_a_changed.connect(self._on_cursors_updated)
+        self.plot_stack.cursor_b_changed.connect(self._on_cursors_updated)
+        self.plot_stack.display_unit_changed.connect(self._on_display_unit_changed)
+        self.plot_stack.source_unit_overridden.connect(self.override_source_unit)
+        self.plot_stack.annotation_requested.connect(self._on_annotation_requested)
+        self.plot_stack.panes_changed.connect(self._refresh_cursor_table)
+        self.plot_stack.log_y_changed.connect(self._on_plot_log_y_changed)
+        self.plot_stack.convergence_window_changed.connect(self._on_conv_window_changed)
+
+        self.pv_widget.theta_hovered.connect(self._on_pv_theta_hovered)
+        self.pv_widget.theta_clicked.connect(self._on_pv_theta_clicked)
+        self.steady_widget.window_size_requested.connect(self._on_steady_window_size_requested)
+
+    # ------------------------------------------------------------------
+    # Case Loading (Background QThreadPool + Synchronous Add)
+    # ------------------------------------------------------------------
+
+    def load_case_async(self, path: Union[str, Path]) -> CaseLoadWorker:
+        """Load a local/network case directory in `QThreadPool` without blocking UI."""
+        worker = CaseLoadWorker(path)
+        self._active_workers.append(worker)
+        worker.signals.progress.connect(self.statusBar().showMessage)
+        worker.signals.loaded.connect(self._on_worker_loaded)
+        worker.signals.failed.connect(self._on_worker_failed)
+        QThreadPool.globalInstance().start(worker)
+        return worker
+
+    def _on_worker_loaded(self, path: str, run: TelemetryRun) -> None:
+        self._active_workers = [w for w in self._active_workers if w.path != path]
+        pending_cfg = self._pending_case_configs.pop(path, None)
+        if pending_cfg is not None:
+            self.add_run(
+                run,
+                color=pending_cfg.color,
+                visible=pending_cfg.visible,
+                source_unit_overrides=pending_cfg.source_unit_overrides,
+                display_unit_overrides=pending_cfg.display_unit_overrides,
+            )
+        else:
+            self.add_run(run)
+        self.statusBar().showMessage(f"Loaded {run.name}")
+        self.case_loaded.emit(run.run_id)
+
+    def _on_worker_failed(self, path: str, error_msg: str) -> None:
+        self._active_workers = [w for w in self._active_workers if w.path != path]
+        self._pending_case_configs.pop(path, None)
+        self.statusBar().showMessage(f"Failed to load {Path(path).name}: {error_msg}")
+        self.case_load_failed.emit(path, error_msg)
+
+    def add_run(
+        self,
+        run: TelemetryRun,
+        *,
+        color: Optional[str] = None,
+        visible: bool = True,
+        source_unit_overrides: Optional[Dict[str, str]] = None,
+        display_unit_overrides: Optional[Dict[str, str]] = None,
+    ) -> CaseConfig:
+        """Register an already-loaded `TelemetryRun` in the workspace and refresh UI."""
+        if source_unit_overrides:
+            for ch_key, src_unit in source_unit_overrides.items():
+                ch = run.get_channel(ch_key)
+                if ch is not None:
+                    ch.override_source_unit(src_unit)
+
+        if self.workspace.unit_preset and self.workspace.unit_preset != "SI Base":
+            run.apply_unit_preset(self.workspace.unit_preset)
+
+        if display_unit_overrides:
+            for ch_key, disp_unit in display_unit_overrides.items():
+                ch = run.get_channel(ch_key)
+                if ch is not None:
+                    ch.set_display_unit(disp_unit)
+
+        self.runs[run.run_id] = run
+
+        existing = next((c for c in self.workspace.cases if c.run_id == run.run_id), None)
+        if existing is None:
+            assigned_color = color or TRACE_COLORS[len(self.workspace.cases) % len(TRACE_COLORS)]
+            existing = CaseConfig(
+                run_id=run.run_id,
+                name=run.name,
+                source_path=run.source_path,
+                color=assigned_color,
+                visible=visible,
+                source_unit_overrides=dict(source_unit_overrides or {}),
+                display_unit_overrides=dict(display_unit_overrides or {}),
+            )
+            self.workspace.cases.append(existing)
+        else:
+            if color is not None:
+                existing.color = color
+            existing.visible = visible
+
+        if self.workspace.baseline_run_id is None:
+            self.workspace.baseline_run_id = run.run_id
+
+        # Evaluate any workspace math channels on the newly added run
+        for spec in self.workspace.math_channels:
+            self._evaluate_math_on_run(run, spec)
+
+        # Mixed-mode protection: keep Cyclic, Steady, and Transient on separate worksheets
+        self._ensure_worksheet_for_mode(run)
+
+        self._rebuild_case_tree()
+        self._rebuild_channel_tree()
+        self._refresh_plot_data()
+        return existing
+
+    def _evaluate_math_on_run(self, run: TelemetryRun, spec: MathChannelSpec) -> None:
+        try:
+            ch = evaluate_math_channel(run, spec)
+            run.channels[ch.name] = ch
+        except (KeyError, ValueError):
+            pass
+
+    def _ensure_worksheet_for_mode(self, run: TelemetryRun) -> None:
+        if not self.workspace.worksheets:
+            return
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode is None:
+            ws.run_mode = run.run_mode
+            if run.run_mode == "steady":
+                ws.x_mode = "iteration"
+                self._init_steady_window_if_needed(ws, run)
+            elif run.run_mode == "transient" and ws.x_mode in (
+                "crank_angle",
+                "unwrapped_theta",
+                "cycle_fold",
+            ):
+                ws.x_mode = "time"
+            self._sync_mode_ui()
+            return
+
+        if ws.run_mode == run.run_mode:
+            if run.run_mode == "steady" and ws.convergence_window is None:
+                self._init_steady_window_if_needed(ws, run)
+            return
+
+        # Find an existing worksheet matching `run.run_mode`
+        for idx, cand in enumerate(self.workspace.worksheets):
+            if cand.run_mode == run.run_mode:
+                self.worksheet_tabs.setCurrentIndex(idx)
+                return
+
+        # Create a dedicated worksheet tab for this mode
+        mode_titles = {
+            "steady": "Steady Stack",
+            "cyclic": "Cyclic",
+            "transient": "Transient",
+        }
+        new_idx = self.add_worksheet(mode_titles.get(run.run_mode, run.run_mode.title()))
+        new_ws = self.workspace.worksheets[new_idx]
+        new_ws.run_mode = run.run_mode
+        if run.run_mode == "steady":
+            new_ws.x_mode = "iteration"
+            self._init_steady_window_if_needed(new_ws, run)
+        elif run.run_mode == "transient":
+            new_ws.x_mode = "time"
+        self._load_active_worksheet()
+
+    def _init_steady_window_if_needed(self, ws: WorksheetConfig, run: TelemetryRun) -> None:
+        if ws.convergence_window is not None:
+            return
+        iter_min, iter_max = steady_iteration_bounds(run)
+        if iter_max > iter_min:
+            n_win = self.steady_widget.window_spin.value()
+            ws.convergence_window = (float(max(iter_min, iter_max - n_win)), float(iter_max))
+
+    # ------------------------------------------------------------------
+    # Left Dock: Case & Channel Tree
+    # ------------------------------------------------------------------
+
+    def _rebuild_case_tree(self) -> None:
+        self.case_tree.clear()
+        for btn in list(self.baseline_group.buttons()):
+            self.baseline_group.removeButton(btn)
+
+        for cfg in self.workspace.cases:
+            item = QTreeWidgetItem(self.case_tree)
+            item.setText(3, cfg.name)
+            item.setData(3, Qt.UserRole, cfg.run_id)
+
+            vis_cb = QCheckBox(self.case_tree)
+            vis_cb.setChecked(cfg.visible)
+            vis_cb.toggled.connect(lambda checked, rid=cfg.run_id: self._on_case_visibility(rid, checked))
+            self.case_tree.setItemWidget(item, 0, vis_cb)
+
+            col_btn = QPushButton(self.case_tree)
+            col_btn.setFixedSize(22, 16)
+            col_btn.setStyleSheet(f"background-color: {cfg.color}; border: 1px solid #3B4252;")
+            col_btn.clicked.connect(lambda _=False, rid=cfg.run_id: self._on_pick_case_color(rid))
+            self.case_tree.setItemWidget(item, 1, col_btn)
+
+            base_rb = QRadioButton(self.case_tree)
+            base_rb.setChecked(cfg.run_id == self.workspace.baseline_run_id)
+            base_rb.toggled.connect(lambda checked, rid=cfg.run_id: self._on_baseline_selected(rid, checked))
+            self.baseline_group.addButton(base_rb)
+            self.case_tree.setItemWidget(item, 2, base_rb)
+
+    def _rebuild_channel_tree(self) -> None:
+        self.channel_tree.clear()
+        filter_text = self.channel_search.text().strip().lower()
+
+        grouped: Dict[str, Dict[str, ChannelSeries]] = {}
+        for cfg in self.workspace.cases:
+            run = self.runs.get(cfg.run_id)
+            if run is None:
+                continue
+            for grp, ch_names in run.channel_groups().items():
+                bucket = grouped.setdefault(grp, {})
+                for ch_name in ch_names:
+                    if ch_name not in bucket:
+                        bucket[ch_name] = run.channels[ch_name]
+
+        for grp in sorted(grouped):
+            parent_item = QTreeWidgetItem([grp, ""])
+            has_match = False
+            for ch_name in sorted(grouped[grp]):
+                if filter_text and filter_text not in ch_name.lower() and filter_text not in grp.lower():
+                    continue
+                ch = grouped[grp][ch_name]
+                child = QTreeWidgetItem(parent_item, [ch_name, ch.display_unit])
+                child.setData(0, Qt.UserRole, ch_name)
+                has_match = True
+            if has_match:
+                self.channel_tree.addTopLevelItem(parent_item)
+                parent_item.setExpanded(True)
+
+    def _on_case_visibility(self, run_id: str, visible: bool) -> None:
+        for cfg in self.workspace.cases:
+            if cfg.run_id == run_id:
+                cfg.visible = visible
+                break
+        self._refresh_plot_data()
+
+    def _on_pick_case_color(self, run_id: str) -> None:
+        cfg = next((c for c in self.workspace.cases if c.run_id == run_id), None)
+        if cfg is None:
+            return
+        picked = QColorDialog.getColor(QColor(cfg.color), self, f"Color for {cfg.name}")
+        if picked.isValid():
+            cfg.color = picked.name()
+            self._rebuild_case_tree()
+            self._refresh_plot_data()
+
+    def _on_baseline_selected(self, run_id: str, checked: bool) -> None:
+        if checked:
+            self.workspace.baseline_run_id = run_id
+            self._refresh_plot_data()
+
+    def _on_channel_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        ch_key = item.data(0, Qt.UserRole)
+        if not ch_key:
+            return
+        self.plot_stack.assign_channel(self.plot_stack.focused_pane_index, str(ch_key))
+        self._refresh_cursor_table()
+
+    def _on_channel_context_menu(self, pos) -> None:
+        item = self.channel_tree.itemAt(pos)
+        if item is None:
+            return
+        ch_key = item.data(0, Qt.UserRole)
+        if not ch_key:
+            return
+        ch_key = str(ch_key)
+        sample_ch = self._find_channel_sample(ch_key)
+        if sample_ch is None:
+            return
+
+        menu = QMenu(self)
+        add_menu = menu.addMenu("Add to Pane")
+        for idx in range(len(self.plot_stack.panes)):
+            act = QAction(f"Pane {idx + 1}", add_menu)
+            act.triggered.connect(
+                lambda _=False, p=idx, k=ch_key: self.plot_stack.assign_channel(p, k)
+            )
+            add_menu.addAction(act)
+
+        disp_menu = menu.addMenu("Display Unit")
+        for unit_sym in compatible_units(sample_ch.dimension):
+            act = QAction(unit_sym, disp_menu)
+            act.triggered.connect(
+                lambda _=False, k=ch_key, u=unit_sym: self.set_channel_display_unit(k, u)
+            )
+            disp_menu.addAction(act)
+
+        src_menu = menu.addMenu("Source Unit Override")
+        for unit_sym in compatible_units(sample_ch.dimension):
+            act = QAction(unit_sym, src_menu)
+            act.triggered.connect(
+                lambda _=False, k=ch_key, u=unit_sym: self.override_source_unit(k, u)
+            )
+            src_menu.addAction(act)
+
+        menu.exec(self.channel_tree.mapToGlobal(pos))
+
+    def _find_channel_sample(self, channel_key: str) -> Optional[ChannelSeries]:
+        for run in self.runs.values():
+            ch = run.get_channel(channel_key)
+            if ch is not None:
+                return ch
+        return None
+
+    # ------------------------------------------------------------------
+    # Units, X-Axis, Worksheets & Panes
+    # ------------------------------------------------------------------
+
+    def set_unit_preset(self, preset_name: str) -> None:
+        """Apply a global display-unit preset across all loaded runs."""
+        if preset_name not in UNIT_PRESETS:
+            raise ValueError(f"Unknown unit preset: {preset_name!r}")
+        self.workspace.unit_preset = preset_name
+        for run in self.runs.values():
+            run.apply_unit_preset(preset_name)
+        for pane in self.plot_stack.panes:
+            pane.config.display_units.clear()
+        for cfg in self.workspace.cases:
+            cfg.display_unit_overrides.clear()
+
+        idx = self.unit_preset_combo.findData(preset_name)
+        if idx >= 0 and idx != self.unit_preset_combo.currentIndex():
+            self.unit_preset_combo.blockSignals(True)
+            self.unit_preset_combo.setCurrentIndex(idx)
+            self.unit_preset_combo.blockSignals(False)
+
+        self._rebuild_channel_tree()
+        self._refresh_plot_data()
+
+    def set_channel_display_unit(self, channel_key: str, unit: str) -> None:
+        """Set display unit for `channel_key` across all loaded runs and configs."""
+        for run in self.runs.values():
+            ch = run.get_channel(channel_key)
+            if ch is not None:
+                ch.set_display_unit(unit)
+        for cfg in self.workspace.cases:
+            cfg.display_unit_overrides[channel_key] = unit
+        self._rebuild_channel_tree()
+        self._refresh_plot_data()
+
+    def override_source_unit(self, channel_key: str, new_source_unit: str) -> None:
+        """Non-destructively re-interpret `channel_key` source unit across loaded runs."""
+        for run in self.runs.values():
+            ch = run.get_channel(channel_key)
+            if ch is not None:
+                ch.override_source_unit(new_source_unit)
+        for cfg in self.workspace.cases:
+            cfg.source_unit_overrides[channel_key] = new_source_unit
+        self._rebuild_channel_tree()
+        self._refresh_plot_data()
+
+    def set_x_mode(self, x_mode: str) -> None:
+        """Switch X-axis mode on the active worksheet and re-render."""
+        if x_mode not in VALID_X_MODES:
+            raise ValueError(f"Unsupported x_mode {x_mode!r}")
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        ws.x_mode = x_mode
+        idx = self.x_mode_combo.findData(x_mode)
+        if idx >= 0 and idx != self.x_mode_combo.currentIndex():
+            self.x_mode_combo.blockSignals(True)
+            self.x_mode_combo.setCurrentIndex(idx)
+            self.x_mode_combo.blockSignals(False)
+        self.plot_stack.set_x_mode(x_mode, ws.cycle_filter)
+        self._refresh_cursor_table()
+
+    def _on_x_mode_changed(self, idx: int) -> None:
+        mode = self.x_mode_combo.itemData(idx)
+        if mode:
+            self.set_x_mode(str(mode))
+
+    def _on_unit_preset_changed(self, idx: int) -> None:
+        preset = self.unit_preset_combo.itemData(idx)
+        if preset:
+            self.set_unit_preset(str(preset))
+
+    def _on_display_unit_changed(self, _pane_idx: int, _ch_key: str, _unit: str) -> None:
+        self._refresh_cursor_table()
+
+    def _on_add_pane(self) -> None:
+        self.plot_stack.add_pane()
+        self._refresh_cursor_table()
+
+    def _on_remove_pane(self) -> None:
+        if self.plot_stack.remove_pane():
+            self._refresh_cursor_table()
+
+    def _on_annotation_requested(self, x_val: float, pane_index: object) -> None:
+        text, ok = QInputDialog.getText(
+            self, "Add Annotation", f"Annotation at X = {format_value(x_val)}:"
+        )
+        if ok and text.strip():
+            ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+            ann = AnnotationItem(
+                x_value=float(x_val),
+                x_mode=ws.x_mode,
+                text=text.strip(),
+                pane_index=pane_index if isinstance(pane_index, int) else None,
+            )
+            self.plot_stack.add_annotation(ann)
+
+    def _on_add_annotation_clicked(self) -> None:
+        x_val = self.plot_stack.cursor_a_x if self.plot_stack.cursor_a_x is not None else 0.0
+        self._on_annotation_requested(x_val, None)
+
+    def _save_active_worksheet_state(self) -> None:
+        if not self.workspace.worksheets:
+            return
+        idx = max(0, min(self.workspace.active_worksheet_index, len(self.workspace.worksheets) - 1))
+        ws = self.workspace.worksheets[idx]
+        ws.panes = self.plot_stack.export_pane_configs()
+        ws.annotations = self.plot_stack.export_annotations()
+        ws.cursor_a_x = self.plot_stack.cursor_a_x
+        ws.cursor_b_x = self.plot_stack.cursor_b_x
+
+    def _load_active_worksheet(self) -> None:
+        idx = max(0, min(self.workspace.active_worksheet_index, len(self.workspace.worksheets) - 1))
+        self.workspace.active_worksheet_index = idx
+        ws = self.workspace.worksheets[idx]
+
+        if ws.run_mode == "steady":
+            ws.x_mode = "iteration"
+
+        combo_idx = self.x_mode_combo.findData(ws.x_mode)
+        if combo_idx >= 0:
+            self.x_mode_combo.blockSignals(True)
+            self.x_mode_combo.setCurrentIndex(combo_idx)
+            self.x_mode_combo.blockSignals(False)
+
+        mode_runs, mode_cases = self._active_mode_data()
+        self.plot_stack.set_data(mode_runs, mode_cases, self.workspace.baseline_run_id)
+        self.plot_stack.load_worksheet(ws)
+        self._sync_mode_ui()
+        self._refresh_physics_and_diff()
+        self._refresh_cursor_table()
+
+    def add_worksheet(self, name: Optional[str] = None) -> int:
+        """Add a new worksheet tab and switch to it."""
+        self._save_active_worksheet_state()
+        ws_name = name or f"Worksheet {len(self.workspace.worksheets) + 1}"
+        ws = WorksheetConfig(
+            name=ws_name,
+            panes=[PlotPaneConfig(), PlotPaneConfig(), PlotPaneConfig()],
+        )
+        self.workspace.worksheets.append(ws)
+        new_idx = self.worksheet_tabs.addTab(ws.name)
+        self.worksheet_tabs.setCurrentIndex(new_idx)
+        return new_idx
+
+    def _on_worksheet_tab_changed(self, new_idx: int) -> None:
+        if new_idx < 0 or new_idx >= len(self.workspace.worksheets):
+            return
+        if new_idx != self.workspace.active_worksheet_index:
+            self._save_active_worksheet_state()
+            self.workspace.active_worksheet_index = new_idx
+            self._load_active_worksheet()
+
+    def _active_mode_data(self) -> tuple[Dict[str, TelemetryRun], List[CaseConfig]]:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode is None:
+            return self.runs, self.workspace.cases
+        filtered_runs = {
+            rid: r for rid, r in self.runs.items() if r.run_mode == ws.run_mode
+        }
+        filtered_cases = [
+            cfg for cfg in self.workspace.cases if cfg.run_id in filtered_runs
+        ]
+        return filtered_runs, filtered_cases
+
+    def _sync_mode_ui(self) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        mode = ws.run_mode
+        if mode == "steady":
+            ws.x_mode = "iteration"
+            self.x_mode_combo.setEnabled(False)
+            it_idx = self.x_mode_combo.findData("iteration")
+            if it_idx >= 0 and self.x_mode_combo.currentIndex() != it_idx:
+                self.x_mode_combo.blockSignals(True)
+                self.x_mode_combo.setCurrentIndex(it_idx)
+                self.x_mode_combo.blockSignals(False)
+            if self.plot_stack._x_mode != "iteration":
+                self.plot_stack.set_x_mode("iteration", ws.cycle_filter)
+            self.physics_stack.setCurrentWidget(self.steady_widget)
+            if ws.convergence_window is None:
+                for cfg in self.workspace.cases:
+                    r = self.runs.get(cfg.run_id)
+                    if r is not None and r.run_mode == "steady":
+                        self._init_steady_window_if_needed(ws, r)
+                        break
+            self.plot_stack.set_convergence_window(ws.convergence_window, visible=True)
+        else:
+            self.x_mode_combo.setEnabled(True)
+            combo_idx = self.x_mode_combo.findData(ws.x_mode)
+            if combo_idx >= 0 and self.x_mode_combo.currentIndex() != combo_idx:
+                self.x_mode_combo.blockSignals(True)
+                self.x_mode_combo.setCurrentIndex(combo_idx)
+                self.x_mode_combo.blockSignals(False)
+            if self.plot_stack._x_mode != ws.x_mode:
+                self.plot_stack.set_x_mode(ws.x_mode, ws.cycle_filter)
+            self.plot_stack.set_convergence_window(None, visible=False)
+            if mode == "transient":
+                self.physics_stack.setCurrentWidget(self.transient_notice)
+            else:
+                self.physics_stack.setCurrentWidget(self.pv_widget)
+
+        focused = self.plot_stack.panes[self.plot_stack.focused_pane_index]
+        self.log_y_btn.setChecked(focused.config.y_log)
+
+    def _refresh_physics_and_diff(self) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        mode_runs, mode_cases = self._active_mode_data()
+        if ws.run_mode == "steady":
+            self.steady_widget.set_data(
+                mode_runs,
+                mode_cases,
+                self.workspace.baseline_run_id,
+                window_bounds=ws.convergence_window,
+            )
+        elif ws.run_mode in ("cyclic", None):
+            self.pv_widget.set_data(
+                mode_runs,
+                mode_cases,
+                self.workspace.baseline_run_id,
+                x_mode=ws.x_mode,
+                cycle_filter=ws.cycle_filter,
+            )
+            self.pv_widget.set_cursor_x(self.plot_stack.cursor_a_x, ws.x_mode)
+        self.setup_diff_widget.set_data(self.runs, self.workspace.cases)
+
+    def _refresh_plot_data(self) -> None:
+        mode_runs, mode_cases = self._active_mode_data()
+        self.plot_stack.set_data(mode_runs, mode_cases, self.workspace.baseline_run_id)
+        self._sync_mode_ui()
+        self._refresh_physics_and_diff()
+        self._refresh_cursor_table()
+
+    def _on_cursors_updated(self, _x: object) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode in ("cyclic", None) and not self._syncing_pv_cursor:
+            self.pv_widget.set_cursor_x(self.plot_stack.cursor_a_x, ws.x_mode)
+        self._refresh_cursor_table()
+
+    def _on_pv_theta_hovered(self, x_val: float) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode not in ("cyclic", None):
+            return
+        self._syncing_pv_cursor = True
+        try:
+            self.plot_stack.set_cursor_a(x_val)
+            self.pv_widget.set_cursor_x(x_val, ws.x_mode)
+        finally:
+            self._syncing_pv_cursor = False
+
+    def _on_pv_theta_clicked(self, x_val: float) -> None:
+        self.plot_stack.set_cursor_b(x_val)
+
+    def _on_conv_window_changed(self, lo: float, hi: float) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode != "steady":
+            return
+        ws.convergence_window = (float(lo), float(hi))
+        mode_runs, mode_cases = self._active_mode_data()
+        self.steady_widget.set_data(
+            mode_runs,
+            mode_cases,
+            self.workspace.baseline_run_id,
+            window_bounds=ws.convergence_window,
+        )
+
+    def _on_steady_window_size_requested(self, n_iters: int) -> None:
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if ws.run_mode != "steady":
+            return
+        mode_runs, _ = self._active_mode_data()
+        bounds = [steady_iteration_bounds(r) for r in mode_runs.values()]
+        if not bounds:
+            return
+        iter_min = min(b[0] for b in bounds)
+        iter_max = max(b[1] for b in bounds)
+        new_bounds = (float(max(iter_min, iter_max - n_iters)), float(iter_max))
+        ws.convergence_window = new_bounds
+        self.plot_stack.set_convergence_window(new_bounds, visible=True)
+
+    def _on_log_y_btn_clicked(self, checked: bool) -> None:
+        self.plot_stack.set_pane_log_y(self.plot_stack.focused_pane_index, checked)
+
+    def _on_plot_log_y_changed(self, pane_idx: int, enabled: bool) -> None:
+        if pane_idx == self.plot_stack.focused_pane_index:
+            self.log_y_btn.setChecked(enabled)
+
+    def _on_overlay_toggled(self, event_type: str, visible: bool) -> None:
+        self.workspace.overlay_visibility[event_type] = bool(visible)
+        self.plot_stack.set_overlay_visibility(event_type, visible)
+
+    def add_math_channel(self, spec: MathChannelSpec) -> None:
+        """Register a `MathChannelSpec` and evaluate it across all compatible loaded runs."""
+        self.workspace.math_channels = [
+            m for m in self.workspace.math_channels if m.name != spec.name
+        ]
+        self.workspace.math_channels.append(spec)
+        for run in self.runs.values():
+            self._evaluate_math_on_run(run, spec)
+        self._rebuild_channel_tree()
+        self._refresh_plot_data()
+
+    def _open_math_channel_dialog(self) -> None:
+        dlg = MathChannelDialog(self.runs, self)
+        if dlg.exec():
+            self.add_math_channel(dlg.build_spec())
+
+    def _refresh_cursor_table(self) -> None:
+        rows = self.plot_stack.compute_all_cursor_stats()
+        self.cursor_table.update_rows(rows)
+
+    # ------------------------------------------------------------------
+    # Workspace Save / Load
+    # ------------------------------------------------------------------
+
+    def save_workspace(self, path: Union[str, Path]) -> None:
+        """Save the current workspace state to a JSON file."""
+        self._save_active_worksheet_state()
+        self.workspace.save_json(path)
+
+    def load_workspace(self, path: Union[str, Path], *, sync_load: bool = False) -> None:
+        """Load a workspace JSON file, restoring cases, tabs, panes, units, and cursors."""
+        state = WorkspaceState.load_json(path)
+        self.workspace = state
+        self.runs.clear()
+        self._pending_case_configs.clear()
+
+        self.worksheet_tabs.blockSignals(True)
+        while self.worksheet_tabs.count() > 0:
+            self.worksheet_tabs.removeTab(0)
+        for ws in self.workspace.worksheets:
+            self.worksheet_tabs.addTab(ws.name)
+        self.worksheet_tabs.setCurrentIndex(self.workspace.active_worksheet_index)
+        self.worksheet_tabs.blockSignals(False)
+
+        preset_idx = self.unit_preset_combo.findData(self.workspace.unit_preset)
+        if preset_idx >= 0:
+            self.unit_preset_combo.blockSignals(True)
+            self.unit_preset_combo.setCurrentIndex(preset_idx)
+            self.unit_preset_combo.blockSignals(False)
+
+        self.plot_stack.set_all_overlay_visibility(self.workspace.overlay_visibility)
+        for ev_key, act in self._overlay_actions.items():
+            act.blockSignals(True)
+            act.setChecked(self.workspace.overlay_visibility.get(ev_key, True))
+            act.blockSignals(False)
+
+        self._load_active_worksheet()
+
+        for cfg in list(self.workspace.cases):
+            if not cfg.source_path:
+                continue
+            if sync_load:
+                run = default_registry.load(cfg.source_path)
+                self.add_run(
+                    run,
+                    color=cfg.color,
+                    visible=cfg.visible,
+                    source_unit_overrides=cfg.source_unit_overrides,
+                    display_unit_overrides=cfg.display_unit_overrides,
+                )
+            else:
+                self._pending_case_configs[cfg.source_path] = cfg
+                self.load_case_async(cfg.source_path)
+
+        self._rebuild_case_tree()
+        self._rebuild_channel_tree()
+
+    # ------------------------------------------------------------------
+    # Dialog Wrappers
+    # ------------------------------------------------------------------
+
+    def _open_case_dialog(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Open Case Directory")
+        if folder:
+            self.load_case_async(folder)
+
+    def _save_workspace_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Workspace", "", "Workspace JSON (*.json)"
+        )
+        if path:
+            self.save_workspace(path)
+
+    def _load_workspace_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Workspace", "", "Workspace JSON (*.json)"
+        )
+        if path:
+            try:
+                self.load_workspace(path)
+            except Exception as exc:  # pragma: no cover
+                QMessageBox.warning(self, "Workspace Load Error", str(exc))
+
+    # ------------------------------------------------------------------
+    # MoTeC Keyboard Navigation & Shutdown
+    # ------------------------------------------------------------------
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Handle MoTeC keyboard navigation shortcuts."""
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit):
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        mods = event.modifiers()
+
+        if key == Qt.Key_Left:
+            if mods & Qt.ShiftModifier:
+                self.plot_stack.step_cursor(-1, large=bool(mods & Qt.ControlModifier))
+            else:
+                self.plot_stack.nudge_cursor_sample(-1)
+            event.accept()
+            return
+
+        if key == Qt.Key_Right:
+            if mods & Qt.ShiftModifier:
+                self.plot_stack.step_cursor(1, large=bool(mods & Qt.ControlModifier))
+            else:
+                self.plot_stack.nudge_cursor_sample(1)
+            event.accept()
+            return
+
+        if key == Qt.Key_Space:
+            self.plot_stack.toggle_ref_cursor()
+            event.accept()
+            return
+
+        if key == Qt.Key_Escape:
+            self.plot_stack.clear_cursor_b()
+            event.accept()
+            return
+
+        if Qt.Key_1 <= key <= Qt.Key_9 and not (mods & (Qt.ControlModifier | Qt.AltModifier)):
+            tab_idx = key - Qt.Key_1
+            if tab_idx < self.worksheet_tabs.count():
+                self.worksheet_tabs.setCurrentIndex(tab_idx)
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        """Cancel pending workers and wait for thread pool before closing."""
+        for worker in self._active_workers:
+            worker.cancel()
+        QThreadPool.globalInstance().waitForDone(5000)
+        self.plot_stack.close_cleanup()
+        self.pv_widget.close_cleanup()
+        super().closeEvent(event)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Launch the MoTeC i2 Pro telemetry GUI."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    configure_pyqtgraph()
+    app = QApplication(sys.argv[:1])
+    apply_motec_theme(app)
+
+    window = MainWindow()
+    window.show()
+    for case_dir in args:
+        window.load_case_async(case_dir)
+    return app.exec()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

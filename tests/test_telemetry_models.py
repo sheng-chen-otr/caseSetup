@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 
 import numpy as np
@@ -18,15 +19,16 @@ from src.io.base_loader import BaseDataLoader, LoaderRegistry
 
 
 def test_strict_decoupling_no_qt_imported():
-    # Importing core and io modules must never pull in Qt / pyqtgraph
-    import src.core.models  # noqa: F401
-    import src.core.units  # noqa: F401
-    import src.io.base_loader  # noqa: F401
-    import src.io.internal_loader  # noqa: F401
-    import src.io.log_parser  # noqa: F401
-
-    for mod_name in list(sys.modules):
-        assert not mod_name.startswith(("PySide6", "PyQt5", "PyQt6", "pyqtgraph"))
+    # Importing core and io modules in a clean process must never pull in Qt / pyqtgraph
+    code = (
+        "import sys; "
+        "import src.core.models, src.core.units, src.core.workspace, "
+        "src.io.base_loader, src.io.internal_loader, src.io.log_parser; "
+        "qt = [m for m in sys.modules if m.startswith(('PySide6', 'PyQt5', 'PyQt6', 'pyqtgraph'))]; "
+        "assert not qt, f'Unexpected Qt imports: {qt}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 def test_channel_series_display_override_and_transform():
