@@ -3263,6 +3263,12 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
     #returns None for a static case
     moveSections = getMoveSections(fullCaseSetupDict)
     if len(moveSections) == 0:
+        for geom in geomDict:
+            geomName = stripExt(geom)
+            if geomName.startswith('REF-'):
+                owner = fullCaseSetupDict.get(geomName, {}).get('MOVES_WITH', ['none'])[0].strip() or 'none'
+                if owner.lower() != 'none':
+                    sys.exit('ERROR! [%s] MOVES_WITH %s requires a MOVE body in GEOM' % (geomName, owner))
         return None
     print('\n\tSetting up mesh motion...')
     meshMotion = fullCaseSetupDict['MESH_MOTION']
@@ -3517,6 +3523,33 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
         print('\t\t%s moves with %s: shifted %+.4g m to the start angle' % (geomName, owner,
                                                                            float(bodyNames[owner].shift(startAngle))))
 
+    #refinement regions (REF-*) moving with a body (MOVES_WITH = <body>) or deforming with the mesh (MOVES_WITH = mesh)
+    refOwners = {}
+    refDeform = {}
+    for geomName in geomFiles:
+        if not geomName.startswith('REF-'):
+            continue
+        owner = fullCaseSetupDict.get(geomName, {}).get('MOVES_WITH', ['none'])[0].strip() or 'none'
+        if owner.lower() == 'none':
+            continue
+        if owner.lower() == 'mesh':
+            nonEmpty = [t for t in tris[geomName].values() if t.size > 0]
+            if not nonEmpty:
+                sys.exit('ERROR! [%s] has no triangles in %s!' % (geomName, geomFiles[geomName]))
+            refDeform[geomName] = tris[geomName]
+            z = np.vstack(nonEmpty)[:, :, 2]
+            dz = motionUtilities.meshDisplacementZ(z, zones, startAngle)
+            print('\t\t%s deforms with the mesh: z %.6g..%.6g m at the start angle (geometry %.6g..%.6g m)'
+                  % (geomName, float((z + dz).min()), float((z + dz).max()), float(z.min()), float(z.max())))
+            continue
+        if owner not in bodyNames and owner.startswith('MOVE-') and owner[len('MOVE-'):] in bodyNames:
+            owner = owner[len('MOVE-'):]
+        if owner not in bodyNames:
+            sys.exit('ERROR! [%s] MOVES_WITH %s is not a MOVE body (bodies: %s)' % (geomName, owner, list(bodyNames)))
+        refOwners[geomName] = bodyNames[owner]
+        print('\t\t%s moves with %s: shifted %+.4g m to the start angle'
+              % (geomName, owner, float(bodyNames[owner].shift(startAngle))))
+
     #gap refinement around the GAP_PIDS of each body (only when GAP_REFINEMENT = distance)
     gapRefs = []
     if getGapRefinement(fullCaseSetupDict) == 'distance':
@@ -3547,7 +3580,8 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
     return {'zones': order, 'bodies': bodies, 'startAngle': startAngle, 'step': step, 'freq': freq,
             'nCycles': nCycles, 'movingPids': movingPids, 'gapRefs': gapRefs, 'geomFiles': geomFiles,
             'scales': scales, 'porOwners': porOwners, 'porPids': dict((g, list(pidDict[g])) for g in porOwners),
-            'porDeform': porDeform, 'segments': segments, 'remeshAnchor': remeshAnchor,
+            'porDeform': porDeform, 'refOwners': refOwners, 'refDeform': refDeform,
+            'segments': segments, 'remeshAnchor': remeshAnchor,
             'meshAngle': meshAngles[0], 'meshAngles': meshAngles, 'meshSetups': meshSetups}
 
 
@@ -3595,6 +3629,32 @@ def writeMotionGeometry(motionInfo, mshDir, angle=None, triDir=os.path.join('con
             t[:, :, 2] += motionUtilities.meshDisplacementZ(t[:, :, 2], motionInfo['zones'], angle)
             deformed[pid] = t/scale
         motionUtilities.writeStlTriangles(dest, deformed)
+        written.append(os.path.basename(dest))
+        if verbose:
+            print('\t\t%s deformed with the mesh to the start angle' % (geom))
+    #refinement regions moving rigidly with a body (MOVES_WITH = <body>)
+    for geomName, owner in motionInfo.get('refOwners', {}).items():
+        geom = motionInfo['geomFiles'][geomName]
+        dest = os.path.join(triDir, geom.replace('.gz', ''))
+        for path in (dest, os.path.join(triDir, geom)):
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+        dz = float(owner.shift(angle))/motionInfo['scales'][geomName]
+        geometryIO.translateSurface(os.path.join(mshDir, geom), dest, (0.0, 0.0, dz))
+        written.append(os.path.basename(dest))
+        if verbose:
+            print('\t\t%s shifted to the start angle: %+.4g' % (geom, dz))
+    #refinement regions deforming with the mesh (MOVES_WITH = mesh)
+    for geomName in motionInfo.get('refDeform', {}):
+        geom = motionInfo['geomFiles'][geomName]
+        dest = os.path.join(triDir, geom.replace('.gz', ''))
+        for path in (dest, os.path.join(triDir, geom)):
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+        scale = motionInfo['scales'][geomName]
+        geometryIO.deformSurfaceZ(
+            os.path.join(mshDir, geom), dest,
+            lambda z, s=scale: motionUtilities.meshDisplacementZ(z*s, motionInfo['zones'], angle)/s)
         written.append(os.path.basename(dest))
         if verbose:
             print('\t\t%s deformed with the mesh to the start angle' % (geom))

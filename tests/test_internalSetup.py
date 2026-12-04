@@ -2150,3 +2150,202 @@ def test_smp_mesh_exclusion_scaling_toposet_fos_and_scripts(tmp_path, monkeypatc
 
     info = writeInternal.addSetupInfo(full, {}, None, samples)
     assert info['SMP_RESOLVED']['SMP-mid'] == ['surface', 'smp_mid_areaAverage', 'smp_mid_areaNormalIntegrate']
+
+
+def test_default_ref_template_loads(repo_root):
+    for setupName in ('internal', 'internal-otr', 'internal-relaxed'):
+        items = setupCore.readAddonTemplate(os.path.join(repo_root, 'setupTemplates', setupName), 'defaultRef', 'REF_SETUP')
+        assert items == [('MOVES_WITH', 'none')]
+
+
+def _stlBox(z0, z1, r=0.02, name='box'):
+    #closed rectangular prism in ASCII STL
+    pts = [(-r, -r, z0), (r, -r, z0), (r, r, z0), (-r, r, z0),
+           (-r, -r, z1), (r, -r, z1), (r, r, z1), (-r, r, z1)]
+    faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+             (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+             (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    header = 'solid %s\n' % (name) if name else 'solid\n'
+    footer = 'endsolid %s\n' % (name) if name else 'endsolid\n'
+    tris = ''.join(
+        ' facet normal 0 0 1\n  outer loop\n   vertex %g %g %g\n   vertex %g %g %g\n   vertex %g %g %g\n  endloop\n endfacet\n'
+        % (pts[a] + pts[b] + pts[c]) for a, b, c in faces
+    )
+    return header + tris + footer
+
+
+def _stlQuad(z, r=0.02, name='quad'):
+    return (
+        'solid %s\n'
+        ' facet normal 0 0 1\n  outer loop\n   vertex %g %g %g\n   vertex %g %g %g\n   vertex %g %g %g\n  endloop\n endfacet\n'
+        ' facet normal 0 0 1\n  outer loop\n   vertex %g %g %g\n   vertex %g %g %g\n   vertex %g %g %g\n  endloop\n endfacet\n'
+        'endsolid %s\n' % (name, -r, -r, z, r, -r, z, r, r, z, -r, -r, z, r, r, z, -r, r, z, name)
+    )
+
+
+def _writeRefMotionCase(mshDir, caseDir):
+    (mshDir / 'WALL-ch.stl').write_text(_stlQuad(0.0, 0.03, 'hot') + _stlQuad(0.06, 0.03, 'cold'))
+    (mshDir / 'MOVE-disp.stl').write_text(_stlQuad(0.015, 0.02, 'bottom') + _stlQuad(0.045, 0.02, 'top'))
+    #unnamed STL solid, scaled gz STL, mesh-deforming STL, and static STL
+    (mshDir / 'REF-gap.stl').write_text(_stlBox(0.014, 0.016, 0.02, name=''))
+    with gzip.open(mshDir / 'REF-scaled.stl.gz', 'wt') as f:
+        f.write(_stlBox(44.0, 46.0, 20.0, name='scaled'))
+    (mshDir / 'REF-end.stl').write_text(_stlBox(0.002, 0.010, 0.02, name='end'))
+    (mshDir / 'REF-static.stl').write_text(_stlBox(0.050, 0.055, 0.02, name='stat'))
+    angles = np.arange(0.0, 360.0, 10.0)
+    disp = 0.008 * np.sin(np.radians(angles))
+    (caseDir / 'motion.csv').write_text('theta,disp\n' + '\n'.join('%.1f,%.9g' % (a, d) for a, d in zip(angles, disp)) + '\n')
+
+
+def test_ref_moves_with_body_and_mesh_and_remesh(tmp_path, monkeypatch, repo_root):
+    import motionUtilities
+    mshDir = tmp_path / 'msh'
+    mshDir.mkdir()
+    caseDir = tmp_path / 'case'
+    caseDir.mkdir()
+    _writeRefMotionCase(mshDir, caseDir)
+    monkeypatch.chdir(caseDir)
+
+    geomDict = {
+        'WALL-ch.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'MOVE-disp.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'REF-gap.stl': {'scale': '1', 'refinement': '3', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'REF-scaled.stl.gz': {'scale': '0.001', 'refinement': '3', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'REF-end.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+        'REF-static.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'high'},
+    }
+    pidDict = writeInternal.readGeomPIDs(geomDict, str(mshDir))
+    assert pidDict['REF-gap'] == [] and pidDict['REF-scaled'] == []
+
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    full['GLOBAL_REFINEMENT']['BASE_CELL'] = ['0.005']
+    full['GLOBAL_REFINEMENT']['LOC_IN_MESH'] = ['0.0013', '0.0021', '0.0033']
+    full['GLOBAL_REFINEMENT']['GAP_REFINEMENT'] = ['none']
+    full['MESH_MOTION']['START_ANGLE'] = ['90']
+    full['MESH_MOTION']['REMESH'] = ['auto']
+    full['MESH_MOTION']['REMESH_DEFORMATION'] = ['1.5']
+    full['WALL-ch'] = {'U_DEFAULT': ['noSlip'], 'T_DEFAULT': ['adiabatic'], 'BC_GROUPS': [''],
+                       'ANCHOR_PIDS': ['hot', 'cold'], 'GAP_PIDS': ['']}
+    full['MOVE-disp'] = {'FROM': ['self'], 'MOTION_FILE': ['motion.csv'], 'MOTION_COLUMN': ['disp'],
+                         'REF_ANGLE': ['0'], 'TDC_CLEARANCE': ['0.001'], 'CLEARANCE_MODE': ['soft'],
+                         'ZONE_PIDS': ['bottom', 'top'], 'GAP_PIDS': [''], 'GAP_CELLS': ['4'],
+                         'U_DEFAULT': ['movingWallVelocity'], 'T_DEFAULT': ['adiabatic'], 'BC_GROUPS': ['']}
+    full['REF-gap'] = {'MOVES_WITH': ['disp']}
+    full['REF-scaled'] = {'MOVES_WITH': ['MOVE-disp']}
+    full['REF-end'] = {'MOVES_WITH': ['mesh']}
+    full['REF-static'] = {'MOVES_WITH': ['none']}
+
+    motionInfo = writeInternal.buildMotion(geomDict, full, pidDict, str(mshDir), str(caseDir))
+    assert set(motionInfo['refOwners']) == {'REF-gap', 'REF-scaled'}
+    assert set(motionInfo['refDeform']) == {'REF-end'}
+    assert motionInfo['porOwners'] == {} and motionInfo['porDeform'] == {}
+    assert motionInfo.get('segments') and len(motionInfo['meshAngles']) > 1
+
+    #pre-create symlinks like linkGeomFiles does, to verify writeMotionGeometry replaces them instead of writing through
+    triDir = caseDir / 'constant' / 'triSurface'
+    triDir.mkdir(parents=True)
+    for g in geomDict:
+        (triDir / g).symlink_to(mshDir / g)
+
+    writeInternal.writeMotionGeometry(motionInfo, str(mshDir))
+    writeInternal.writeRemeshMeshes(motionInfo, str(mshDir))
+    writeInternal.writeSnappyInternal(templateLoc, geomDict, full, motionInfo, {})
+
+    body = motionInfo['bodies'][0]
+    dz0 = float(body.shift(motionInfo['meshAngle']))
+    assert not (triDir / 'REF-gap.stl').is_symlink() and (triDir / 'REF-gap.stl').is_file()
+    assert not (triDir / 'REF-scaled.stl').is_symlink() and (triDir / 'REF-scaled.stl').is_file()
+    assert not (triDir / 'REF-end.stl').is_symlink() and (triDir / 'REF-end.stl').is_file()
+    assert (triDir / 'REF-static.stl').is_symlink()
+
+    gapVerts = geometryIO.readStlVertices(str(triDir / 'REF-gap.stl'))
+    assert np.allclose(gapVerts[:, 2].min(), 0.014 + dz0)
+    assert np.allclose(gapVerts[:, 2].max(), 0.016 + dz0)
+    #source STL in mshDir must remain untouched
+    assert np.allclose(geometryIO.readStlVertices(str(mshDir / 'REF-gap.stl'))[:, 2].min(), 0.014)
+
+    scaledVerts = geometryIO.readStlVertices(str(triDir / 'REF-scaled.stl'))
+    assert np.allclose(scaledVerts[:, 2].min(), 44.0 + dz0 / 0.001)
+    assert np.allclose(scaledVerts[:, 2].max(), 46.0 + dz0 / 0.001)
+
+    endVerts = geometryIO.readStlVertices(str(triDir / 'REF-end.stl'))
+    expectedZ = np.array([0.002, 0.010]) + motionUtilities.meshDisplacementZ(
+        np.array([0.002, 0.010]), motionInfo['zones'], motionInfo['meshAngle'])
+    assert np.allclose(endVerts[:, 2].min(), expectedZ[0])
+    assert np.allclose(endVerts[:, 2].max(), expectedZ[1])
+
+    #remesh segment 02 has its own regular file shifted to meshAngles[1]
+    seg2Gap = caseDir / 'meshes' / 'seg02' / 'constant' / 'triSurface' / 'REF-gap.stl'
+    assert seg2Gap.is_file() and not seg2Gap.is_symlink()
+    dz1 = float(body.shift(motionInfo['meshAngles'][1]))
+    assert not np.isclose(dz1, dz0)
+    assert np.allclose(geometryIO.readStlVertices(str(seg2Gap))[:, 2].min(), 0.014 + dz1)
+
+    snappy = (caseDir / 'system' / 'snappyHexMeshDict').read_text()
+    assert 'file "REF-scaled.stl"; scale 0.001;' in snappy
+    assert 'REF-gap { mode inside; levels ((1E15 3)); }' in snappy
+    assert 'REF-end { mode inside; levels ((1E15 2)); }' in snappy
+
+    #unknown MOVE body -> SystemExit
+    badFull = dict(full, **{'REF-gap': {'MOVES_WITH': ['ghost']}})
+    with pytest.raises(SystemExit, match='MOVES_WITH'):
+        writeInternal.buildMotion(geomDict, badFull, pidDict, str(mshDir), str(caseDir))
+
+    #static case with REF MOVES_WITH != none -> SystemExit
+    staticGeom = {k: v for k, v in geomDict.items() if not k.startswith('MOVE')}
+    staticFull = {k: v for k, v in full.items() if not k.startswith('MOVE')}
+    with pytest.raises(SystemExit, match='MOVES_WITH'):
+        writeInternal.buildMotion(staticGeom, staticFull, {'WALL-ch': pidDict['WALL-ch'], 'REF-gap': []},
+                                  str(mshDir), str(caseDir))
+
+
+def test_internal_setup_main_ref_moves_with(tmp_path, monkeypatch, repo_root):
+    import internalSetup
+    mshDir = tmp_path / '02_reference' / 'MSH'
+    caseDir = tmp_path / 'CASES' / 'run01'
+    mshDir.mkdir(parents=True)
+    caseDir.mkdir(parents=True)
+    _writeRefMotionCase(mshDir, caseDir)
+    #keep only WALL-ch, MOVE-disp, REF-gap for a concise end-to-end run
+    for f in ('REF-scaled.stl.gz', 'REF-end.stl', 'REF-static.stl'):
+        (mshDir / f).unlink()
+    monkeypatch.chdir(caseDir)
+
+    (caseDir / 'internalSetup').write_text(
+        '[DEFAULTS]\n'
+        'DEFAULT_MODULES = defaultTitles defaultGlobalControl defaultGlobalSimControl '
+        'defaultGlobalMaterial defaultGlobalDecomposition defaultClusterEnvironment\n\n'
+        '[GEOMETRY]\n'
+        'GEOM = WALL-ch.stl,1,1,0,1.2,high\n'
+        '  MOVE-disp.stl,1,2,0,1.2,high\n'
+        '  REF-gap.stl,1,3,0,1.2,high\n\n'
+        '[GLOBAL_REFINEMENT]\n'
+        'BASE_CELL = 0.005\n'
+        'LOC_IN_MESH = 0.0013 0.0021 0.0033\n'
+        'GAP_REFINEMENT = none\n\n'
+        '[MESH_MOTION]\n'
+        'START_ANGLE = 90\n'
+        'MAX_DEFORMATION = 0\n'
+        'REMESH = no\n\n'
+        '[WALL-ch]\n'
+        'ANCHOR_PIDS = hot cold\n\n'
+        '[MOVE-disp]\n'
+        'MOTION_FILE = motion.csv\n'
+        'MOTION_COLUMN = disp\n'
+        'ZONE_PIDS = bottom top\n'
+    )
+
+    with pytest.raises(SystemExit, match='updated with default values'):
+        internalSetup.main([])
+    cfg = (caseDir / 'internalSetup').read_text()
+    assert '[REF-gap]' in cfg and 'MOVES_WITH = none' in cfg
+
+    (caseDir / 'internalSetup').write_text(cfg.replace('MOVES_WITH = none', 'MOVES_WITH = disp'))
+    internalSetup.main([])
+
+    triGap = caseDir / 'constant' / 'triSurface' / 'REF-gap.stl'
+    assert triGap.is_file() and not triGap.is_symlink()
+    verts = geometryIO.readStlVertices(str(triGap))
+    #at 90 deg, sin(90)=1 -> shift is +0.008 m
+    assert np.allclose(verts[:, 2].min(), 0.014 + 0.008)
+    assert np.allclose(verts[:, 2].max(), 0.016 + 0.008)

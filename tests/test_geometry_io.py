@@ -84,3 +84,78 @@ class TestSurfaceBoundingBox:
         p.write_text("# nothing here\n")
         with pytest.raises(ValueError):
             geometryIO.surfaceBoundingBox(str(p))
+
+
+class TestTranslateSurface:
+    def test_stl_named_and_unnamed_and_gz(self, tmp_path):
+        stl = (
+            "solid\n"
+            " facet normal 0 0 1\n  outer loop\n"
+            "   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n"
+            "  endloop\n endfacet\nendsolid\n"
+            "solid box\n"
+            " facet normal 0 0 1\n  outer loop\n"
+            "   vertex 0 0 1\n   vertex 1 0 1\n   vertex 0 1 1\n"
+            "  endloop\n endfacet\nendsolid box\n"
+        )
+        src = tmp_path / "REF-unnamed.stl"
+        src.write_text(stl)
+        out = tmp_path / "out.stl"
+        geometryIO.translateSurface(str(src), str(out), (0.0, 0.0, 0.25))
+        verts = geometryIO.readStlVertices(str(out))
+        assert np.allclose(verts[:, :2], [[0, 0], [1, 0], [0, 1], [0, 0], [1, 0], [0, 1]])
+        assert np.allclose(verts[:, 2], [0.25, 0.25, 0.25, 1.25, 1.25, 1.25])
+        assert np.allclose(geometryIO.readStlVertices(str(src))[:, 2], [0, 0, 0, 1, 1, 1])
+
+        gzSrc = tmp_path / "REF-box.stl.gz"
+        with gzip.open(gzSrc, "wt") as handle:
+            handle.write(stl)
+        gzOut = tmp_path / "gzOut.stl"
+        geometryIO.translateSurface(str(gzSrc), str(gzOut), (1.0, -2.0, 0.5))
+        gzVerts = geometryIO.readStlVertices(str(gzOut))
+        assert np.allclose(gzVerts[0], [1.0, -2.0, 0.5])
+        assert np.allclose(gzVerts[3], [1.0, -2.0, 1.5])
+
+    def test_obj_shared_vertices_across_groups(self, tmp_path):
+        obj = (
+            "v 0 0 0\n"
+            "v 1 0 0\n"
+            "v 1 1 0\n"
+            "v 0 1 0\n"
+            "g a\nf 1 2 3\n"
+            "g b\nf 1 3 4\n"
+        )
+        src = tmp_path / "REF-shared.obj"
+        src.write_text(obj)
+        out = tmp_path / "out.obj"
+        geometryIO.translateSurface(str(src), str(out), (0.0, 0.0, -0.5))
+        verts = geometryIO.readObjVertices(str(out))
+        assert np.allclose(verts[:, 2], -0.5)
+        assert np.allclose(verts[:, :2], [[0, 0], [1, 0], [1, 1], [0, 1]])
+
+
+class TestDeformSurfaceZ:
+    def test_stl_and_obj_gz(self, tmp_path):
+        stl = (
+            "solid\n"
+            " facet normal 0 0 1\n  outer loop\n"
+            "   vertex 0.1 0.2 0\n   vertex 0.3 0.4 0.5\n   vertex 0.5 0.6 1\n"
+            "  endloop\n endfacet\nendsolid\n"
+        )
+        srcStl = tmp_path / "REF-deform.stl"
+        srcStl.write_text(stl)
+        outStl = tmp_path / "outStl.stl"
+        geometryIO.deformSurfaceZ(str(srcStl), str(outStl), lambda z: 0.2 * z)
+        vertsStl = geometryIO.readStlVertices(str(outStl))
+        assert np.allclose(vertsStl[:, :2], [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+        assert np.allclose(vertsStl[:, 2], [0.0, 0.6, 1.2])
+
+        obj = "v 1 2 0.2\nv 3 4 0.8\ng box\nf 1 2 1\n"
+        srcObj = tmp_path / "REF-deform.obj.gz"
+        with gzip.open(srcObj, "wt") as handle:
+            handle.write(obj)
+        outObj = tmp_path / "outObj.obj"
+        geometryIO.deformSurfaceZ(str(srcObj), str(outObj), lambda z: z + 0.1)
+        vertsObj = geometryIO.readObjVertices(str(outObj))
+        assert np.allclose(vertsObj[:, :2], [[1.0, 2.0], [3.0, 4.0]])
+        assert np.allclose(vertsObj[:, 2], [0.5, 1.7])

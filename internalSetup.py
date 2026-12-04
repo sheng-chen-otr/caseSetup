@@ -179,7 +179,7 @@ def main(argv=None):
     checkGeomPrefixes(geomDict)
     for prefix, template, header in (('WALL', 'defaultWall', 'WALL_SETUP'), ('MOVE', 'defaultMove', 'MOVE_SETUP'),
                                      ('FAN', 'defaultFan', 'FAN_SETUP'), ('POR', 'defaultPorous', 'POR_SETUP'),
-                                     ('SMP', 'defaultSmp', 'SMP_SETUP')):
+                                     ('SMP', 'defaultSmp', 'SMP_SETUP'), ('REF', 'defaultRef', 'REF_SETUP')):
         writeCaseSetupDict, flag = setupCore.checkAddonDefaults(
             geomDict, writeCaseSetupDict, templateLoc, prefix, template, header, keepExtra=True)
         updateFlag = updateFlag or flag

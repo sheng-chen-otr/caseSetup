@@ -253,6 +253,60 @@ def translateSurfacePIDs(path, outPath, shifts):
         handle.writelines(out)
 
 
+def translateSurface(path, outPath, shift):
+    """Write a plain-text copy of an OBJ / ASCII STL with all vertices translated by ``shift``."""
+    shift = np.asarray(shift, dtype=np.float64)
+    stl = _looks_like_stl(path)
+    with _open_text_maybe_gz(path, "rt") as handle:
+        lines = handle.readlines()
+    out = []
+    for line in lines:
+        if stl:
+            tokens = line.split()
+            if tokens and tokens[0].lower() == "vertex":
+                p = np.array([float(t) for t in tokens[1:4]]) + shift
+                indent = line[:len(line) - len(line.lstrip())]
+                line = "%svertex %.9g %.9g %.9g\n" % (indent, p[0], p[1], p[2])
+        elif line.startswith("v "):
+            p = np.array([float(t) for t in line.split()[1:4]]) + shift
+            line = "v %.9g %.9g %.9g\n" % (p[0], p[1], p[2])
+        out.append(line)
+    with open(outPath, "w") as handle:
+        handle.writelines(out)
+
+
+def deformSurfaceZ(path, outPath, dzFunc):
+    """Write a plain-text copy of an OBJ / ASCII STL with each vertex z shifted by ``dzFunc(z)``."""
+    stl = _looks_like_stl(path)
+    with _open_text_maybe_gz(path, "rt") as handle:
+        lines = handle.readlines()
+    vertIndices, coords, zVals = [], [], []
+    for idx, line in enumerate(lines):
+        if stl:
+            tokens = line.split()
+            if tokens and tokens[0].lower() == "vertex":
+                p = [float(t) for t in tokens[1:4]]
+                vertIndices.append(idx)
+                coords.append(p)
+                zVals.append(p[2])
+        elif line.startswith("v "):
+            p = [float(t) for t in line.split()[1:4]]
+            vertIndices.append(idx)
+            coords.append(p)
+            zVals.append(p[2])
+    if zVals:
+        dz = np.asarray(dzFunc(np.asarray(zVals, dtype=np.float64)), dtype=np.float64)
+        for idx, p, shiftZ in zip(vertIndices, coords, dz):
+            if stl:
+                line = lines[idx]
+                indent = line[:len(line) - len(line.lstrip())]
+                lines[idx] = "%svertex %.9g %.9g %.9g\n" % (indent, p[0], p[1], p[2] + shiftZ)
+            else:
+                lines[idx] = "v %.9g %.9g %.9g\n" % (p[0], p[1], p[2] + shiftZ)
+    with open(outPath, "w") as handle:
+        handle.writelines(lines)
+
+
 def surfaceBoundingBox(path):
     """Return the axis-aligned bounding box of a surface file.
 

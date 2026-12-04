@@ -92,9 +92,9 @@ meshQualityControls
     nSmoothScale 4;
     errorReduction 0.75;
     minVol               1e-13;   // Must be > 0 to block collapsed/inverted cells
-    minTetQuality        1e-15;   // CRITICAL: must be strictly > 0 to prevent pyramid errors
+    minTetQuality        1e-4;   // CRITICAL: must be strictly > 0 to prevent pyramid errors
     minArea              -1;
-    minTwist             0.02;    // Prevents severely warped/folded faces
+    minTwist             0.05;    // Prevents severely warped/folded faces
 
 }
 
