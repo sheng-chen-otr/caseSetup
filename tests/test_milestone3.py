@@ -422,3 +422,57 @@ def test_steady_loaded_first_syncs_plot_stack_x_mode(motec_window: MainWindow):
     assert len(motec_window.plot_stack.panes[0]._rendered) == 1
     assert len(motec_window.plot_stack.panes[0]._rendered[0].x_arr) == 100
 
+
+def test_mixed_mode_workspace_restore_preserves_active_tab(motec_window: MainWindow, tmp_path: Path):
+    # Create one cyclic and one steady case on disk
+    cyc_dir = tmp_path / "cyc_case"
+    (cyc_dir / "postProcessing" / "gasAvg" / "0").mkdir(parents=True)
+    (cyc_dir / "fullCaseSetupDict").write_text(
+        "[TITLES]\nCASENAME = cyc_case\n"
+        "[GLOBAL_CONTROL]\nFREQ = 10\nN_CYCLES = 1\n"
+        "[GLOBAL_SIM_CONTROL]\nSOLVER = rhoPimpleFoam\n"
+        "[SETUP_INFO]\nTOOL = internal\nFLOW = compressible\n",
+        encoding="utf-8",
+    )
+    (cyc_dir / "postProcessing" / "gasAvg" / "0" / "volFieldValue.dat").write_text(
+        "# Time\tvolAverage(p)\n0.0\t1e5\n0.05\t1.5e5\n0.1\t1e5\n",
+        encoding="utf-8",
+    )
+
+    stk_dir = tmp_path / "stk_case"
+    (stk_dir / "postProcessing" / "residuals" / "0").mkdir(parents=True)
+    (stk_dir / "fullCaseSetupDict").write_text(
+        "[TITLES]\nCASENAME = stk_case\n"
+        "[GLOBAL_CONTROL]\nN_ITER = 10\n"
+        "[GLOBAL_SIM_CONTROL]\nSOLVER = buoyantSimpleFoam\n"
+        "[SETUP_INFO]\nTOOL = internal\nFLOW = compressible\nSTEADY = yes\n",
+        encoding="utf-8",
+    )
+    (stk_dir / "postProcessing" / "residuals" / "0" / "solverInfo.dat").write_text(
+        "# Time\tp_rgh_solver\tp_rgh_initial\tp_rgh_final\tp_rgh_iters\tp_rgh_converged\n"
+        "1\tGAMG\t0.1\t1e-6\t5\tfalse\n"
+        "2\tGAMG\t0.01\t1e-6\t5\tfalse\n",
+        encoding="utf-8",
+    )
+
+    from src.io.base_loader import default_registry
+
+    motec_window.add_run(default_registry.load(cyc_dir))
+    motec_window.add_run(default_registry.load(stk_dir))
+    assert motec_window.worksheet_tabs.count() == 2
+
+    # Switch back to tab 0 (Cyclic) before saving
+    motec_window.worksheet_tabs.setCurrentIndex(0)
+    ws_path = tmp_path / "mixed_ws.json"
+    motec_window.save_workspace(ws_path)
+
+    reloaded = MainWindow()
+    try:
+        reloaded.load_workspace(ws_path, sync_load=True)
+        assert reloaded.worksheet_tabs.count() == 2
+        assert reloaded.worksheet_tabs.currentIndex() == 0
+        assert reloaded.workspace.active_worksheet_index == 0
+        assert reloaded.physics_stack.currentWidget() is reloaded.pv_widget
+    finally:
+        reloaded.close()
+

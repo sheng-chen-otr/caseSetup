@@ -395,3 +395,55 @@ def test_unit_switching_and_workspace_roundtrip(motec_window: MainWindow, tmp_pa
         assert reloaded.plot_stack.cursor_a_x == pytest.approx(90.0)
     finally:
         reloaded.close()
+
+
+def test_unverified_channel_flag_and_cross_dimension_source_override(motec_window: MainWindow):
+    t = np.array([0.0, 0.1, 0.2])
+    theta = np.array([0.0, 90.0, 180.0])
+    run = TelemetryRun(
+        run_id="r_unv",
+        name="UnverifiedCase",
+        source_path="/tmp/r_unv",
+        run_mode="cyclic",
+        channels={
+            "custom/sensor": ChannelSeries(
+                name="custom/sensor",
+                canonical_key="custom/sensor",
+                dimension="dimensionless",
+                source_unit="-",
+                display_unit="-",
+                time_s=t,
+                theta_deg=theta,
+                cycle_idx=np.ones(3, dtype=np.int64),
+                iteration=None,
+                values_si=np.array([1.5, 2.0, 2.5]),
+                unit_verified=False,
+                group="custom",
+            )
+        },
+    )
+    motec_window.add_run(run)
+
+    # Channel inspector flags unverified fallback unit
+    grp_item = motec_window.channel_tree.topLevelItem(0)
+    ch_item = grp_item.child(0)
+    assert "(unverified)" in ch_item.text(1)
+
+    # Assign to pane with an explicit dimensionless display override, then re-interpret as bar
+    motec_window.plot_stack.assign_channel(0, "custom/sensor")
+    motec_window.plot_stack.set_pane_display_unit(0, "custom/sensor", "-")
+    motec_window.set_channel_display_unit("custom/sensor", "-")
+
+    motec_window.override_source_unit("custom/sensor", "bar")
+
+    ch = motec_window.runs["r_unv"].channels["custom/sensor"]
+    assert ch.dimension == "pressure"
+    assert ch.source_unit == "bar"
+    assert ch.display_unit == "bar"
+    assert ch.unit_verified is True
+    assert ch.values_si == pytest.approx([1.5e5, 2.0e5, 2.5e5])
+    assert "custom/sensor" not in motec_window.plot_stack.panes[0].config.display_units
+
+    grp_item_after = motec_window.channel_tree.topLevelItem(0)
+    ch_item_after = grp_item_after.child(0)
+    assert ch_item_after.text(1) == "bar"

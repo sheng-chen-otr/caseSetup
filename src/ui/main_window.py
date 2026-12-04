@@ -44,7 +44,7 @@ from ..core.thermo_math import (
     evaluate_math_channel,
     steady_iteration_bounds,
 )
-from ..core.units import UNIT_PRESETS, compatible_units
+from ..core.units import UNIT_PRESETS, compatible_units, get_unit_def
 from ..core.workspace import (
     VALID_X_MODES,
     X_MODE_LABELS,
@@ -55,13 +55,25 @@ from ..core.workspace import (
     WorkspaceState,
 )
 from ..io.base_loader import default_registry
+from ..io.cache_manager import ParquetCacheManager
 from .cursor_table import CursorTableWidget, format_value
+from .doe_scatter import DOEScatterWidget
+from .drive_browser_dialog import DriveBrowserDialog
+from .export_utils import (
+    copy_image_to_clipboard,
+    export_aligned_csv,
+    export_plot_stack_png,
+    export_plot_stack_svg,
+    render_plot_stack_image,
+    render_pv_image,
+    render_steady_summary_image,
+)
 from .math_channel_dialog import MathChannelDialog
-from .plot_stack import PlotStackWidget
+from .plot_stack import PlotStackWidget, _FALLBACK_OVERRIDE_DIMENSIONS
 from .pv_widget import PVDiagramWidget
 from .setup_diff_widget import SetupDiffWidget
 from .steady_balance_widget import SteadyBalanceWidget
-from .theme import TEXT_SECONDARY, TRACE_COLORS, apply_motec_theme, configure_pyqtgraph
+from .theme import ACCENT_AMBER, TEXT_SECONDARY, TRACE_COLORS, apply_motec_theme, configure_pyqtgraph
 
 
 class CaseLoadSignals(QObject):
@@ -75,9 +87,14 @@ class CaseLoadSignals(QObject):
 class CaseLoadWorker(QRunnable):
     """Background `QRunnable` that loads a telemetry case off the GUI thread."""
 
-    def __init__(self, path: Union[str, Path]) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path],
+        cache_manager: Optional[ParquetCacheManager] = None,
+    ) -> None:
         super().__init__()
         self.path = str(path)
+        self.cache_manager = cache_manager
         self.signals = CaseLoadSignals()
         self._cancel_event = threading.Event()
 
@@ -86,12 +103,17 @@ class CaseLoadWorker(QRunnable):
         self._cancel_event.set()
 
     def run(self) -> None:
-        """Load the case via `default_registry` and emit `loaded` or `failed`."""
+        """Load the case via cache + `default_registry` and emit `loaded` or `failed`."""
         if self._cancel_event.is_set():
             return
         self.signals.progress.emit(f"Loading {Path(self.path).name}...")
         try:
-            run = default_registry.load(self.path)
+            if self.cache_manager is not None:
+                run, hit = self.cache_manager.load_or_parse(self.path)
+                if hit and not self._cancel_event.is_set():
+                    self.signals.progress.emit(f"Loaded {Path(self.path).name} (cached)")
+            else:
+                run = default_registry.load(self.path)
         except Exception as exc:  # pragma: no cover - defensive error path
             if not self._cancel_event.is_set():
                 self.signals.failed.emit(self.path, str(exc))
@@ -106,13 +128,19 @@ class MainWindow(QMainWindow):
     case_loaded = Signal(str)
     case_load_failed = Signal(str, str)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        cache_manager: Optional[ParquetCacheManager] = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("internalSetup Telemetry Analyzer")
         self.resize(1400, 880)
 
         self.workspace: WorkspaceState = WorkspaceState.default_workspace()
         self.runs: Dict[str, TelemetryRun] = {}
+        self.cache_manager: ParquetCacheManager = cache_manager or ParquetCacheManager()
         self._active_workers: List[CaseLoadWorker] = []
         self._pending_case_configs: Dict[str, CaseConfig] = {}
         self._syncing_pv_cursor: bool = False
@@ -130,6 +158,16 @@ class MainWindow(QMainWindow):
         open_act.triggered.connect(self._open_case_dialog)
         file_menu.addAction(open_act)
 
+        drive_act = QAction("Open from Google Drive…", self)
+        drive_act.triggered.connect(self._open_drive_dialog)
+        file_menu.addAction(drive_act)
+
+        doe_act = QAction("Scan DOE Job Folder…", self)
+        doe_act.triggered.connect(self._open_doe_scan_dialog)
+        file_menu.addAction(doe_act)
+
+        file_menu.addSeparator()
+
         save_ws_act = QAction("Save Workspace…", self)
         save_ws_act.triggered.connect(self._save_workspace_dialog)
         file_menu.addAction(save_ws_act)
@@ -137,6 +175,26 @@ class MainWindow(QMainWindow):
         load_ws_act = QAction("Load Workspace…", self)
         load_ws_act.triggered.connect(self._load_workspace_dialog)
         file_menu.addAction(load_ws_act)
+
+        file_menu.addSeparator()
+
+        exp_png_act = QAction("Export Plot PNG…", self)
+        exp_png_act.triggered.connect(self._export_plot_png_dialog)
+        file_menu.addAction(exp_png_act)
+
+        exp_svg_act = QAction("Export Plot SVG…", self)
+        exp_svg_act.triggered.connect(self._export_plot_svg_dialog)
+        file_menu.addAction(exp_svg_act)
+
+        exp_csv_act = QAction("Export Aligned CSV…", self)
+        exp_csv_act.triggered.connect(self._export_aligned_csv_dialog)
+        file_menu.addAction(exp_csv_act)
+
+        file_menu.addSeparator()
+
+        clear_cache_act = QAction("Clear Parquet Cache", self)
+        clear_cache_act.triggered.connect(self._clear_parquet_cache)
+        file_menu.addAction(clear_cache_act)
 
         # Toolbar
         toolbar = QToolBar("Main Toolbar", self)
@@ -146,6 +204,10 @@ class MainWindow(QMainWindow):
         self.open_btn = QPushButton("Open Case…", self)
         self.open_btn.clicked.connect(self._open_case_dialog)
         toolbar.addWidget(self.open_btn)
+
+        self.drive_btn = QPushButton("Drive…", self)
+        self.drive_btn.clicked.connect(self._open_drive_dialog)
+        toolbar.addWidget(self.drive_btn)
 
         self.save_ws_btn = QPushButton("Save Workspace", self)
         self.save_ws_btn.clicked.connect(self._save_workspace_dialog)
@@ -212,6 +274,34 @@ class MainWindow(QMainWindow):
             self._overlay_actions[ev_key] = act
         self.overlays_btn.setMenu(overlays_menu)
         toolbar.addWidget(self.overlays_btn)
+
+        toolbar.addSeparator()
+        self.copy_report_btn = QToolButton(self)
+        self.copy_report_btn.setText("Copy for Report")
+        self.copy_report_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        self.copy_report_btn.clicked.connect(self.copy_plot_stack_for_report)
+        report_menu = QMenu(self.copy_report_btn)
+        copy_stack_act = QAction("Copy Plot Stack (Light Theme)", report_menu)
+        copy_stack_act.triggered.connect(self.copy_plot_stack_for_report)
+        report_menu.addAction(copy_stack_act)
+        copy_pv_act = QAction("Copy P–V Diagram (Light Theme)", report_menu)
+        copy_pv_act.triggered.connect(self.copy_pv_for_report)
+        report_menu.addAction(copy_pv_act)
+        copy_steady_act = QAction("Copy Steady Summary (Light Theme)", report_menu)
+        copy_steady_act.triggered.connect(self.copy_steady_for_report)
+        report_menu.addAction(copy_steady_act)
+        report_menu.addSeparator()
+        save_png_act = QAction("Save Plot PNG…", report_menu)
+        save_png_act.triggered.connect(self._export_plot_png_dialog)
+        report_menu.addAction(save_png_act)
+        save_svg_act = QAction("Save Plot SVG…", report_menu)
+        save_svg_act.triggered.connect(self._export_plot_svg_dialog)
+        report_menu.addAction(save_svg_act)
+        save_csv_act = QAction("Export Aligned CSV…", report_menu)
+        save_csv_act.triggered.connect(self._export_aligned_csv_dialog)
+        report_menu.addAction(save_csv_act)
+        self.copy_report_btn.setMenu(report_menu)
+        toolbar.addWidget(self.copy_report_btn)
 
         # Center area: Worksheet TabBar + PlotStackWidget
         center_widget = QWidget(self)
@@ -313,8 +403,10 @@ class MainWindow(QMainWindow):
         self.physics_stack.addWidget(self.transient_notice)  # index 2: transient
 
         self.setup_diff_widget = SetupDiffWidget(self.right_tabs)
+        self.doe_widget = DOEScatterWidget(self.right_tabs)
         self.right_tabs.addTab(self.physics_stack, "Physics")
         self.right_tabs.addTab(self.setup_diff_widget, "Setup Diff")
+        self.right_tabs.addTab(self.doe_widget, "DOE Scatter")
         self.right_dock.setWidget(self.right_tabs)
         self.addDockWidget(Qt.RightDockWidgetArea, self.right_dock)
         self.resizeDocks([self.right_dock], [380], Qt.Horizontal)
@@ -341,6 +433,7 @@ class MainWindow(QMainWindow):
         self.pv_widget.theta_hovered.connect(self._on_pv_theta_hovered)
         self.pv_widget.theta_clicked.connect(self._on_pv_theta_clicked)
         self.steady_widget.window_size_requested.connect(self._on_steady_window_size_requested)
+        self.doe_widget.case_selected.connect(self.load_case_async)
 
     # ------------------------------------------------------------------
     # Case Loading (Background QThreadPool + Synchronous Add)
@@ -348,7 +441,7 @@ class MainWindow(QMainWindow):
 
     def load_case_async(self, path: Union[str, Path]) -> CaseLoadWorker:
         """Load a local/network case directory in `QThreadPool` without blocking UI."""
-        worker = CaseLoadWorker(path)
+        worker = CaseLoadWorker(path, cache_manager=self.cache_manager)
         self._active_workers.append(worker)
         worker.signals.progress.connect(self.statusBar().showMessage)
         worker.signals.loaded.connect(self._on_worker_loaded)
@@ -366,6 +459,7 @@ class MainWindow(QMainWindow):
                 visible=pending_cfg.visible,
                 source_unit_overrides=pending_cfg.source_unit_overrides,
                 display_unit_overrides=pending_cfg.display_unit_overrides,
+                allow_tab_switch=False,
             )
         else:
             self.add_run(run)
@@ -386,6 +480,7 @@ class MainWindow(QMainWindow):
         visible: bool = True,
         source_unit_overrides: Optional[Dict[str, str]] = None,
         display_unit_overrides: Optional[Dict[str, str]] = None,
+        allow_tab_switch: bool = True,
     ) -> CaseConfig:
         """Register an already-loaded `TelemetryRun` in the workspace and refresh UI."""
         if source_unit_overrides:
@@ -401,7 +496,10 @@ class MainWindow(QMainWindow):
             for ch_key, disp_unit in display_unit_overrides.items():
                 ch = run.get_channel(ch_key)
                 if ch is not None:
-                    ch.set_display_unit(disp_unit)
+                    try:
+                        ch.set_display_unit(disp_unit)
+                    except ValueError:
+                        pass
 
         self.runs[run.run_id] = run
 
@@ -431,7 +529,7 @@ class MainWindow(QMainWindow):
             self._evaluate_math_on_run(run, spec)
 
         # Mixed-mode protection: keep Cyclic, Steady, and Transient on separate worksheets
-        self._ensure_worksheet_for_mode(run)
+        self._ensure_worksheet_for_mode(run, allow_tab_switch=allow_tab_switch)
 
         self._rebuild_case_tree()
         self._rebuild_channel_tree()
@@ -445,7 +543,12 @@ class MainWindow(QMainWindow):
         except (KeyError, ValueError):
             pass
 
-    def _ensure_worksheet_for_mode(self, run: TelemetryRun) -> None:
+    def _ensure_worksheet_for_mode(
+        self,
+        run: TelemetryRun,
+        *,
+        allow_tab_switch: bool = True,
+    ) -> None:
         if not self.workspace.worksheets:
             return
         ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
@@ -471,7 +574,8 @@ class MainWindow(QMainWindow):
         # Find an existing worksheet matching `run.run_mode`
         for idx, cand in enumerate(self.workspace.worksheets):
             if cand.run_mode == run.run_mode:
-                self.worksheet_tabs.setCurrentIndex(idx)
+                if allow_tab_switch:
+                    self.worksheet_tabs.setCurrentIndex(idx)
                 return
 
         # Create a dedicated worksheet tab for this mode
@@ -480,15 +584,30 @@ class MainWindow(QMainWindow):
             "cyclic": "Cyclic",
             "transient": "Transient",
         }
-        new_idx = self.add_worksheet(mode_titles.get(run.run_mode, run.run_mode.title()))
-        new_ws = self.workspace.worksheets[new_idx]
-        new_ws.run_mode = run.run_mode
-        if run.run_mode == "steady":
-            new_ws.x_mode = "iteration"
-            self._init_steady_window_if_needed(new_ws, run)
-        elif run.run_mode == "transient":
-            new_ws.x_mode = "time"
-        self._load_active_worksheet()
+        title = mode_titles.get(run.run_mode, run.run_mode.title())
+        if allow_tab_switch:
+            new_idx = self.add_worksheet(title)
+            new_ws = self.workspace.worksheets[new_idx]
+            new_ws.run_mode = run.run_mode
+            if run.run_mode == "steady":
+                new_ws.x_mode = "iteration"
+                self._init_steady_window_if_needed(new_ws, run)
+            elif run.run_mode == "transient":
+                new_ws.x_mode = "time"
+            self._load_active_worksheet()
+        else:
+            new_ws = WorksheetConfig(
+                name=title,
+                x_mode="iteration" if run.run_mode == "steady" else ("time" if run.run_mode == "transient" else "crank_angle"),
+                panes=[PlotPaneConfig(), PlotPaneConfig(), PlotPaneConfig()],
+                run_mode=run.run_mode,
+            )
+            if run.run_mode == "steady":
+                self._init_steady_window_if_needed(new_ws, run)
+            self.workspace.worksheets.append(new_ws)
+            self.worksheet_tabs.blockSignals(True)
+            self.worksheet_tabs.addTab(new_ws.name)
+            self.worksheet_tabs.blockSignals(False)
 
     def _init_steady_window_if_needed(self, ws: WorksheetConfig, run: TelemetryRun) -> None:
         if ws.convergence_window is not None:
@@ -551,8 +670,15 @@ class MainWindow(QMainWindow):
                 if filter_text and filter_text not in ch_name.lower() and filter_text not in grp.lower():
                     continue
                 ch = grouped[grp][ch_name]
-                child = QTreeWidgetItem(parent_item, [ch_name, ch.display_unit])
+                unit_label = ch.display_unit if ch.unit_verified else f"{ch.display_unit} (unverified)"
+                child = QTreeWidgetItem(parent_item, [ch_name, unit_label])
                 child.setData(0, Qt.UserRole, ch_name)
+                if not ch.unit_verified:
+                    child.setForeground(1, QColor(ACCENT_AMBER))
+                    child.setToolTip(
+                        1,
+                        "Unit inferred via fallback (unverified). Right-click to override Source Unit.",
+                    )
                 has_match = True
             if has_match:
                 self.channel_tree.addTopLevelItem(parent_item)
@@ -617,12 +743,18 @@ class MainWindow(QMainWindow):
             disp_menu.addAction(act)
 
         src_menu = menu.addMenu("Source Unit Override")
-        for unit_sym in compatible_units(sample_ch.dimension):
-            act = QAction(unit_sym, src_menu)
-            act.triggered.connect(
-                lambda _=False, k=ch_key, u=unit_sym: self.override_source_unit(k, u)
-            )
-            src_menu.addAction(act)
+        dims: List[str] = [sample_ch.dimension]
+        for extra_dim in _FALLBACK_OVERRIDE_DIMENSIONS:
+            if extra_dim not in dims:
+                dims.append(extra_dim)
+        for dim in dims:
+            sub = src_menu.addMenu(dim)
+            for unit_sym in compatible_units(dim):
+                act = QAction(unit_sym, sub)
+                act.triggered.connect(
+                    lambda _=False, k=ch_key, u=unit_sym: self.override_source_unit(k, u)
+                )
+                sub.addAction(act)
 
         menu.exec(self.channel_tree.mapToGlobal(pos))
 
@@ -671,12 +803,33 @@ class MainWindow(QMainWindow):
 
     def override_source_unit(self, channel_key: str, new_source_unit: str) -> None:
         """Non-destructively re-interpret `channel_key` source unit across loaded runs."""
+        new_dim: Optional[str] = None
         for run in self.runs.values():
             ch = run.get_channel(channel_key)
             if ch is not None:
                 ch.override_source_unit(new_source_unit)
+                new_dim = ch.dimension
         for cfg in self.workspace.cases:
             cfg.source_unit_overrides[channel_key] = new_source_unit
+            if new_dim is not None and channel_key in cfg.display_unit_overrides:
+                try:
+                    get_unit_def(cfg.display_unit_overrides[channel_key], dimension=new_dim)
+                except ValueError:
+                    cfg.display_unit_overrides.pop(channel_key, None)
+        if new_dim is not None:
+            for pane in self.plot_stack.panes:
+                if channel_key in pane.config.display_units:
+                    try:
+                        get_unit_def(pane.config.display_units[channel_key], dimension=new_dim)
+                    except ValueError:
+                        pane.config.display_units.pop(channel_key, None)
+            for ws in self.workspace.worksheets:
+                for pane_cfg in ws.panes:
+                    if channel_key in pane_cfg.display_units:
+                        try:
+                            get_unit_def(pane_cfg.display_units[channel_key], dimension=new_dim)
+                        except ValueError:
+                            pane_cfg.display_units.pop(channel_key, None)
         self._rebuild_channel_tree()
         self._refresh_plot_data()
 
@@ -991,6 +1144,7 @@ class MainWindow(QMainWindow):
                     visible=cfg.visible,
                     source_unit_overrides=cfg.source_unit_overrides,
                     display_unit_overrides=cfg.display_unit_overrides,
+                    allow_tab_switch=False,
                 )
             else:
                 self._pending_case_configs[cfg.source_path] = cfg
@@ -1024,6 +1178,90 @@ class MainWindow(QMainWindow):
                 self.load_workspace(path)
             except Exception as exc:  # pragma: no cover
                 QMessageBox.warning(self, "Workspace Load Error", str(exc))
+
+    def _open_drive_dialog(self) -> None:
+        dlg = DriveBrowserDialog(parent=self)
+        dlg.case_synced.connect(self.load_case_async)
+        dlg.exec()
+
+    def _open_doe_scan_dialog(self) -> None:
+        self.right_tabs.setCurrentWidget(self.doe_widget)
+        folder = QFileDialog.getExistingDirectory(self, "Select Job Directory for DOE Scan")
+        if folder:
+            self.doe_widget.scan_job_async(folder)
+
+    def copy_plot_stack_for_report(self) -> bool:
+        """Render active plot stack in white-background light theme and copy to clipboard."""
+        img = render_plot_stack_image(self.plot_stack)
+        ok = copy_image_to_clipboard(img)
+        self.statusBar().showMessage(
+            "Copied light-theme plot stack to clipboard." if ok else "Clipboard unavailable."
+        )
+        return ok
+
+    def copy_pv_for_report(self) -> bool:
+        """Render P–V diagram in white-background light theme and copy to clipboard."""
+        img = render_pv_image(self.pv_widget)
+        ok = copy_image_to_clipboard(img)
+        self.statusBar().showMessage(
+            "Copied light-theme P–V diagram to clipboard." if ok else "Clipboard unavailable."
+        )
+        return ok
+
+    def copy_steady_for_report(self) -> bool:
+        """Render steady-state balance summary in light theme and copy to clipboard."""
+        img = render_steady_summary_image(self.steady_widget)
+        ok = copy_image_to_clipboard(img)
+        self.statusBar().showMessage(
+            "Copied light-theme steady summary to clipboard." if ok else "Clipboard unavailable."
+        )
+        return ok
+
+    def _export_plot_png_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Plot PNG", "", "PNG Image (*.png)")
+        if path:
+            out = export_plot_stack_png(self.plot_stack, path)
+            self.statusBar().showMessage(f"Exported PNG: {out.name}")
+
+    def _export_plot_svg_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Plot SVG", "", "SVG Vector (*.svg)")
+        if path:
+            out = export_plot_stack_svg(self.plot_stack, path)
+            self.statusBar().showMessage(f"Exported SVG: {out.name}")
+
+    def _export_aligned_csv_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Aligned CSV", "", "CSV (*.csv)")
+        if not path:
+            return
+        ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        channel_keys: List[str] = []
+        display_units: Dict[str, str] = {}
+        for pane in self.plot_stack.panes:
+            for ch_key in pane.config.channels:
+                if ch_key not in channel_keys:
+                    channel_keys.append(ch_key)
+                if ch_key in pane.config.display_units:
+                    display_units[ch_key] = pane.config.display_units[ch_key]
+        if not channel_keys:
+            for run in self.runs.values():
+                for ch_key in run.channels:
+                    if ch_key not in channel_keys:
+                        channel_keys.append(ch_key)
+        mode_runs, mode_cases = self._active_mode_data()
+        out = export_aligned_csv(
+            path,
+            mode_runs,
+            mode_cases,
+            channel_keys,
+            x_mode=ws.x_mode,
+            cycle_filter=ws.cycle_filter,
+            display_units=display_units,
+        )
+        self.statusBar().showMessage(f"Exported aligned CSV: {out.name}")
+
+    def _clear_parquet_cache(self) -> None:
+        removed = self.cache_manager.clear()
+        self.statusBar().showMessage(f"Cleared {removed} cached case(s).")
 
     # ------------------------------------------------------------------
     # MoTeC Keyboard Navigation & Shutdown
@@ -1081,6 +1319,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().waitForDone(5000)
         self.plot_stack.close_cleanup()
         self.pv_widget.close_cleanup()
+        self.doe_widget.close_cleanup()
         super().closeEvent(event)
 
 
