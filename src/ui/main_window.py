@@ -176,6 +176,55 @@ class _LiveTailPollWorker(QRunnable):
             self.signals.polled.emit(self.session_id, run, poll_result)
 
 
+class _DetachedWorksheetWindow(QMainWindow):
+    """Independent top-level window hosting a popped-out worksheet (plots or media)."""
+
+    def __init__(
+        self,
+        ws: WorksheetConfig,
+        content: QWidget,
+        on_redock,
+        *,
+        plot_stack: Optional[PlotStackWidget] = None,
+    ) -> None:
+        super().__init__(None)
+        self.ws = ws
+        self.content = content
+        self.plot_stack = plot_stack
+        self._on_redock = on_redock
+        self._redocked = False
+        self._shutting_down = False
+
+        self.setWindowTitle(f"{ws.name} — internalSetup Telemetry Analyzer")
+        self.resize(1100, 720)
+
+        toolbar = QToolBar("Worksheet", self)
+        toolbar.setMovable(False)
+        dock_btn = QPushButton("Dock Back to Main Window", self)
+        dock_btn.clicked.connect(self.close)
+        toolbar.addWidget(dock_btn)
+        if plot_stack is not None:
+            fit_btn = QPushButton("Fit View", self)
+            fit_btn.clicked.connect(plot_stack.fit_all)
+            toolbar.addWidget(fit_btn)
+        self.addToolBar(toolbar)
+
+        self.setCentralWidget(content)
+        content.show()
+
+    def force_close_without_redock(self) -> None:
+        self._shutting_down = True
+        if self.plot_stack is not None:
+            self.plot_stack.close_cleanup()
+        self.close()
+
+    def closeEvent(self, event) -> None:
+        if not self._shutting_down and not self._redocked:
+            self._redocked = True
+            self._on_redock(self)
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     """MoTeC i2 Pro CFD telemetry analysis main window."""
 
@@ -199,6 +248,8 @@ class MainWindow(QMainWindow):
         self._pending_case_configs: Dict[str, CaseConfig] = {}
         self._syncing_pv_cursor: bool = False
         self._syncing_media_cursor: bool = False
+        self._syncing_detached_cursor: bool = False
+        self._detached_windows: List[_DetachedWorksheetWindow] = []
         self._overlay_actions: Dict[str, QAction] = {}
         self._tail_sessions: Dict[str, IncrementalTailSession] = {}
         self._tail_timers: Dict[str, QTimer] = {}
@@ -414,6 +465,10 @@ class MainWindow(QMainWindow):
         tab_row.addWidget(self.worksheet_tabs)
         tab_row.addWidget(self.add_tab_btn)
         tab_row.addStretch(1)
+        self.pop_out_tab_btn = QPushButton("Pop Out", self)
+        self.pop_out_tab_btn.setToolTip("Pop the active worksheet out into its own floating window")
+        self.pop_out_tab_btn.clicked.connect(lambda: self.pop_out_worksheet())
+        tab_row.addWidget(self.pop_out_tab_btn)
         self.fit_view_btn = QPushButton("Fit View", self)
         self.fit_view_btn.setToolTip("Auto-range all plot panes to fit all data in frame")
         self.fit_view_btn.clicked.connect(lambda: self.plot_stack.fit_all())
@@ -1246,11 +1301,129 @@ class MainWindow(QMainWindow):
         rename_act = QAction("Rename Worksheet…", menu)
         rename_act.triggered.connect(lambda _=False, i=idx: self.rename_worksheet(i))
         menu.addAction(rename_act)
+        pop_act = QAction("Pop Out to Window", menu)
+        pop_act.triggered.connect(lambda _=False, i=idx: self.pop_out_worksheet(i))
+        menu.addAction(pop_act)
         if len(self.workspace.worksheets) > 1:
             close_act = QAction("Close Worksheet", menu)
             close_act.triggered.connect(lambda _=False, i=idx: self.close_worksheet(i))
             menu.addAction(close_act)
         menu.exec(self.worksheet_tabs.mapToGlobal(pos))
+
+    def _mode_data_for_ws(
+        self, ws: WorksheetConfig
+    ) -> tuple[Dict[str, TelemetryRun], List[CaseConfig]]:
+        if ws.run_mode is None:
+            return dict(self.runs), list(self.workspace.cases)
+        cases = [
+            c for c in self.workspace.cases
+            if (r := self.runs.get(c.run_id)) is not None and r.run_mode == ws.run_mode
+        ]
+        runs = {c.run_id: self.runs[c.run_id] for c in cases if c.run_id in self.runs}
+        return runs, cases
+
+    def pop_out_worksheet(self, idx: Optional[int] = None) -> Optional[_DetachedWorksheetWindow]:
+        """Detach the worksheet at `idx` (or active tab) into its own top-level window."""
+        if idx is None:
+            idx = self.workspace.active_worksheet_index
+        if idx < 0 or idx >= len(self.workspace.worksheets):
+            return None
+
+        self._save_active_worksheet_state()
+
+        # Ensure the main window keeps at least one docked worksheet tab.
+        if len(self.workspace.worksheets) <= 1:
+            blank = WorksheetConfig(
+                name=f"Worksheet {len(self.workspace.worksheets) + 1}",
+                panes=[PlotPaneConfig(), PlotPaneConfig(), PlotPaneConfig()],
+            )
+            self.workspace.worksheets.append(blank)
+            self.worksheet_tabs.blockSignals(True)
+            self.worksheet_tabs.addTab(blank.name)
+            self.worksheet_tabs.blockSignals(False)
+
+        active_idx = self.workspace.active_worksheet_index
+        ws = self.workspace.worksheets.pop(idx)
+        if idx < active_idx:
+            new_active = active_idx - 1
+        elif idx == active_idx:
+            new_active = min(idx, len(self.workspace.worksheets) - 1)
+        else:
+            new_active = active_idx
+
+        self.workspace.active_worksheet_index = new_active
+        self.worksheet_tabs.blockSignals(True)
+        self.worksheet_tabs.removeTab(idx)
+        self.worksheet_tabs.setCurrentIndex(new_active)
+        self.worksheet_tabs.blockSignals(False)
+
+        if ws.view_type == "media":
+            self.central_stack.removeWidget(self.media_scrubber)
+            win = _DetachedWorksheetWindow(ws, self.media_scrubber, self._redock_worksheet)
+        else:
+            stack = PlotStackWidget(initial_panes=max(2, len(ws.panes)), parent=None)
+            stack.set_all_overlay_visibility(self.workspace.overlay_visibility)
+            mode_runs, mode_cases = self._mode_data_for_ws(ws)
+            stack.set_data(mode_runs, mode_cases, self.workspace.baseline_run_id)
+            stack.load_worksheet(ws)
+            stack.cursor_a_changed.connect(
+                lambda x, src=stack: self._on_detached_cursor_a(src, x)
+            )
+            stack.cursor_b_changed.connect(
+                lambda x, src=stack: self._on_detached_cursor_b(src, x)
+            )
+            win = _DetachedWorksheetWindow(ws, stack, self._redock_worksheet, plot_stack=stack)
+
+        self._detached_windows.append(win)
+        self._load_active_worksheet()
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def _redock_worksheet(self, win: _DetachedWorksheetWindow) -> None:
+        """Re-attach a closed floating worksheet window back into the main tab bar."""
+        if win in self._detached_windows:
+            self._detached_windows.remove(win)
+        ws = win.ws
+        if ws.view_type == "media":
+            win.takeCentralWidget()
+            self.central_stack.addWidget(self.media_scrubber)
+        elif win.plot_stack is not None:
+            ws.panes = win.plot_stack.export_pane_configs()
+            ws.annotations = win.plot_stack.export_annotations()
+            ws.cursor_a_x = win.plot_stack.cursor_a_x
+            ws.cursor_b_x = win.plot_stack.cursor_b_x
+            win.plot_stack.close_cleanup()
+
+        self._save_active_worksheet_state()
+        self.workspace.worksheets.append(ws)
+        new_idx = self.worksheet_tabs.addTab(ws.name)
+        self.worksheet_tabs.setCurrentIndex(new_idx)
+
+    def _on_detached_cursor_a(self, source: PlotStackWidget, x: Optional[float]) -> None:
+        if self._syncing_detached_cursor:
+            return
+        self._syncing_detached_cursor = True
+        try:
+            self.plot_stack.set_cursor_a(x)
+            for win in self._detached_windows:
+                if win.plot_stack is not None and win.plot_stack is not source:
+                    win.plot_stack.set_cursor_a(x)
+        finally:
+            self._syncing_detached_cursor = False
+
+    def _on_detached_cursor_b(self, source: PlotStackWidget, x: Optional[float]) -> None:
+        if self._syncing_detached_cursor:
+            return
+        self._syncing_detached_cursor = True
+        try:
+            self.plot_stack.set_cursor_b(x)
+            for win in self._detached_windows:
+                if win.plot_stack is not None and win.plot_stack is not source:
+                    win.plot_stack.set_cursor_b(x)
+        finally:
+            self._syncing_detached_cursor = False
 
     def close_worksheet(self, idx: int) -> None:
         """Close the worksheet tab at `idx`, keeping at least one worksheet."""
@@ -1363,12 +1536,25 @@ class MainWindow(QMainWindow):
     def _refresh_plot_data(self) -> None:
         mode_runs, mode_cases = self._active_mode_data()
         self.plot_stack.set_data(mode_runs, mode_cases, self.workspace.baseline_run_id)
+        for win in self._detached_windows:
+            if win.plot_stack is not None:
+                d_runs, d_cases = self._mode_data_for_ws(win.ws)
+                win.plot_stack.set_data(d_runs, d_cases, self.workspace.baseline_run_id)
         self._sync_mode_ui()
         self._refresh_physics_and_diff()
         self._refresh_cursor_table()
 
     def _on_cursors_updated(self, _x: object) -> None:
         ws = self.workspace.worksheets[self.workspace.active_worksheet_index]
+        if not self._syncing_detached_cursor:
+            self._syncing_detached_cursor = True
+            try:
+                for win in self._detached_windows:
+                    if win.plot_stack is not None:
+                        win.plot_stack.set_cursor_a(self.plot_stack.cursor_a_x)
+                        win.plot_stack.set_cursor_b(self.plot_stack.cursor_b_x)
+            finally:
+                self._syncing_detached_cursor = False
         if ws.run_mode in ("cyclic", None) and not self._syncing_pv_cursor:
             self.pv_widget.set_cursor_x(self.plot_stack.cursor_a_x, ws.x_mode)
         if self.media_scrubber.has_frames() and not self._syncing_media_cursor:
@@ -1549,7 +1735,13 @@ class MainWindow(QMainWindow):
             self.doe_widget.scan_job_async(folder)
 
     def open_media_worksheet(self) -> int:
-        """Switch to an existing Media Scrubber worksheet or create one."""
+        """Switch to an existing Media Scrubber worksheet (or raise if popped out), or create one."""
+        for win in self._detached_windows:
+            if win.ws.view_type == "media":
+                win.show()
+                win.raise_()
+                win.activateWindow()
+                return -1
         for idx, ws in enumerate(self.workspace.worksheets):
             if ws.view_type == "media":
                 self.worksheet_tabs.setCurrentIndex(idx)
@@ -1823,6 +2015,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Cancel pending workers and wait for thread pool before closing."""
+        for win in list(self._detached_windows):
+            win.force_close_without_redock()
+        self._detached_windows.clear()
         self.stop_live_tail()
         self.media_scrubber.close_cleanup()
         for worker in self._active_workers:
