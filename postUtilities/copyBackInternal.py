@@ -32,9 +32,13 @@ import os
 import re
 import sys
 import glob
+import time
+import random
 import hashlib
 import argparse
+import threading
 import configparser
+import concurrent.futures
 
 #settings folder: CASESETUP_CONFIG (set by postScript from POST_CONFIG, e.g. a folder on a disk the compute nodes
 #share), else ~/.config/caseSetup
@@ -42,6 +46,10 @@ CONFIG_DIR = os.getenv('CASESETUP_CONFIG') or os.path.join('~', '.config', 'case
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'drive.ini')
 DEFAULT_CREDENTIALS = os.path.join(CONFIG_DIR, 'internal_cfd_credentials.json')
 FOLDER_TYPE = 'application/vnd.google-apps.folder'
+DEFAULT_WORKERS = 4
+MAX_RETRIES = 6
+RETRY_BASE_DELAY = 1.0
+RETRY_MAX_DELAY = 60.0
 
 #files of a case to copy back, relative to the case directory
 CASE_FILES = ['log.*', '*.out', 'internalSetup', 'fullCaseSetupDict', 'pvPostInternalSetup', 'summary.csv',
@@ -62,6 +70,8 @@ def parseArgs(argv=None):
     parser.add_argument('--config', default=None, help='settings file (default: ~/.config/caseSetup/drive.ini)')
     parser.add_argument('--noImages', action='store_true', help='skip the png images (videos, plots and data still go)')
     parser.add_argument('--dryRun', action='store_true', help='show what would be uploaded, change nothing')
+    parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
+                        help='parallel upload threads (default: %d; use 1 for sequential)' % (DEFAULT_WORKERS))
     return parser.parse_args(argv)
 
 
@@ -133,6 +143,40 @@ def planUploads(local, remote):
 
 #----- Drive
 
+def _isRetryableError(error):
+    #retry Drive rate limits (429 / 403 rateLimitExceeded), 5xx backend errors, and transient network errors
+    status = getattr(getattr(error, 'resp', None), 'status', None)
+    if status is not None:
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            status = None
+    if status in (429, 500, 502, 503, 504):
+        return True
+    if status == 403:
+        text = str(error)
+        if 'storageQuotaExceeded' in text or 'do not have storage quota' in text:
+            return False
+        return any(reason in text for reason in (
+            'rateLimitExceeded', 'userRateLimitExceeded', 'sharingRateLimitExceeded', 'quotaExceeded'))
+    if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if getattr(error.__class__, '__module__', '').startswith('httplib2'):
+        return True
+    return False
+
+
+def _executeWithRetry(fn, maxRetries=MAX_RETRIES, baseDelay=RETRY_BASE_DELAY):
+    for attempt in range(maxRetries + 1):
+        try:
+            return fn()
+        except Exception as error:
+            if attempt >= maxRetries or not _isRetryableError(error):
+                raise
+            delay = min(RETRY_MAX_DELAY, baseDelay * (2 ** attempt)) + random.uniform(0.0, 0.5 * baseDelay)
+            time.sleep(delay)
+
+
 class Drive:
     #folders and files under one Drive folder, listings cached per folder
     def __init__(self, settings):
@@ -144,12 +188,36 @@ class Drive:
         if not os.path.isfile(settings['credentials']):
             sys.exit('ERROR! Credentials file %s not found: set credentials in %s or INTERNAL_DRIVE_CREDENTIALS'
                      % (settings['credentials'], settings['configPath']))
+        self._credentialsPath = settings['credentials']
+        self._local = threading.local()
+        self._serviceFactory = self._makeService
         creds = service_account.Credentials.from_service_account_file(
-            settings['credentials'], scopes=['https://www.googleapis.com/auth/drive'])
+            self._credentialsPath, scopes=['https://www.googleapis.com/auth/drive'])
         self.email = creds.service_account_email
         self.service = build('drive', 'v3', credentials=creds, cache_discovery=False)
+        self._local.service = self.service
         self.root = settings['folderID']
         self.listings = {}
+
+    def _makeService(self):
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+        creds = service_account.Credentials.from_service_account_file(
+            self._credentialsPath, scopes=['https://www.googleapis.com/auth/drive'])
+        return build('drive', 'v3', credentials=creds, cache_discovery=False)
+
+    def _getService(self):
+        factory = getattr(self, '_serviceFactory', None)
+        if factory is None:
+            return self.service
+        local = getattr(self, '_local', None)
+        if local is None:
+            local = self._local = threading.local()
+        service = getattr(local, 'service', None)
+        if service is None:
+            service = factory()
+            local.service = service
+        return service
 
     def listFolder(self, folderId):
         #{name: {id, md5Checksum, mimeType}} of a folder, all pages
@@ -157,10 +225,10 @@ class Drive:
             return self.listings[folderId]
         items, token = {}, None
         while True:
-            result = self.service.files().list(
+            result = _executeWithRetry(lambda t=token: self._getService().files().list(
                 q="'%s' in parents and trashed = false" % (folderId),
-                fields='nextPageToken, files(id, name, md5Checksum, mimeType)', pageSize=1000, pageToken=token,
-                includeItemsFromAllDrives=True, supportsAllDrives=True).execute()
+                fields='nextPageToken, files(id, name, md5Checksum, mimeType)', pageSize=1000, pageToken=t,
+                includeItemsFromAllDrives=True, supportsAllDrives=True).execute())
             for item in result.get('files', []):
                 items[item['name']] = item
             token = result.get('nextPageToken')
@@ -176,8 +244,9 @@ class Drive:
             return item['id']
         if not create:
             return None
-        made = self.service.files().create(body={'name': name, 'mimeType': FOLDER_TYPE, 'parents': [parentId]},
-                                           fields='id', supportsAllDrives=True).execute()
+        made = _executeWithRetry(lambda: self._getService().files().create(
+            body={'name': name, 'mimeType': FOLDER_TYPE, 'parents': [parentId]},
+            fields='id', supportsAllDrives=True).execute())
         self.listings[parentId][name] = {'id': made['id'], 'mimeType': FOLDER_TYPE}
         self.listings[made['id']] = {}
         return made['id']
@@ -203,21 +272,80 @@ class Drive:
                 remote[relpath] = item.get('md5Checksum')
         return remote
 
-    def upload(self, baseId, relpath, path):
+    def _uploadOne(self, folderId, name, path, existingId=None):
         from googleapiclient.http import MediaFileUpload
+        resumable = os.path.getsize(path) > (5 << 20)
+        def _do():
+            service = self._getService()
+            media = MediaFileUpload(path, resumable=resumable)
+            if existingId is not None:
+                service.files().update(fileId=existingId, media_body=media, supportsAllDrives=True).execute()
+                return existingId
+            made = service.files().create(body={'name': name, 'parents': [folderId]}, media_body=media,
+                                          fields='id', supportsAllDrives=True).execute()
+            return made['id']
+        return _executeWithRetry(_do)
+
+    def upload(self, baseId, relpath, path):
         relDir, name = os.path.split(relpath)
         folderId = self.folderOf(baseId, relDir)
-        media = MediaFileUpload(path, resumable=os.path.getsize(path) > (5 << 20))
         existing = self.listFolder(folderId).get(name)
-        if existing and existing['mimeType'] != FOLDER_TYPE:
-            self.service.files().update(fileId=existing['id'], media_body=media, supportsAllDrives=True).execute()
-        else:
-            made = self.service.files().create(body={'name': name, 'parents': [folderId]}, media_body=media,
-                                               fields='id', supportsAllDrives=True).execute()
-            self.listings[folderId][name] = {'id': made['id'], 'mimeType': 'file'}
+        existingId = existing['id'] if (existing and existing['mimeType'] != FOLDER_TYPE) else None
+        fileId = self._uploadOne(folderId, name, path, existingId=existingId)
+        if existingId is None:
+            self.listings[folderId][name] = {'id': fileId, 'mimeType': 'file'}
+
+    def uploadBatch(self, baseId, items, workers=DEFAULT_WORKERS, onProgress=None):
+        #items: [(relpath, localPath)]. Pre-create folders sequentially to avoid duplicate Drive folders,
+        #then upload files concurrently using per-thread Drive services with rate-limit retry/backoff.
+        if not items:
+            return 0
+        workers = max(1, int(workers))
+        dirIds = {}
+        for relDir in sorted(set(os.path.dirname(relpath) for relpath, _ in items)):
+            folderId = self.folderOf(baseId, relDir, create=True)
+            self.listFolder(folderId)
+            dirIds[relDir] = folderId
+        tasks = []
+        for relpath, path in items:
+            relDir, name = os.path.split(relpath)
+            folderId = dirIds[relDir]
+            existing = self.listings[folderId].get(name)
+            existingId = existing['id'] if (existing and existing['mimeType'] != FOLDER_TYPE) else None
+            tasks.append((folderId, name, path, existingId))
+        total = len(tasks)
+        usePool = workers > 1 and total > 1 and getattr(self, '_serviceFactory', None) is not None
+        if not usePool:
+            for done, (folderId, name, path, existingId) in enumerate(tasks, start=1):
+                fileId = self._uploadOne(folderId, name, path, existingId=existingId)
+                if existingId is None:
+                    self.listings[folderId][name] = {'id': fileId, 'mimeType': 'file'}
+                if onProgress:
+                    onProgress(done, total)
+            return total
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
+            futureMap = {
+                pool.submit(self._uploadOne, folderId, name, path, existingId): (folderId, name, existingId)
+                for folderId, name, path, existingId in tasks
+            }
+            try:
+                for future in concurrent.futures.as_completed(futureMap):
+                    folderId, name, existingId = futureMap[future]
+                    fileId = future.result()
+                    if existingId is None:
+                        self.listings[folderId][name] = {'id': fileId, 'mimeType': 'file'}
+                    done += 1
+                    if onProgress:
+                        onProgress(done, total)
+            except BaseException:
+                for f in futureMap:
+                    f.cancel()
+                raise
+        return total
 
 
-def copyCase(drive, caseDir, images=True, dryRun=False):
+def copyCase(drive, caseDir, images=True, dryRun=False, workers=DEFAULT_WORKERS):
     caseDir = os.path.abspath(caseDir)
     job, case = jobAndCase(caseDir)
     relCase = '/'.join(p for p in [job, case] if p)
@@ -237,11 +365,11 @@ def copyCase(drive, caseDir, images=True, dryRun=False):
             print('\t\t%s %s' % ('new    ' if relpath in new else 'changed', relpath))
         return 0
     baseId = drive.folderOf(drive.root, relCase)
-    for k, relpath in enumerate(new + changed, start=1):
-        drive.upload(baseId, relpath, os.path.join(caseDir, relpath))
-        if k % 50 == 0 or k == len(new) + len(changed):
-            print('\t\t%d/%d uploaded' % (k, len(new) + len(changed)))
-    return len(new) + len(changed)
+    toUpload = [(relpath, os.path.join(caseDir, relpath)) for relpath in new + changed]
+    def _progress(done, total):
+        if done % 50 == 0 or done == total:
+            print('\t\t%d/%d uploaded' % (done, total))
+    return drive.uploadBatch(baseId, toUpload, workers=workers, onProgress=_progress)
 
 
 def main(argv=None):
@@ -256,7 +384,7 @@ def main(argv=None):
     try:
         drive.listFolder(drive.root)
         for case in args.cases:
-            copyCase(drive, case, images=not args.noImages, dryRun=args.dryRun)
+            copyCase(drive, case, images=not args.noImages, dryRun=args.dryRun, workers=args.workers)
     except HttpError as error:
         text = str(error)
         if 'storageQuotaExceeded' in text or 'do not have storage quota' in text:

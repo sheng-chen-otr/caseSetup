@@ -1117,10 +1117,10 @@ def apply_motion_file_to_run(run: TelemetryRun, motion_file: Optional[str]) -> N
     ref_ch = run.channels.get("crank/theta")
     if ref_ch is None:
         for ch in run.channels.values():
-            if ch.time_s is not None and (ch.theta_deg is not None or run.run_mode == "transient"):
+            if ch.time_s is not None or ch.theta_deg is not None:
                 ref_ch = ch
                 break
-    if ref_ch is None or ref_ch.time_s is None:
+    if ref_ch is None or (ref_ch.time_s is None and ref_ch.theta_deg is None):
         return
 
     raw_t = ref_ch.time_s
@@ -1149,7 +1149,7 @@ def apply_motion_file_to_run(run: TelemetryRun, motion_file: Optional[str]) -> N
             m_x, m_y = m_x[order], m_y[order]
             query_th = np.mod(raw_th, 360.0) if np.max(m_x) <= 360.0 + 1e-6 else raw_th
             return np.interp(query_th, m_x, m_y)
-        if "time" in rows[0]:
+        if "time" in rows[0] and raw_t is not None:
             m_x = np.array([float(r["time"]) for r in rows], dtype=np.float64)
             m_y = np.array([float(r[col]) for r in rows], dtype=np.float64)
             order = np.argsort(m_x)
@@ -1160,9 +1160,10 @@ def apply_motion_file_to_run(run: TelemetryRun, motion_file: Optional[str]) -> N
     def _register(name: str, vals: np.ndarray, src_name: str) -> None:
         run.channels[name] = ChannelSeries(
             name=name,
+            canonical_key=name,
             values_si=vals,
             dimension="length",
-            native_unit="m",
+            source_unit="m",
             display_unit="m",
             time_s=raw_t,
             theta_deg=raw_th,

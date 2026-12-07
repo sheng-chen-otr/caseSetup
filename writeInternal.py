@@ -20,6 +20,7 @@ and limitations.
 #all paths are relative to the case directory (the tool runs from inside the case)
 
 import os
+import re
 import csv
 import sys
 import json
@@ -1027,6 +1028,279 @@ def writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo=Non
     copyTemplate(templateLoc, 'system/surfaceFeatureExtractDict', 'system/surfaceFeatureExtractDict',
                  {'SURFACE_FEAT_EXTRACT': '\n'.join(extractArray)})
     copyTemplate(templateLoc, 'system/snappyRefinementDict', 'system/snappyRefinementDict', {})
+
+
+#----- cfMesh (cartesianMesh, system/meshDict, combined multi-solid STL)
+
+def getMesherConfig(fullCaseSetupDict):
+    #reads [MESH] settings with defaults and validates them
+    meshCfg = fullCaseSetupDict.get('MESH', {})
+    mesher = meshCfg.get('MESHER', ['snappy'])[0].strip().lower()
+    if mesher not in ('snappy', 'cfmesh'):
+        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy or cfmesh)' % (mesher,))
+    angleRaw = meshCfg.get('FEATURE_ANGLE', ['30'])[0]
+    try:
+        featureAngle = float(angleRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] FEATURE_ANGLE %r (expected 0 < angle <= 180)' % (angleRaw,))
+    if not (0.0 < featureAngle <= 180.0):
+        sys.exit('ERROR! Invalid [MESH] FEATURE_ANGLE %s (expected 0 < angle <= 180)' % (featureAngle,))
+    discRaw = meshCfg.get('ALLOW_DISCONTINUITY', ['1'])[0]
+    try:
+        allowDiscontinuity = int(discRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] ALLOW_DISCONTINUITY %r (expected 0 or 1)' % (discRaw,))
+    if allowDiscontinuity not in (0, 1):
+        sys.exit('ERROR! Invalid [MESH] ALLOW_DISCONTINUITY %s (expected 0 or 1)' % (allowDiscontinuity,))
+    parRaw = meshCfg.get('CFMESH_PARALLEL', ['on'])[0].strip().lower()
+    if parRaw not in ('on', 'off', 'true', 'false', 'yes', 'no'):
+        sys.exit('ERROR! Invalid [MESH] CFMESH_PARALLEL %r (expected on/off/true/false/yes/no)' % (parRaw,))
+    parallel = parRaw in ('on', 'true', 'yes')
+    threadsRaw = meshCfg.get('CFMESH_THREADS', ['16'])[0]
+    try:
+        threads = int(threadsRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %r (expected integer >= 1)' % (threadsRaw,))
+    if threads < 1:
+        sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %s (expected >= 1)' % (threads,))
+    return {'mesher': mesher, 'featureAngle': featureAngle, 'allowDiscontinuity': allowDiscontinuity,
+            'parallel': parallel, 'threads': threads}
+
+
+def mergeSurfacesToStl(geomDict, triDir, outPath):
+    #merges WALL-* and MOVE-* surfaces from triDir into a single multi-solid ASCII STL
+    combinedTris = {}
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if not geomName.startswith(('WALL-', 'MOVE-')):
+            continue
+        plainPath = os.path.join(triDir, geom.replace('.gz', ''))
+        srcPath = plainPath if os.path.isfile(plainPath) else os.path.join(triDir, geom)
+        scale = float(geomDict[geom]['scale'])
+        tris = geometryIO.readSurfaceTriangles(srcPath)
+        for pid, triArr in tris.items():
+            combinedTris['%s_%s' % (geomName, pid)] = triArr * scale
+    outDir = os.path.dirname(outPath)
+    if outDir:
+        os.makedirs(outDir, exist_ok=True)
+    motionUtilities.writeStlTriangles(outPath, combinedTris)
+    return list(combinedTris.keys())
+
+
+def _cfmeshZoneSurfaceName(geom, scale):
+    #scaled STL filename used by topoSet when POR-*/FAN-* has non-unit scale
+    geomName = stripExt(geom)
+    if abs(scale - 1.0) > 1e-12:
+        return '%s_scaled.stl' % (geomName,)
+    return geom.replace('.gz', '')
+
+
+def scaleCfMeshZoneSurfaces(geomDict, triDir, fallbackTriDir=None):
+    #writes scaled plain STLs for POR-* and FAN-* when scale != 1 (or .gz), since topoSet reads unscaled STLs
+    written = []
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if not geomName.startswith(('POR-', 'FAN-')):
+            continue
+        scale = float(geomDict[geom]['scale'])
+        if abs(scale - 1.0) <= 1e-12 and not geom.endswith('.gz'):
+            continue
+        plainPath = os.path.join(triDir, geom.replace('.gz', ''))
+        srcPath = plainPath if os.path.isfile(plainPath) else os.path.join(triDir, geom)
+        if not os.path.isfile(srcPath) and fallbackTriDir:
+            plainFb = os.path.join(fallbackTriDir, geom.replace('.gz', ''))
+            srcPath = plainFb if os.path.isfile(plainFb) else os.path.join(fallbackTriDir, geom)
+        if not os.path.isfile(srcPath):
+            continue
+        tris = geometryIO.readSurfaceTriangles(srcPath)
+        scaled = dict((pid, t * scale) for pid, t in tris.items())
+        outName = _cfmeshZoneSurfaceName(geom, scale)
+        outPath = os.path.join(triDir, outName)
+        os.makedirs(triDir, exist_ok=True)
+        if os.path.islink(outPath) or os.path.isfile(outPath):
+            os.remove(outPath)
+        motionUtilities.writeStlTriangles(outPath, scaled)
+        written.append(outName)
+    return written
+
+
+def prepCfMeshSurface(geomDict, fullCaseSetupDict, motionInfo=None, mshDir=None, caseDir='.'):
+    #builds combined.stl in constant/triSurface (seg01) and each meshes/<seg>/constant/triSurface
+    print('\n\tPreparing cfMesh combined STL...')
+    triDir = os.path.join(caseDir, 'constant', 'triSurface')
+    result = {'seg01': mergeSurfacesToStl(geomDict, triDir, os.path.join(triDir, 'combined.stl'))}
+    scaleCfMeshZoneSurfaces(geomDict, triDir)
+    print('\t\tseg01: %d solids -> %s' % (len(result['seg01']), os.path.join(triDir, 'combined.stl')))
+    if motionInfo and motionInfo.get('segments'):
+        for seg in segmentNames(motionInfo['segments'])[1:]:
+            segTriDir = os.path.join(caseDir, 'meshes', seg, 'constant', 'triSurface')
+            segOut = os.path.join(segTriDir, 'combined.stl')
+            result[seg] = mergeSurfacesToStl(geomDict, segTriDir, segOut)
+            scaleCfMeshZoneSurfaces(geomDict, segTriDir, fallbackTriDir=triDir)
+            print('\t\t%s: %d solids -> %s' % (seg, len(result[seg]), segOut))
+    return result
+
+
+def _cfmeshBoxLines(geomDict, baseCell, triDir, fallbackTriDir):
+    #objectRefinements box entries for POR-* and REF-* geometries
+    boxLines = []
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if not geomName.startswith(('POR-', 'REF-')):
+            continue
+        plain = os.path.join(triDir, geom.replace('.gz', ''))
+        srcPath = plain if os.path.isfile(plain) else os.path.join(triDir, geom)
+        if not os.path.isfile(srcPath):
+            plainFb = os.path.join(fallbackTriDir, geom.replace('.gz', ''))
+            srcPath = plainFb if os.path.isfile(plainFb) else os.path.join(fallbackTriDir, geom)
+        scale = float(geomDict[geom]['scale'])
+        bb = np.array(geometryIO.surfaceBoundingBox(srcPath)) * scale
+        cx, cy, cz = 0.5 * (bb[0] + bb[3]), 0.5 * (bb[1] + bb[4]), 0.5 * (bb[2] + bb[5])
+        lx, ly, lz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
+        cellSize = baseCell / (2 ** int(geomDict[geom]['refinement']))
+        boxLines.append(
+            '    %s\n    {\n'
+            '        type box;\n'
+            '        cellSize %.9g;\n'
+            '        centre (%.9g %.9g %.9g);\n'
+            '        lengthX %.9g;\n'
+            '        lengthY %.9g;\n'
+            '        lengthZ %.9g;\n'
+            '    }' % (geomName, cellSize, cx, cy, cz, lx, ly, lz))
+    return boxLines
+
+
+def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=None, meshGroups=None, caseDir='.'):
+    print('\n\tWriting system/meshDict (cfMesh)...')
+    cfg = getMesherConfig(fullCaseSetupDict)
+    baseCell = float(getVal(fullCaseSetupDict, 'GLOBAL_REFINEMENT', 'BASE_CELL'))
+    meshGroups = meshGroups or {}
+    movingFromPids = set()
+    gapRefs = []
+    if motionInfo:
+        for gName, pids in motionInfo.get('movingPids', {}).items():
+            for pid in pids:
+                movingFromPids.add((gName, pid))
+        gapRefs = motionInfo.get('gapRefs', [])
+    maxGapLevel = max((int(g['level']) for g in gapRefs), default=0)
+    maxGapDist = max((float(g['distance']) for g in gapRefs), default=0.0)
+    globalGap = parseGapLevel(fullCaseSetupDict.get('GLOBAL_REFINEMENT', {}).get('GAP_LEVEL', ['']),
+                              'GLOBAL_REFINEMENT GAP_LEVEL', allowNone=True)
+    snappyGapMaxLvl = int(globalGap[2]) if isinstance(globalGap, tuple) else 0
+    maxMoveLvl = max((int(geomDict[g]['refinement']) + 1 for g in geomDict
+                      if stripExt(g).startswith('MOVE-')), default=0)
+    finalDefault = float(fullCaseSetupDict.get('GLOBAL_REFINEMENT', {}).get('FINAL_LAYER_THICKNESS', ['0.4'])[0])
+
+    localLines = []
+    layerLines = []
+    renameLines = []
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if not geomName.startswith(('WALL-', 'MOVE-')):
+            continue
+        baseLvl = int(geomDict[geom]['refinement'])
+        geomLayers = int(geomDict[geom]['layers'])
+        geomExp = float(geomDict[geom]['expansion'])
+        setup = fullCaseSetupDict.get(geomName, {})
+        gapKeywords = [k for k in setup.get('GAP_PIDS', ['']) if k != '']
+        pidToGroup = {}
+        for grp in meshGroups.get(geomName, []):
+            for pid in grp['pids']:
+                pidToGroup[pid] = grp
+
+        for pid in pidDict.get(geomName, []):
+            patch = '%s_%s' % (geomName, pid)
+            if re.search(r'extra-?fine', pid, re.I):
+                lvl = baseLvl + 2
+            elif 'fine' in pid.lower():
+                lvl = baseLvl + 1
+            elif geomName.startswith('MOVE') or (geomName, pid) in movingFromPids:
+                lvl = baseLvl + 1
+            else:
+                lvl = baseLvl
+
+            grp = pidToGroup.get(pid)
+            if grp and grp.get('level'):
+                lvl = max(lvl, grp['level'][0])
+
+            isGap = any(k.lower() in pid.lower() for k in gapKeywords)
+            thickStr = ''
+            if isGap:
+                gapLvl = max(maxGapLevel, snappyGapMaxLvl, maxMoveLvl)
+                if gapLvl > lvl:
+                    lvl = gapLvl
+                if gapRefs and maxGapDist > 0.0:
+                    thickStr = ' refinementThickness %.9g;' % (maxGapDist)
+
+            localLines.append('    "%s" { additionalRefinementLevels %d;%s }' % (patch, lvl, thickStr))
+            renameLines.append('        "%s" { newName %s; type wall; }' % (patch, patch))
+
+            #boundaryLayers inclusion: WALL-* with layers > 0 (excluding GAP_PIDS, movingFromPids,
+            #MESH_GROUPS layers in (0, -1) or autoNone); MOVE-* excluded unless MESH_GROUPS layers > 0
+            if grp and (grp.get('layers') in (0, -1) or grp.get('autoNone')):
+                continue
+            grpLayers = grp.get('layers') if grp else None
+            hasGrpLayers = isinstance(grpLayers, int) and grpLayers > 0
+            if geomName.startswith('MOVE-'):
+                if not hasGrpLayers:
+                    continue
+                nLayers = grpLayers
+            else:
+                if isGap or (geomName, pid) in movingFromPids:
+                    continue
+                nLayers = grpLayers if hasGrpLayers else geomLayers
+                if nLayers <= 0:
+                    continue
+            ratio = grp['stack'][3] if (grp and grp.get('stack')) else geomExp
+            if grp and grp.get('stack'):
+                firstH = grp['stack'][0]
+            else:
+                surfCell = baseCell / (2 ** lvl)
+                firstH = (finalDefault * surfCell) / (ratio ** max(nLayers - 1, 0))
+            firstStr = ' maxFirstLayerThickness %.9g;' % (firstH)
+            layerLines.append(
+                '        "%s" { nLayers %d; thicknessRatio %.9g;%s allowDiscontinuity %d; }'
+                % (patch, nLayers, ratio, firstStr, cfg['allowDiscontinuity']))
+
+    baseTriDir = os.path.join(caseDir, 'constant', 'triSurface')
+    segs = segmentNames(motionInfo['segments']) if (motionInfo and motionInfo.get('segments')) else ['seg01']
+    for seg in segs:
+        triDir = baseTriDir if seg == 'seg01' else os.path.join(caseDir, 'meshes', seg, 'constant', 'triSurface')
+        boxLines = _cfmeshBoxLines(geomDict, baseCell, triDir, baseTriDir)
+        parts = [
+            'FoamFile\n{\n    version     2.0;\n    format      ascii;\n'
+            '    class       dictionary;\n    location    "system";\n    object      meshDict;\n}\n',
+            'surfaceFile "constant/triSurface/combined.fms";',
+            'maxCellSize %.9g;\n' % (baseCell),
+            'localRefinement\n{\n%s\n}\n' % ('\n'.join(localLines)),
+            'objectRefinements\n{\n%s\n}\n' % ('\n'.join(boxLines)),
+        ]
+        if layerLines:
+            parts.append(
+                'boundaryLayers\n{\n'
+                '    patchBoundaryLayers\n    {\n%s\n    }\n'
+                '    optimiseLayer 1;\n'
+                '    optimisationParameters\n    {\n'
+                '        nSmoothNormals 10;\n'
+                '        maxNumIterations 10;\n'
+                '        featureSizeFactor 0.4;\n'
+                '        reCalculateNormals 1;\n'
+                '        relThicknessTol 0.15;\n'
+                '        allowDiscontinuity %d;\n'
+                '    }\n'
+                '}\n' % ('\n'.join(layerLines), cfg['allowDiscontinuity']))
+        parts.append(
+            'meshQualitySettings\n{\n'
+            '    maxNonOrthogonality 65;\n'
+            '    maxSkewness 2.0;\n'
+            '}\n')
+        parts.append('renameBoundary\n{\n    newPatchNames\n    {\n%s\n    }\n}\n' % ('\n'.join(renameLines)))
+        dest = (os.path.join(caseDir, 'system', 'meshDict') if seg == 'seg01'
+                else os.path.join(caseDir, 'meshes', seg, 'system', 'meshDict'))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, 'w') as f:
+            f.write('\n'.join(parts))
+        print('\t\twrote %s' % (dest))
 
 
 def getTurbulence(fullCaseSetupDict):
@@ -3715,7 +3989,7 @@ def writeRemeshMeshes(motionInfo, mshDir):
         print('\t\tmeshes/%s: geometry at %.1f deg' % (name, np.mod(mAngle, 360.0)))
 
 
-def writeTopoSetDict(motionInfo, samples=None):
+def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy'):
     actions = []
     if motionInfo:
         for zone in motionInfo['zones']:
@@ -3732,6 +4006,19 @@ def writeTopoSetDict(motionInfo, samples=None):
                            'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (s['name'], s['surfaceFile']))
             actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
                            % (s['name'], s['name']))
+    if mesher == 'cfmesh' and geomDict:
+        for geom in geomDict:
+            geomName = stripExt(geom)
+            scale = float(geomDict[geom]['scale'])
+            surfFile = _cfmeshZoneSurfaceName(geom, scale)
+            if geomName.startswith('POR-'):
+                actions.append('    { name %sSet; type cellSet; action new; source searchableSurfaceToCell; '
+                               'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (geomName, surfFile))
+                actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
+                               % (geomName, geomName))
+            elif geomName.startswith('FAN-'):
+                actions.append('    { name %s; type faceZoneSet; action new; source searchableSurfaceToFaceZone; '
+                               'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (geomName, surfFile))
     path = os.path.join('system', 'topoSetDict')
     if actions:
         os.makedirs('system', exist_ok=True)
@@ -3743,7 +4030,7 @@ def writeTopoSetDict(motionInfo, samples=None):
         os.remove(path)
 
 
-def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None):
+def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None, geomDict=None, mesher='snappy'):
     #tables, dynamicMeshDict, topoSetDict (motion zones), pointDisplacement, controlDictMotion
     print('\n\tWriting mesh motion dicts...')
     zones = motionInfo['zones']
@@ -3795,7 +4082,7 @@ def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None):
                       for zone in zones]
         copyTemplate(templateLoc, 'constant/dynamicMeshDict', 'constant/dynamicMeshDict',
                      {'INTERPOLATION_TABLES': '\n'.join(tableLines)})
-    writeTopoSetDict(motionInfo, samples)
+    writeTopoSetDict(motionInfo, samples, geomDict=geomDict, mesher=mesher)
     copyTemplate(templateLoc, 'system/pointDisplacement', 'system/pointDisplacement', {})
     #one cycle of mesh motion only for the dry run: written MOTION_FRAMES times (mesh images), steps of 5 deg or less
     freq = motionInfo['freq']
@@ -3906,16 +4193,22 @@ def writeCrankDict(templateLoc, motionInfo, crank, angle, dest, tableDir, stopAn
 
 #----- scripts
 
-def writeMeshSignature():
+def writeMeshSignature(mesher='snappy'):
     #system/meshSignature: md5 of everything the mesh is made from (meshing dicts, topoSetDict motion zones, the
     #geometry as meshed); the run scripts keep an existing mesh only while it matches the copy in .meshDone
-    files = [os.path.join('system', name) for name in ['blockMeshDict', 'snappyHexMeshDict', 'snappyRefinementDict',
-                                                       'surfaceFeatureExtractDict', 'topoSetDict', 'remeshSegments']]
-    files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'snappyHexMeshDict')))
+    if mesher == 'cfmesh':
+        files = [os.path.join('system', name) for name in ['meshDict', 'topoSetDict', 'remeshSegments']]
+        files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'system', 'meshDict')))
+        skipExts = ('.eMesh', '.fms')
+    else:
+        files = [os.path.join('system', name) for name in ['blockMeshDict', 'snappyHexMeshDict', 'snappyRefinementDict',
+                                                           'surfaceFeatureExtractDict', 'topoSetDict', 'remeshSegments']]
+        files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'snappyHexMeshDict')))
+        skipExts = '.eMesh'
     surfDir = os.path.join('constant', 'triSurface')
     if os.path.isdir(surfDir):
         files += [os.path.join(surfDir, name) for name in sorted(os.listdir(surfDir))
-                  if not name.endswith('.eMesh') and os.path.isfile(os.path.join(surfDir, name))]
+                  if not name.endswith(skipExts) and os.path.isfile(os.path.join(surfDir, name))]
     lines = []
     for path in files:
         if not os.path.isfile(path):
@@ -3946,21 +4239,97 @@ def clusterSettings(fullCaseSetupDict):
     return settings
 
 
+def _cfmeshRunSteps(cfg, skipSteps, runDict):
+    #cfMesh meshing block replacing blockMesh..remeshMesh in runScript
+    steps = [
+        "echo 'running surfaceFeatureEdges...'; surfaceFeatureEdges -angle %.9g constant/triSurface/combined.stl "
+        "constant/triSurface/combined.fms > log.surfaceFeatureEdges 2>&1; "
+        "if [ $? != 0 ]; then echo 'surfaceFeatureEdges failed'; exit 1; fi;" % (cfg['featureAngle']),
+    ]
+    if cfg['parallel']:
+        steps += [
+            "echo 'running cartesianMesh (parallel)...'; "
+            "i=0; while [ $i -lt $NP ]; do mkdir -p processor$i; i=$((i+1)); done; "
+            "export OMP_NUM_THREADS=1; "
+            "$RUN cartesianMesh -parallel > log.cartesianMesh 2>&1; "
+            "if [ $? != 0 ]; then echo 'cartesianMesh failed'; exit 1; fi;",
+            "echo 'reconstructing mesh...'; reconstructParMesh -constant -mergeTol 1e-6 > log.reconstructParMesh 2>&1; "
+            "if [ $? != 0 ]; then echo 'reconstructParMesh failed'; exit 1; fi;",
+            "rm -rf processor*;",
+        ]
+    else:
+        steps.append(
+            "echo 'running cartesianMesh (serial)...'; export OMP_NUM_THREADS=%d; "
+            "cartesianMesh > log.cartesianMesh 2>&1; "
+            "if [ $? != 0 ]; then echo 'cartesianMesh failed'; exit 1; fi;" % (cfg['threads']))
+    steps.append(
+        "echo 'running improveMeshQuality...'; export OMP_NUM_THREADS=%d; "
+        "improveMeshQuality -nLoops 10 -nIterations 30 -nSurfaceIterations 5 -qualityThreshold 0.1 "
+        "> log.improveMeshQuality 2>&1; "
+        "if [ $? != 0 ]; then echo 'improveMeshQuality failed'; exit 1; fi;" % (cfg['threads']))
+    steps.append(
+        "echo 'running checkMesh...'; checkMesh > log.checkMesh 2>&1; grep -E 'cells:|Failed|Mesh OK' log.checkMesh; "
+        "if grep -q 'Zero or negative cell volume' log.checkMesh; then "
+        "echo 'ERROR: negative cell volumes in the mesh, see log.checkMesh and log.cartesianMesh'; exit 1; fi;")
+    if 'topoSet' not in skipSteps:
+        steps.append(
+            "echo 'running topoSet (motion zones)...'; topoSet > log.topoSet 2>&1; "
+            "if [ $? != 0 ]; then echo 'topoSet failed'; exit 1; fi;")
+    if 'reorderFaceZones' not in skipSteps:
+        steps.append(
+            "echo 'reordering faceZones (motion zones first)...'; "
+            "python3 '<EXEC_DIR>/meshUtilities/reorderFaceZones.py' <MOTION_ZONES> > log.reorderFaceZones 2>&1; "
+            "if [ $? != 0 ]; then cat log.reorderFaceZones; exit 1; fi;")
+    steps.append(
+        "echo 'running renumberMesh...'; renumberMesh -overwrite > log.renumberMesh 2>&1; "
+        "if [ $? != 0 ]; then echo 'renumberMesh failed'; exit 1; fi;")
+    steps.append(
+        "echo 'running decomposePar...'; decomposePar -force -constant > log.decomposePar 2>&1; "
+        "if [ $? != 0 ]; then echo 'decomposePar failed'; exit 1; fi;")
+    if 'preDeform' not in skipSteps:
+        steps.append(runDict['preDeform'])
+    if 'remeshMesh' not in skipSteps:
+        parFlag = 'on' if cfg['parallel'] else 'off'
+        steps.append(
+            "echo 'making the remeshing meshes (system/remeshSegments)...'; mkdir -p meshes/seg01; "
+            "rm -rf meshes/seg01/system meshes/seg01/processor*; cp -r system meshes/seg01/system; "
+            "for d in processor*; do mkdir -p meshes/seg01/$d; cp -r $d/constant meshes/seg01/$d/; done;\n"
+            "for s in $(awk '!/^#/ && $1 != \"seg01\" {print $1}' system/remeshSegments); do "
+            "echo \"  meshing $s (cfmesh)...\"; "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh $s --run \"$RUN\" --angle %.9g "
+            "--parallel %s --threads %d --zones <MOTION_ZONES>; "
+            "if [ $? != 0 ]; then echo \"meshing $s failed, see meshes/$s/log.*\"; exit 1; fi; "
+            "if [ -f system/controlDictPreDeform ]; then "
+            "(cd meshes/$s && python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-prep . && "
+            "cp ../../system/controlDictPreDeform system/controlDict && "
+            "cp ../../constant/dynamicMeshDict.$s constant/dynamicMeshDict && "
+            "ln -sfn ../../../constant/tables constant/tables && "
+            "$RUN moveDynamicMesh -parallel > log.preDeform 2>&1 && "
+            "cp ../../system/controlDict system/controlDict && "
+            "rm -rf constant/dynamicMeshDict constant/tables && "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-apply .); "
+            "if [ $? != 0 ]; then echo \"pre-deforming $s failed, see meshes/$s/log.preDeform\"; exit 1; fi; fi; "
+            "done;" % (cfg['featureAngle'], parFlag, cfg['threads']))
+    return steps
+
+
 def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=None, fanNames=None, motionInfo=None,
                         warmStart=None, samples=None):
     #writing runScript, postScript, motionCheckScript and submitScript from clusterDict
     print('\n\tWriting scripts...')
     os.makedirs('system', exist_ok=True)
-    writeMeshSignature()
+    cfg = getMesherConfig(fullCaseSetupDict)
+    writeMeshSignature(cfg['mesher'])
     with open('%s/defaultCluster/slurm/clusterDict' % (templateLoc)) as f:
         clusterDict = json.load(f)
     solver = getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')
     motionSteps = ['topoSet', 'reorderFaceZones', 'pointDisplacement', 'motionCheck', 'meshImages']
     hasSampleTopoSet = bool(samples and any(s['type'] in ('faceZone', 'volume') for s in samples))
+    hasCfMeshTopoSet = (cfg['mesher'] == 'cfmesh' and os.path.isfile(os.path.join('system', 'topoSetDict')))
     if motionZones:
         skipSteps = []
     else:
-        skipSteps = [s for s in motionSteps if not (s == 'topoSet' and hasSampleTopoSet)]
+        skipSteps = [s for s in motionSteps if not (s == 'topoSet' and (hasSampleTopoSet or hasCfMeshTopoSet))]
     #the library (crank drive, slidingWallVelocity) is compiled in the job for moving meshes (wmake skips it when up to date)
     if not motionZones:
         skipSteps.append('compileLib')
@@ -4053,8 +4422,21 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     if int(cpusPerTask) > 1:
         print('\t\t%s ranks x %s cores each = %d cores per job' % (' '.join(compute['NUM_PROCS']), cpusPerTask,
                                                                   int(compute['NUM_PROCS'][0])*int(cpusPerTask)))
+    snappyMeshKeys = {'blockMesh', 'surfaceFeatureExtract', 'decomposePar', 'snappyHexMesh', 'layerReport',
+                      'topoSet', 'reorderFaceZones', 'preDeform', 'checkMesh', 'remeshMesh'}
     for section, scriptName in scripts:
-        lines = [clusterDict[section][key] for key in clusterDict[section] if key not in skipSteps]
+        if section == 'run' and cfg['mesher'] == 'cfmesh':
+            lines = []
+            inserted = False
+            for key in clusterDict[section]:
+                if key in snappyMeshKeys:
+                    if not inserted:
+                        lines += _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
+                        inserted = True
+                elif key not in skipSteps:
+                    lines.append(clusterDict[section][key])
+        else:
+            lines = [clusterDict[section][key] for key in clusterDict[section] if key not in skipSteps]
         script = '\n'.join(lines)
         for key, val in replaceDict.items():
             script = script.replace(key, val)
@@ -4097,6 +4479,8 @@ def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None):
                                         'FLOW': [getFlow(fullCaseSetupDict)],
                                         'STEADY': ['yes' if isSteady(fullCaseSetupDict) else 'no'],
                                         'RHO_REF': ['%.6g' % (getGasDensity(fullCaseSetupDict))]}
+    if getMesherConfig(fullCaseSetupDict)['mesher'] == 'cfmesh':
+        fullCaseSetupDict['SETUP_INFO']['MESHER'] = ['cfmesh']
     #transient without cycles (END_TIME): post averages over the end of the run instead of whole cycles
     if not isSteady(fullCaseSetupDict) and getEndTime(fullCaseSetupDict) is not None:
         fullCaseSetupDict['SETUP_INFO']['CYCLIC'] = ['no']

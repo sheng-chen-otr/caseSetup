@@ -142,6 +142,29 @@ def checkGeomPrefixes(geomDict):
                      % (geom, prefix, '/'.join(supportedPrefixes)))
 
 
+def getMesher(fullCaseSetupDict):
+    #validate [MESH] options and return active mesher ('snappy' or 'cfmesh')
+    meshCfg = fullCaseSetupDict.get('MESH', {})
+    mesher = meshCfg.get('MESHER', ['snappy'])[0].strip().lower()
+    if mesher not in ('snappy', 'cfmesh'):
+        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy or cfmesh)' % (mesher,))
+    try:
+        featureAngle = float(meshCfg.get('FEATURE_ANGLE', ['30'])[0])
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] FEATURE_ANGLE %r (expected 0 < angle <= 180)'
+                 % (meshCfg.get('FEATURE_ANGLE', ['30'])[0],))
+    if not (0.0 < featureAngle <= 180.0):
+        sys.exit('ERROR! Invalid [MESH] FEATURE_ANGLE %s (expected 0 < angle <= 180)' % (featureAngle,))
+    try:
+        allowDiscontinuity = int(meshCfg.get('ALLOW_DISCONTINUITY', ['1'])[0])
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] ALLOW_DISCONTINUITY %r (expected 0 or 1)'
+                 % (meshCfg.get('ALLOW_DISCONTINUITY', ['1'])[0],))
+    if allowDiscontinuity not in (0, 1):
+        sys.exit('ERROR! Invalid [MESH] ALLOW_DISCONTINUITY %s (expected 0 or 1)' % (allowDiscontinuity,))
+    return mesher
+
+
 def main(argv=None):
     args = parseArgs(argv)
     titleText = '''\t##############################\n\t\tinternalSetup-v%s\t\n\t##############################''' % __version__
@@ -198,6 +221,7 @@ def main(argv=None):
 
     #PIDs, mesh motion and BC groups, checked before anything is written to the case
     writeInternal.getFlow(fullCaseSetupDict)
+    mesher = getMesher(fullCaseSetupDict)
     motionInfo = writeInternal.buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir)
     if motionInfo and writeInternal.isSteady(fullCaseSetupDict):
         sys.exit('ERROR! %s is a steady solver: MOVE bodies need rhoPimpleFoam or pimpleFoam'
@@ -214,10 +238,14 @@ def main(argv=None):
         motionInfo['edgeRefs'] = edgeRefs
         writeInternal.writeMotionGeometry(motionInfo, mshDir)
         writeInternal.writeRemeshMeshes(motionInfo, mshDir)
-    else:
+    elif mesher == 'snappy':
         writeInternal.writeEdgeGeometry(edgeRefs)
-    writeInternal.writeBlockMeshInternal(templateLoc, geomDict, fullCaseSetupDict)
-    writeInternal.writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo, meshGroups)
+    if mesher == 'cfmesh':
+        writeInternal.prepCfMeshSurface(geomDict, fullCaseSetupDict, motionInfo, mshDir)
+        writeInternal.writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo, meshGroups)
+    else:
+        writeInternal.writeBlockMeshInternal(templateLoc, geomDict, fullCaseSetupDict)
+        writeInternal.writeSnappyInternal(templateLoc, geomDict, fullCaseSetupDict, motionInfo, meshGroups)
     writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, fullCaseSetupDict, wallGroups)
     writeInternal.writeThermoInternal(templateLoc, fullCaseSetupDict)
     fanNames = writeInternal.writeFanBaffles(geomDict, fullCaseSetupDict)
@@ -230,10 +258,17 @@ def main(argv=None):
     writeInternal.writeNumericsInternal(templateLoc, fullCaseSetupDict, writeInternal.hasPressureBC(wallGroups))
     writeInternal.writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo, porous, samples)
     if motionInfo:
-        motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples)
+        if mesher == 'cfmesh':
+            motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples,
+                                                         geomDict=geomDict, mesher=mesher)
+        else:
+            motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples)
     else:
         motionZones = None
-        writeInternal.writeTopoSetDict(None, samples)
+        if mesher == 'cfmesh':
+            writeInternal.writeTopoSetDict(None, samples, geomDict=geomDict, mesher=mesher)
+        else:
+            writeInternal.writeTopoSetDict(None, samples)
     writeInternal.makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones, fanNames, motionInfo,
                                       warmStart, samples)
 

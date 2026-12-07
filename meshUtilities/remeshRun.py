@@ -33,7 +33,11 @@ import re
 import sys
 import glob
 import gzip
+import shlex
 import shutil
+import argparse
+import subprocess
+import configparser
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -348,6 +352,187 @@ def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
         setDeltaT(dst, initDt)
 
 
+def readMesherSettings(caseDir='.'):
+    #mesher settings from fullCaseSetupDict (falling back to internalSetup) [MESH]
+    settings = {'mesher': 'snappy', 'featureAngle': '30', 'parallel': True, 'threads': '16'}
+    for name in ('fullCaseSetupDict', 'internalSetup'):
+        path = os.path.join(caseDir, name)
+        if not os.path.isfile(path):
+            continue
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        with open(path) as f:
+            config.read_file(f)
+        if not config.has_section('MESH'):
+            continue
+        settings['mesher'] = config.get('MESH', 'MESHER', fallback='snappy').strip().lower()
+        settings['featureAngle'] = config.get('MESH', 'FEATURE_ANGLE', fallback='30').strip()
+        parVal = config.get('MESH', 'CFMESH_PARALLEL', fallback='on').strip().lower()
+        settings['parallel'] = parVal in ('on', 'yes', 'true', '1')
+        settings['threads'] = config.get('MESH', 'CFMESH_THREADS', fallback='16').strip()
+        break
+    return settings
+
+
+def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4', threads=16,
+                   motionZones=(), execDir=None, hasTopoSet=True, decompose=True, improveQuality=True):
+    #ordered cfMesh meshing pipeline: no decomposePar before cartesianMesh, OMP_NUM_THREADS=1 in MPI
+    steps = [{
+        'name': 'surfaceFeatureEdges',
+        'cmd': ['surfaceFeatureEdges', '-angle', str(featureAngle),
+                'constant/triSurface/combined.stl', 'constant/triSurface/combined.fms'],
+        'env': {},
+        'log': 'log.surfaceFeatureEdges',
+    }]
+    if parallel:
+        runner = shlex.split(mpiRun or 'mpirun -np 4')
+        steps.append({
+            'name': 'cartesianMesh',
+            'cmd': runner + ['cartesianMesh', '-parallel'],
+            'env': {'OMP_NUM_THREADS': '1'},
+            'log': 'log.cartesianMesh',
+        })
+        steps.append({
+            'name': 'reconstructParMesh',
+            'cmd': ['reconstructParMesh', '-constant', '-mergeTol', '1e-6'],
+            'env': {},
+            'log': 'log.reconstructParMesh',
+        })
+        steps.append({
+            'name': 'cleanupProcessors',
+            'cmd': [],
+            'env': {},
+            'log': None,
+            'cleanup': 'processor*',
+        })
+    else:
+        steps.append({
+            'name': 'cartesianMesh',
+            'cmd': ['cartesianMesh'],
+            'env': {'OMP_NUM_THREADS': str(threads)},
+            'log': 'log.cartesianMesh',
+        })
+    if improveQuality:
+        steps.append({
+            'name': 'improveMeshQuality',
+            'cmd': ['improveMeshQuality', '-nLoops', '10', '-nIterations', '30',
+                    '-nSurfaceIterations', '5', '-qualityThreshold', '0.1'],
+            'env': {'OMP_NUM_THREADS': str(threads)},
+            'log': 'log.improveMeshQuality',
+        })
+    steps.append({'name': 'checkMesh', 'cmd': ['checkMesh'], 'env': {}, 'log': 'log.checkMesh'})
+    if hasTopoSet:
+        steps.append({'name': 'topoSet', 'cmd': ['topoSet'], 'env': {}, 'log': 'log.topoSet'})
+    if motionZones:
+        baseDir = execDir if execDir is not None else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        reorderScript = os.path.join(baseDir, 'meshUtilities', 'reorderFaceZones.py')
+        steps.append({
+            'name': 'reorderFaceZones',
+            'cmd': ['python3', reorderScript] + list(motionZones),
+            'env': {},
+            'log': 'log.reorderFaceZones',
+        })
+    steps.append({'name': 'renumberMesh', 'cmd': ['renumberMesh', '-overwrite'], 'env': {}, 'log': 'log.renumberMesh'})
+    if decompose:
+        steps.append({
+            'name': 'decomposePar',
+            'cmd': ['decomposePar', '-force', '-constant'],
+            'env': {},
+            'log': 'log.decomposePar',
+        })
+    return steps
+
+
+def syncSegmentSystem(caseDir, segDir):
+    #sync caseDir/system into segDir/system while preserving segDir/system/meshDict
+    srcSystem = os.path.join(caseDir, 'system')
+    dstSystem = os.path.join(segDir, 'system')
+    dstMeshDict = os.path.join(dstSystem, 'meshDict')
+    segMeshDict = os.path.join(segDir, 'meshDict')
+    if os.path.isdir(srcSystem):
+        os.makedirs(dstSystem, exist_ok=True)
+        for entry in os.listdir(srcSystem):
+            if entry == 'meshDict':
+                continue
+            srcPath = os.path.join(srcSystem, entry)
+            dstPath = os.path.join(dstSystem, entry)
+            if os.path.isdir(srcPath):
+                shutil.copytree(srcPath, dstPath, dirs_exist_ok=True)
+            else:
+                shutil.copy2(srcPath, dstPath)
+    if not os.path.isfile(dstMeshDict) and os.path.isfile(segMeshDict):
+        os.makedirs(dstSystem, exist_ok=True)
+        shutil.copy2(segMeshDict, dstMeshDict)
+
+
+def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, parallel=None,
+                       threads=None, motionZones=None, execDir=None, decompose=True, dryRun=False):
+    #build a cfMesh segment in caseDir or meshes/<seg>
+    segDir = caseDir if seg == '.' else os.path.join(caseDir, 'meshes', seg)
+    settings = readMesherSettings(caseDir)
+    if featureAngle is None:
+        featureAngle = settings['featureAngle']
+    if parallel is None:
+        parallel = settings['parallel']
+    if threads is None:
+        threads = settings['threads']
+    if mpiRun is None:
+        mpiRun = 'mpirun -np 4'
+    if motionZones is None:
+        motionZones = ()
+    if seg != '.':
+        syncSegmentSystem(caseDir, segDir)
+    if not dryRun:
+        for procDir in glob.glob(os.path.join(segDir, 'processor*')):
+            if os.path.isdir(procDir):
+                shutil.rmtree(procDir)
+        polyMesh = os.path.join(segDir, 'constant', 'polyMesh')
+        if os.path.isdir(polyMesh):
+            shutil.rmtree(polyMesh)
+        if parallel:
+            m = re.search(r'-np\s+(\d+)', mpiRun or '')
+            npCount = int(m.group(1)) if m else int(readEntry(os.path.join(segDir, 'system', 'decomposeParDict'), 'numberOfSubdomains') or 4)
+            for idx in range(npCount):
+                os.makedirs(os.path.join(segDir, 'processor%d' % (idx,)), exist_ok=True)
+    hasTopoSet = os.path.isfile(os.path.join(segDir, 'system', 'topoSetDict'))
+    plan = cfMeshCommands(segDir, featureAngle=featureAngle, parallel=parallel, mpiRun=mpiRun,
+                          threads=threads, motionZones=motionZones, execDir=execDir,
+                          hasTopoSet=hasTopoSet, decompose=decompose)
+    if dryRun:
+        return plan
+    for step in plan:
+        if 'cleanup' in step:
+            for path in glob.glob(os.path.join(segDir, step['cleanup'])):
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+            continue
+        runEnv = os.environ.copy()
+        runEnv.update(step.get('env', {}))
+        res = subprocess.run(step['cmd'], cwd=segDir, env=runEnv,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if step.get('log'):
+            with open(os.path.join(segDir, step['log']), 'w') as f:
+                f.write(res.stdout or '')
+        if res.returncode != 0:
+            sys.exit('ERROR! %s failed in %s (exit %d), see %s' % (
+                step['name'], segDir, res.returncode, step.get('log') or 'output'))
+        if step['name'] == 'checkMesh' and 'Zero or negative cell volume' in (res.stdout or ''):
+            sys.exit('ERROR! checkMesh found zero or negative cell volume in %s, see %s' % (
+                segDir, step['log']))
+    return plan
+
+
+def ensureSegmentMesh(seg, caseDir='.', mpiRun=None, motionZones=None, execDir=None, dryRun=False):
+    #build meshes/<seg> on demand when processor0/constant/polyMesh is missing and MESHER = cfmesh
+    polyMesh = os.path.join(caseDir, 'meshes', seg, 'processor0', 'constant', 'polyMesh')
+    if os.path.isdir(polyMesh):
+        return None
+    if readMesherSettings(caseDir)['mesher'] != 'cfmesh':
+        return None
+    return buildCfMeshSegment(seg, caseDir=caseDir, mpiRun=mpiRun, motionZones=motionZones,
+                              execDir=execDir, dryRun=dryRun)
+
+
 def main(argv):
     if len(argv) == 1 and argv[0] == 'next':
         print(nextStep())
@@ -359,8 +544,24 @@ def main(argv):
         predeformPrep(argv[1] if len(argv) == 2 else '.')
     elif len(argv) in (1, 2) and argv[0] == 'predeform-apply':
         predeformApply(argv[1] if len(argv) == 2 else '.')
+    elif argv and argv[0] == 'build-cfmesh':
+        parser = argparse.ArgumentParser(prog='remeshRun.py build-cfmesh')
+        parser.add_argument('seg')
+        parser.add_argument('--run', dest='mpiRun', default=None)
+        parser.add_argument('--angle', dest='featureAngle', default=None)
+        parser.add_argument('--parallel', choices=['on', 'off'], default=None)
+        parser.add_argument('--threads', default=None)
+        parser.add_argument('--zones', nargs='*', default=None)
+        parser.add_argument('--no-decompose', action='store_true')
+        parser.add_argument('--dry-run', action='store_true')
+        args = parser.parse_args(argv[1:])
+        parFlag = None if args.parallel is None else (args.parallel == 'on')
+        buildCfMeshSegment(args.seg, mpiRun=args.mpiRun, featureAngle=args.featureAngle,
+                           parallel=parFlag, threads=args.threads, motionZones=args.zones,
+                           decompose=not args.no_decompose, dryRun=args.dry_run)
     else:
-        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | predeform-prep [dir] | predeform-apply [dir]')
+        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | '
+                 'predeform-prep [dir] | predeform-apply [dir] | build-cfmesh <seg> [options]')
 
 
 if __name__ == '__main__':

@@ -61,6 +61,8 @@ def parseArgs(argv=None):
     parser.add_argument('--noImages', action='store_true', help='skip the png images under postProcessing/images')
     parser.add_argument('--noVtu', action='store_true', help='skip .vtu / .pvd result files')
     parser.add_argument('--dryRun', action='store_true', help='show what would be uploaded, change nothing')
+    parser.add_argument('--workers', type=int, default=copyBackInternal.DEFAULT_WORKERS,
+                        help='parallel upload threads (default: %d; use 1 for sequential)' % (copyBackInternal.DEFAULT_WORKERS))
     return parser.parse_args(argv)
 
 
@@ -123,7 +125,7 @@ def collectFiles(caseDir, images=True, vtu=True):
     return sorted(found)
 
 
-def copyCase(drive, caseDir, images=True, vtu=True, dryRun=False):
+def copyCase(drive, caseDir, images=True, vtu=True, dryRun=False, workers=copyBackInternal.DEFAULT_WORKERS):
     caseDir = os.path.abspath(caseDir)
     job, case = copyBackInternal.jobAndCase(caseDir)
     relCase = '/'.join(p for p in [job, case] if p)
@@ -143,11 +145,11 @@ def copyCase(drive, caseDir, images=True, vtu=True, dryRun=False):
             print('\t\t%s %s' % ('new    ' if relpath in new else 'changed', relpath))
         return 0
     baseId = drive.folderOf(drive.root, relCase)
-    for k, relpath in enumerate(new + changed, start=1):
-        drive.upload(baseId, relpath, os.path.join(caseDir, relpath))
-        if k % 50 == 0 or k == len(new) + len(changed):
-            print('\t\t%d/%d uploaded' % (k, len(new) + len(changed)))
-    return len(new) + len(changed)
+    toUpload = [(relpath, os.path.join(caseDir, relpath)) for relpath in new + changed]
+    def _progress(done, total):
+        if done % 50 == 0 or done == total:
+            print('\t\t%d/%d uploaded' % (done, total))
+    return drive.uploadBatch(baseId, toUpload, workers=workers, onProgress=_progress)
 
 
 def main(argv=None):
@@ -162,7 +164,7 @@ def main(argv=None):
     try:
         drive.listFolder(drive.root)
         for case in args.cases:
-            copyCase(drive, case, images=not args.noImages, vtu=not args.noVtu, dryRun=args.dryRun)
+            copyCase(drive, case, images=not args.noImages, vtu=not args.noVtu, dryRun=args.dryRun, workers=args.workers)
     except HttpError as error:
         text = str(error)
         if 'storageQuotaExceeded' in text or 'do not have storage quota' in text:

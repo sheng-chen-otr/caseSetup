@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="51.754982mm"
+   height="26.458332mm"
+   viewBox="0 0 51.754982 26.458332"
+   version="1.1"
+   id="svg1"
+   inkscape:version="1.3.2 (091e20e, 2023-11-25, custom)"
+   sodipodi:docname="caseSetup_logo.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview1"
+     pagecolor="#505050"
+     bordercolor="#eeeeee"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#505050"
+     inkscape:document-units="mm"
+     inkscape:zoom="0.83116582"
+     inkscape:cx="87.226878"
+     inkscape:cy="381.99357"
+     inkscape:window-width="1920"
+     inkscape:window-height="1129"
+     inkscape:window-x="-8"
+     inkscape:window-y="-8"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="layer1" />
+  <defs
+     id="defs1">
+    <linearGradient
+       id="linearGradient6"
+       inkscape:collect="always">
+      <stop
+         style="stop-color:#ffffff;stop-opacity:1;"
+         offset="0.74584323"
+         id="stop7" />
+      <stop
+         style="stop-color:#fdfeff;stop-opacity:0;"
+         offset="1"
+         id="stop8" />
+    </linearGradient>
+    <rect
+       x="226.18832"
+       y="179.26627"
+       width="386.20453"
+       height="352.51691"
+       id="rect1" />
+    <rect
+       x="226.18832"
+       y="179.26627"
+       width="386.20453"
+       height="352.51691"
+       id="rect1-0" />
+    <linearGradient
+       inkscape:collect="always"
+       xlink:href="#linearGradient6"
+       id="linearGradient8"
+       x1="309.08691"
+       y1="227.26562"
+       x2="501.08691"
+       y2="227.26562"
+       gradientUnits="userSpaceOnUse" />
+  </defs>
+  <g
+     inkscape:label="Layer 1"
+     inkscape:groupmode="layer"
+     id="layer1"
+     transform="translate(-81.779245,-47.430696)">
+    <text
+       xml:space="preserve"
+       transform="matrix(0.26458333,0,0,0.26458333,0.95498383,1.0583333)"
+       id="text1-4"
+       style="font-style:italic;font-weight:bold;font-size:96px;line-height:1;font-family:'Century Gothic';-inkscape-font-specification:'Century Gothic Bold Italic';text-align:center;white-space:pre;shape-inside:url(#rect1-0);display:inline;fill:#a7a7a7;fill-opacity:1"><tspan
+         x="309.08691"
+         y="275.26562"
+         id="tspan5"><tspan
+           style="font-style:normal;font-weight:normal;font-family:Grandissimo;-inkscape-font-specification:Grandissimo"
+           id="tspan4">C</tspan></tspan></text>
+    <text
+       xml:space="preserve"
+       transform="scale(0.26458333)"
+       id="text1"
+       style="font-style:italic;font-weight:bold;font-size:96px;line-height:1;font-family:'Century Gothic';-inkscape-font-specification:'Century Gothic Bold Italic';text-align:center;white-space:pre;shape-inside:url(#rect1);display:inline;fill:#5a6ff7;fill-opacity:1"><tspan
+         x="309.08691"
+         y="275.26562"
+         id="tspan7"><tspan
+           style="font-style:normal;font-weight:normal;font-family:Grandissimo;-inkscape-font-specification:Grandissimo"
+           id="tspan6">C</tspan></tspan></text>
+  </g>
+</svg>

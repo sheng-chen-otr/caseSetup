@@ -618,6 +618,102 @@ def test_copy_back_uploads_only_changes(tmp_path, monkeypatch):
     assert sorted(files.uploads) == [('create', 'summary.csv'), ('update', 'log.rhoPimpleFoam')]
 
 
+def test_copy_back_parallel_uploads_and_no_duplicate_folders(tmp_path, monkeypatch):
+    import threading
+    import types
+    case = tmp_path / 'JOB9' / 'CASES' / '008'
+    imgDir = case / 'postProcessing' / 'images' / 'yMid_U'
+    imgDir.mkdir(parents=True)
+    for i in range(12):
+        (imgDir / ('frame_%03d.png' % i)).write_text('img-%d' % i)
+    (case / 'summary.csv').write_text('NAME,008')
+
+    drive, files = _fakeDrive(monkeypatch)
+    lock = threading.Lock()
+    origCreate, origUpdate, origList = files.create, files.update, files.list
+    threadIds = set()
+
+    class ThreadSafeFiles:
+        def list(self, *a, **kw):
+            with lock:
+                return origList(*a, **kw)
+        def create(self, *a, **kw):
+            with lock:
+                threadIds.add(threading.get_ident())
+                return origCreate(*a, **kw)
+        def update(self, *a, **kw):
+            with lock:
+                threadIds.add(threading.get_ident())
+                return origUpdate(*a, **kw)
+
+    tsFiles = ThreadSafeFiles()
+    servicesBuilt = []
+    def _factory():
+        svc = types.SimpleNamespace(files=lambda: tsFiles)
+        servicesBuilt.append(svc)
+        return svc
+
+    drive.service = types.SimpleNamespace(files=lambda: tsFiles)
+    drive._serviceFactory = _factory
+    drive._local = threading.local()
+
+    assert copyBackInternal.copyCase(drive, str(case), workers=4) == 13
+    assert len(files.uploads) == 13
+    #folders pre-created sequentially -> exactly one folder per path segment, no duplicates
+    folderNames = [item['name'] for item in files.items.values() if item['mimeType'] == copyBackInternal.FOLDER_TYPE]
+    assert sorted(folderNames) == sorted(['root', 'JOB9', '008', 'postProcessing', 'images', 'yMid_U'])
+    assert len(servicesBuilt) >= 1
+    #re-run with fresh listings sees 0 uploads needed
+    drive.listings = {}
+    files.uploads = []
+    assert copyBackInternal.copyCase(drive, str(case), workers=4) == 0
+
+
+def test_copy_back_retry_rate_limit_and_fatal_errors(monkeypatch):
+    import types
+    sleeps = []
+    monkeypatch.setattr(copyBackInternal.time, 'sleep', lambda s: sleeps.append(s))
+
+    class FakeHttpError(Exception):
+        def __init__(self, status, message):
+            super().__init__(message)
+            self.resp = types.SimpleNamespace(status=status)
+
+    #retries 429 and 403 userRateLimitExceeded, then succeeds
+    attempts = {'n': 0}
+    def flaky():
+        attempts['n'] += 1
+        if attempts['n'] == 1:
+            raise FakeHttpError(429, 'Too Many Requests')
+        if attempts['n'] == 2:
+            raise FakeHttpError(403, 'userRateLimitExceeded')
+        if attempts['n'] == 3:
+            raise FakeHttpError(503, 'Backend Error')
+        return 'ok'
+
+    assert copyBackInternal._executeWithRetry(flaky, maxRetries=4, baseDelay=0.5) == 'ok'
+    assert attempts['n'] == 4 and len(sleeps) == 3
+
+    #does NOT retry fatal 403 storageQuotaExceeded or 404
+    sleeps.clear()
+    with pytest.raises(FakeHttpError):
+        copyBackInternal._executeWithRetry(
+            lambda: (_ for _ in ()).throw(FakeHttpError(403, 'storageQuotaExceeded')), maxRetries=3)
+    assert sleeps == []
+    with pytest.raises(FakeHttpError):
+        copyBackInternal._executeWithRetry(
+            lambda: (_ for _ in ()).throw(FakeHttpError(404, 'Not Found')), maxRetries=3)
+    assert sleeps == []
+
+
+def test_copy_back_workers_cli_arg():
+    assert copyBackInternal.parseArgs([]).workers == copyBackInternal.DEFAULT_WORKERS
+    assert copyBackInternal.parseArgs(['--workers', '6']).workers == 6
+    import copyBackFea
+    assert copyBackFea.parseArgs([]).workers == copyBackInternal.DEFAULT_WORKERS
+    assert copyBackFea.parseArgs(['--workers', '2']).workers == 2
+
+
 def test_settings_folder_from_environment(tmp_path, monkeypatch):
     #compute nodes without the head node's home: postScript points CASESETUP_CONFIG at a shared settings folder
     import importlib
