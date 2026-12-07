@@ -185,6 +185,7 @@ class CaseConfig:
     line_style: Optional[str] = None
     marker: Optional[str] = None
     csv_import_config: Optional[Dict[str, Any]] = None
+    transform: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -194,6 +195,7 @@ class CaseConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "CaseConfig":
         """Deserialize from a dictionary."""
         raw_csv_cfg = data.get("csv_import_config")
+        raw_transform = data.get("transform")
         return cls(
             run_id=str(data["run_id"]),
             name=str(data.get("name", data["run_id"])),
@@ -210,6 +212,7 @@ class CaseConfig:
             line_style=data.get("line_style"),
             marker=data.get("marker"),
             csv_import_config=dict(raw_csv_cfg) if isinstance(raw_csv_cfg, dict) else None,
+            transform=dict(raw_transform) if isinstance(raw_transform, dict) else None,
         )
 
 
@@ -339,9 +342,12 @@ def extract_xy_segments(
         return []
 
     y_vals = channel.values_display(unit=display_unit, transform=transform)
+    invert_x = bool(transform is not None and transform.invert_x)
 
     if x_mode == "time":
         x_arr = channel.time_s if channel.time_s is not None else np.arange(n, dtype=np.float64)
+        if invert_x and transform is not None:
+            x_arr, y_vals = _sort_xy(transform.apply_x(x_arr), y_vals)
         return [("", x_arr, y_vals)]
 
     if x_mode == "iteration":
@@ -349,6 +355,8 @@ def extract_xy_segments(
             x_arr = channel.iteration.astype(np.float64)
         else:
             x_arr = np.arange(n, dtype=np.float64)
+        if invert_x and transform is not None:
+            x_arr, y_vals = _sort_xy(transform.apply_x(x_arr), y_vals)
         return [("", x_arr, y_vals)]
 
     if channel.theta_deg is None:
@@ -356,19 +364,29 @@ def extract_xy_segments(
 
     if x_mode == "unwrapped_theta":
         x_arr = transform.apply_theta(channel.theta_deg) if transform is not None else channel.theta_deg
+        if invert_x:
+            x_arr, y_vals = _sort_xy(x_arr, y_vals)
         return [("", x_arr, y_vals)]
 
     theta_wrapped = channel.theta_wrapped_deg(transform=transform)
     if theta_wrapped is None or len(theta_wrapped) == 0:
         return []
 
+    cycle_idx = channel.cycle_idx
+    if invert_x:
+        # Mirroring theta reverses sample order; reverse arrays so theta_wrapped increases monotonically
+        theta_wrapped = theta_wrapped[::-1]
+        y_vals = y_vals[::-1]
+        if cycle_idx is not None:
+            cycle_idx = cycle_idx[::-1]
+
     if x_mode == "crank_angle":
-        if channel.cycle_idx is not None:
-            target_cycle = int(cycle_filter) if cycle_filter is not None else int(np.max(channel.cycle_idx))
-            mask = channel.cycle_idx == target_cycle
+        if cycle_idx is not None:
+            target_cycle = int(cycle_filter) if cycle_filter is not None else int(np.max(cycle_idx))
+            mask = cycle_idx == target_cycle
             if not np.any(mask):
-                target_cycle = int(np.max(channel.cycle_idx))
-                mask = channel.cycle_idx == target_cycle
+                target_cycle = int(np.max(cycle_idx))
+                mask = cycle_idx == target_cycle
             x_seg, y_seg = _sort_xy(theta_wrapped[mask], y_vals[mask])
             return [(f"Cycle {target_cycle}", x_seg, y_seg)]
         segs = _split_wrap_segments(theta_wrapped, y_vals)
@@ -379,11 +397,11 @@ def extract_xy_segments(
         return [(f"Cycle {seg_idx}", x_seg, y_seg)]
 
     # x_mode == "cycle_fold"
-    if channel.cycle_idx is not None:
-        unique_cycles = np.unique(channel.cycle_idx)
+    if cycle_idx is not None:
+        unique_cycles = np.unique(cycle_idx)
         out: List[Tuple[str, np.ndarray, np.ndarray]] = []
         for cyc in unique_cycles:
-            mask = channel.cycle_idx == cyc
+            mask = cycle_idx == cyc
             x_seg, y_seg = _sort_xy(theta_wrapped[mask], y_vals[mask])
             out.append((f"Cycle {int(cyc)}", x_seg, y_seg))
         return out

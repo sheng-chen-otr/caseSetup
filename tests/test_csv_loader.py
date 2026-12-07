@@ -5,7 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from src.core.workspace import CaseConfig
+from src.core.models import RunTransform
+from src.core.workspace import CaseConfig, extract_xy_segments
 from src.io.csv_loader import (
     CsvColumnConfig,
     CsvDataLoader,
@@ -133,8 +134,80 @@ def test_case_config_persists_style_and_csv_config():
         line_style="dashed",
         marker="t",
         csv_import_config={"x_kind": "time", "x_unit": "ms"},
+        transform={"y_scale": -1.0, "invert_x": True},
     )
     restored = CaseConfig.from_dict(cfg.to_dict())
     assert restored.line_style == "dashed"
     assert restored.marker == "t"
     assert restored.csv_import_config == {"x_kind": "time", "x_unit": "ms"}
+    assert restored.transform == {"y_scale": -1.0, "invert_x": True}
+
+
+def test_csv_import_invert_x_and_column_y(tmp_path):
+    csv_file = tmp_path / "dir_test.csv"
+    csv_file.write_text(
+        "Time [s], Torque [N m], Pressure [bar]\n"
+        "0.0, 10.0, 1.0\n"
+        "0.2, 30.0, 2.0\n"
+        "1.0, 50.0, 5.0\n",
+        encoding="utf-8",
+    )
+
+    cfg = CsvImportConfig(
+        header_row=0,
+        x_column="Time [s]",
+        x_kind="time",
+        x_unit="s",
+        invert_x=True,
+        columns=[
+            CsvColumnConfig(
+                source_column="Torque [N m]",
+                channel_name="Torque",
+                source_unit="N*m",
+                invert=True,
+            ),
+            CsvColumnConfig(
+                source_column="Pressure [bar]",
+                channel_name="Pressure",
+                source_unit="bar",
+                invert=False,
+            ),
+        ],
+    )
+    run = CsvDataLoader().load(csv_file, config=cfg)
+    t_ch = run.get_channel("Torque")
+    p_ch = run.get_channel("Pressure")
+    assert t_ch is not None and p_ch is not None
+    # X mirrored across [0.0, 1.0] and sorted ascending: [0.0, 0.8, 1.0]
+    assert np.allclose(t_ch.time_s, [0.0, 0.8, 1.0])
+    # Torque inverted in both X order and Y sign
+    assert np.allclose(t_ch.values_si, [-50.0, -30.0, -10.0])
+    # Pressure reversed in X only, Y stays positive
+    assert np.allclose(p_ch.values_si, [5e5, 2e5, 1e5])
+
+
+def test_live_run_transform_invert_x_and_y(tmp_path):
+    csv_file = tmp_path / "live_flip.csv"
+    csv_file.write_text(
+        "CrankAngle [deg], Torque [N*m]\n"
+        "0.0, 10.0\n"
+        "90.0, 40.0\n"
+        "180.0, 20.0\n"
+        "270.0, -5.0\n",
+        encoding="utf-8",
+    )
+    run = CsvDataLoader().load(csv_file)
+    ch = run.get_channel("Torque")
+    assert ch is not None
+
+    tf = RunTransform(y_scale=-1.0, invert_x=True)
+    tf_rt = RunTransform.from_dict(tf.to_dict())
+    assert tf_rt.invert_x is True
+    assert tf_rt.y_scale == -1.0
+
+    segs = extract_xy_segments(ch, x_mode="crank_angle", transform=tf_rt)
+    assert len(segs) == 1
+    _lbl, xs, ys = segs[0]
+    # [0, 90, 180, 270] mirrored within [0, 270] -> [0, 90, 180, 270] with reversed & negated Y
+    assert np.allclose(xs, [0.0, 90.0, 180.0, 270.0])
+    assert np.allclose(ys, [5.0, -20.0, -40.0, -10.0])

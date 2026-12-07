@@ -36,6 +36,7 @@ class RunTransform:
     y_scale: float = 1.0
     y_offset: float = 0.0
     filter_spec: Optional[Dict[str, Any]] = None
+    invert_x: bool = False
 
     def is_identity(self) -> bool:
         """Return True if this transform leaves all values and phases unchanged."""
@@ -44,6 +45,7 @@ class RunTransform:
             and self.y_scale == 1.0
             and self.y_offset == 0.0
             and self.filter_spec is None
+            and not self.invert_x
         )
 
     def apply_y(self, values: np.ndarray) -> np.ndarray:
@@ -52,11 +54,44 @@ class RunTransform:
             return values
         return values * self.y_scale + self.y_offset
 
+    def apply_x(self, x_values: np.ndarray) -> np.ndarray:
+        """Mirror X-axis values within `[x_min, x_max]` when `invert_x` is enabled."""
+        if not self.invert_x or len(x_values) == 0:
+            return x_values
+        finite = x_values[np.isfinite(x_values)]
+        if len(finite) == 0:
+            return x_values
+        x_min = float(np.min(finite))
+        x_max = float(np.max(finite))
+        return (x_min + x_max) - x_values
+
     def apply_theta(self, theta_deg: np.ndarray) -> np.ndarray:
-        """Apply crank-angle phase offset."""
+        """Apply crank-angle direction inversion and phase offset."""
+        out = self.apply_x(theta_deg) if self.invert_x else theta_deg
         if self.theta_offset_deg == 0.0:
-            return theta_deg
-        return theta_deg + self.theta_offset_deg
+            return out
+        return out + self.theta_offset_deg
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "theta_offset_deg": float(self.theta_offset_deg),
+            "y_scale": float(self.y_scale),
+            "y_offset": float(self.y_offset),
+            "filter_spec": self.filter_spec,
+            "invert_x": bool(self.invert_x),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RunTransform":
+        """Deserialize from a dictionary."""
+        return cls(
+            theta_offset_deg=float(data.get("theta_offset_deg", 0.0)),
+            y_scale=float(data.get("y_scale", 1.0)),
+            y_offset=float(data.get("y_offset", 0.0)),
+            filter_spec=data.get("filter_spec"),
+            invert_x=bool(data.get("invert_x", False)),
+        )
 
 
 @dataclass

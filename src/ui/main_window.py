@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.models import ChannelSeries, TelemetryRun
+from ..core.models import ChannelSeries, RunTransform, TelemetryRun
 from ..core.thermo_math import (
     MathChannelSpec,
     evaluate_math_channel,
@@ -647,6 +647,7 @@ class MainWindow(QMainWindow):
                 line_style=pending_cfg.line_style,
                 marker=pending_cfg.marker,
                 csv_import_config=pending_cfg.csv_import_config,
+                transform=pending_cfg.transform,
                 allow_tab_switch=False,
             )
         else:
@@ -673,6 +674,7 @@ class MainWindow(QMainWindow):
         line_style: Optional[str] = None,
         marker: Optional[str] = None,
         csv_import_config: Optional[Dict[str, object]] = None,
+        transform: Optional[Dict[str, object]] = None,
         allow_tab_switch: bool = True,
     ) -> CaseConfig:
         """Register an already-loaded `TelemetryRun` in the workspace and refresh UI."""
@@ -694,6 +696,9 @@ class MainWindow(QMainWindow):
                     except ValueError:
                         pass
 
+        if transform is not None:
+            run.transform = RunTransform.from_dict(transform)
+
         self.runs[run.run_id] = run
 
         existing = next((c for c in self.workspace.cases if c.run_id == run.run_id), None)
@@ -710,6 +715,7 @@ class MainWindow(QMainWindow):
                 line_style=line_style,
                 marker=marker,
                 csv_import_config=dict(csv_import_config) if csv_import_config is not None else None,
+                transform=dict(transform) if transform is not None else None,
             )
             self.workspace.cases.append(existing)
         else:
@@ -721,6 +727,8 @@ class MainWindow(QMainWindow):
                 existing.marker = marker
             if csv_import_config is not None:
                 existing.csv_import_config = dict(csv_import_config)
+            if transform is not None:
+                existing.transform = dict(transform)
             existing.visible = visible
 
         if self.workspace.baseline_run_id is None:
@@ -763,6 +771,9 @@ class MainWindow(QMainWindow):
                         ch.set_display_unit(disp_unit)
                     except ValueError:
                         pass
+
+        if transform is not None:
+            run.transform = RunTransform.from_dict(transform)
 
         self.runs[run.run_id] = run
         for spec in self.workspace.math_channels:
@@ -904,6 +915,21 @@ class MainWindow(QMainWindow):
         base_act.triggered.connect(lambda _=False, rid=run_id: self._on_baseline_selected(rid, True))
         menu.addAction(base_act)
 
+        run = self.runs.get(run_id)
+        if run is not None:
+            menu.addSeparator()
+            inv_y_act = QAction("Invert Y Sign (-Y)", menu)
+            inv_y_act.setCheckable(True)
+            inv_y_act.setChecked(run.transform.y_scale < 0.0)
+            inv_y_act.toggled.connect(lambda checked, rid=run_id: self._toggle_invert_y(rid, checked))
+            menu.addAction(inv_y_act)
+
+            inv_x_act = QAction("Reverse X Direction", menu)
+            inv_x_act.setCheckable(True)
+            inv_x_act.setChecked(run.transform.invert_x)
+            inv_x_act.toggled.connect(lambda checked, rid=run_id: self._toggle_invert_x(rid, checked))
+            menu.addAction(inv_x_act)
+
         menu.addSeparator()
 
         mot_one_act = QAction("Set Motion File (This Case)…", menu)
@@ -925,6 +951,27 @@ class MainWindow(QMainWindow):
         menu.addAction(rm_act)
 
         menu.exec(self.case_tree.viewport().mapToGlobal(pos))
+
+    def _toggle_invert_y(self, run_id: str, inverted: bool) -> None:
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        mag = abs(run.transform.y_scale) or 1.0
+        run.transform.y_scale = -mag if inverted else mag
+        cfg = next((c for c in self.workspace.cases if c.run_id == run_id), None)
+        if cfg is not None:
+            cfg.transform = run.transform.to_dict()
+        self._refresh_plot_data(preserve_view=True)
+
+    def _toggle_invert_x(self, run_id: str, inverted: bool) -> None:
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        run.transform.invert_x = bool(inverted)
+        cfg = next((c for c in self.workspace.cases if c.run_id == run_id), None)
+        if cfg is not None:
+            cfg.transform = run.transform.to_dict()
+        self._refresh_plot_data(preserve_view=True)
 
     def _set_motion_file(self, run_id: Optional[str]) -> None:
         path, _ = QFileDialog.getOpenFileName(

@@ -45,6 +45,7 @@ class CsvColumnConfig:
     source_unit: str = ""
     dimension: str = ""
     enabled: bool = True
+    invert: bool = False
 
     def __post_init__(self) -> None:
         if not self.channel_name:
@@ -58,6 +59,7 @@ class CsvColumnConfig:
             "source_unit": self.source_unit,
             "dimension": self.dimension,
             "enabled": bool(self.enabled),
+            "invert": bool(self.invert),
         }
 
     @classmethod
@@ -69,6 +71,7 @@ class CsvColumnConfig:
             source_unit=str(data.get("source_unit", "")),
             dimension=str(data.get("dimension", "")),
             enabled=bool(data.get("enabled", True)),
+            invert=bool(data.get("invert", False)),
         )
 
 
@@ -84,6 +87,7 @@ class CsvImportConfig:
     x_column: str = ""
     x_kind: str = "auto"
     x_unit: str = ""
+    invert_x: bool = False
     run_name: str = ""
     source_type: str = "experimental"
     run_mode: str = "transient"
@@ -113,6 +117,7 @@ class CsvImportConfig:
             "x_column": self.x_column,
             "x_kind": self.x_kind,
             "x_unit": self.x_unit,
+            "invert_x": bool(self.invert_x),
             "run_name": self.run_name,
             "source_type": self.source_type,
             "run_mode": self.run_mode,
@@ -134,6 +139,7 @@ class CsvImportConfig:
             x_column=str(data.get("x_column", "")),
             x_kind=str(data.get("x_kind", "auto")),
             x_unit=str(data.get("x_unit", "")),
+            invert_x=bool(data.get("invert_x", False)),
             run_name=str(data.get("run_name", "")),
             source_type=str(data.get("source_type", "experimental")),
             run_mode=str(data.get("run_mode", "transient")),
@@ -545,6 +551,12 @@ class CsvDataLoader(BaseDataLoader):
         data = data[valid_x_mask]
         raw_x = data[:, x_idx]
 
+        if config.invert_x and len(raw_x) > 0:
+            x_min = float(np.min(raw_x))
+            x_max = float(np.max(raw_x))
+            raw_x = ((x_min + x_max) - raw_x)[::-1]
+            data = data[::-1]
+
         time_s, theta_deg, iteration = _convert_x_axis(raw_x, x_kind, x_unit)
 
         # Build column config lookup
@@ -577,6 +589,8 @@ class CsvDataLoader(BaseDataLoader):
 
             u_sym, u_dim, u_verified = _try_resolve_unit(unit_input, dimension=dim_input)
             raw_y = data[:, idx]
+            if cc is not None and cc.invert:
+                raw_y = -raw_y
 
             if u_verified and u_sym:
                 values_si = np.asarray(display_to_si(raw_y, u_sym, dimension=u_dim), dtype=np.float64)

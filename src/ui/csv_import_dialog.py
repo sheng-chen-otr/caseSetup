@@ -125,6 +125,10 @@ class CsvImportDialog(QDialog):
         self.x_unit_combo.addItems(["s", "ms", "us", "min", "deg", "rad", ""])
         x_row.addWidget(QLabel("Unit:", self))
         x_row.addWidget(self.x_unit_combo, 1)
+
+        self.invert_x_check = QCheckBox("Reverse X", self)
+        self.invert_x_check.setToolTip("Mirror X-axis direction (left ↔ right)")
+        x_row.addWidget(self.invert_x_check)
         right_form.addRow("X-Axis Type:", x_row)
 
         style_row = QHBoxLayout()
@@ -205,12 +209,13 @@ class CsvImportDialog(QDialog):
         map_box = QGroupBox("Channel & Unit Mapping", self)
         map_layout = QVBoxLayout(map_box)
         self.mapping_table = QTableWidget(self)
-        self.mapping_table.setColumnCount(5)
+        self.mapping_table.setColumnCount(6)
         self.mapping_table.setHorizontalHeaderLabels(
-            ["Import", "Source Column", "Channel Name", "Canonical Key (Overlay)", "Source Unit"]
+            ["Import", "Source Column", "Channel Name", "Canonical Key (Overlay)", "Source Unit", "Invert (-Y)"]
         )
         self.mapping_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.mapping_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.mapping_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
         map_layout.addWidget(self.mapping_table)
         splitter.addWidget(map_box)
 
@@ -357,6 +362,16 @@ class CsvImportDialog(QDialog):
 
             self.mapping_table.setItem(r_idx, 4, QTableWidgetItem(col_cfg.source_unit))
 
+            inv_chk = QCheckBox(self)
+            inv_chk.setChecked(col_cfg.invert)
+            inv_chk.setToolTip("Negate values (-Y) to invert sign/direction")
+            inv_wrap = QWidget(self)
+            inv_lay = QHBoxLayout(inv_wrap)
+            inv_lay.addWidget(inv_chk)
+            inv_lay.setAlignment(Qt.AlignCenter)
+            inv_lay.setContentsMargins(0, 0, 0, 0)
+            self.mapping_table.setCellWidget(r_idx, 5, inv_wrap)
+
     def get_import_config(self) -> CsvImportConfig:
         """Build a `CsvImportConfig` from the current dialog selections."""
         units_val = self.units_row_spin.value()
@@ -372,6 +387,9 @@ class CsvImportDialog(QDialog):
             name_item = self.mapping_table.item(r_idx, 2)
             canon_combo = self.mapping_table.cellWidget(r_idx, 3)
             unit_item = self.mapping_table.item(r_idx, 4)
+            inv_wrap = self.mapping_table.cellWidget(r_idx, 5)
+            inv_chk = inv_wrap.findChild(QCheckBox) if inv_wrap is not None else None
+            invert = inv_chk.isChecked() if inv_chk is not None else False
 
             src_col = src_item.text() if src_item is not None else ""
             ch_name = name_item.text().strip() if name_item is not None else src_col
@@ -385,6 +403,7 @@ class CsvImportDialog(QDialog):
                     canonical_key=canon_key,
                     source_unit=unit_str,
                     enabled=enabled,
+                    invert=invert,
                 )
             )
 
@@ -398,6 +417,7 @@ class CsvImportDialog(QDialog):
             x_column=str(x_src),
             x_kind=self.x_kind_combo.currentData() or "time",
             x_unit=self.x_unit_combo.currentText().strip(),
+            invert_x=self.invert_x_check.isChecked(),
             run_name=self.run_name_edit.text().strip() or Path(self.csv_path).stem,
             source_type=self.source_type_combo.currentData() or "experimental",
             run_mode=self.run_mode_combo.currentData() or "transient",
