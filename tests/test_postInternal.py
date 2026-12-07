@@ -192,14 +192,14 @@ def test_summary_cycle_ends_half_step_early(tmp_path):
 
 
 def test_completed_cycles_tolerance():
-    #reproduce 0.239969 s at 4.167 Hz with ~2.5e-5 s steps (OpenFOAM stopped 0.47*dt before 1/4.167)
-    t = np.linspace(0.0, 0.239969, 9600)[1:]
+    #reproduce 0.239969129492384 s at 4.167 Hz even when the last steps are tiny (1e-6 s < 1.17e-5 s gap)
+    t = np.array([0.239965, 0.239966, 0.239967, 0.239968, 0.239969129492384])
     gasAvg = np.column_stack([t, np.ones_like(t)])
     assert postInternal.completedCycles(4.167, gasAvg) == 1
     #genuinely incomplete cycle (0.99 cycles) is not rounded up
     tShort = np.linspace(0.0, 0.99/4.167, 4001)[1:]
     assert postInternal.completedCycles(4.167, np.column_stack([tShort, np.ones_like(tShort)])) == 0
-    #crank drive half a step short of 360 deg
+    #crank drive slightly short of 360 deg
     theta = np.arange(0.2, 359.9 + 1e-12, 0.2)
     crank = np.column_stack([np.linspace(0.0, 0.1, len(theta)), theta])
     assert postInternal.completedCycles(10.0, None, crank, 0.0) == 1

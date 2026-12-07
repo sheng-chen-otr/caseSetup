@@ -908,16 +908,16 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
 #----- plots
 
 def completedCycles(freq, gasAvg, crank=None, theta0=None):
-    #complete cycles from t = 0 (or theta0 for crank drive); OpenFOAM's Time::end() stops up to 0.5*deltaT before
-    #endTime, so allow up to one time step (capped at 1 % of a cycle) past the last sample
+    #complete cycles from t = 0 (or theta0 for crank drive); OpenFOAM can stop up to ~1-2 steps before endTime
+    #(Time::end() at 0.5*dt, or crank saWriteNow at 1.7*dt), so allow max(2 steps, 0.1 % of a cycle), capped at 1 %
     if crank is not None:
         dtheta = float(np.max(np.diff(crank[-5:, 1]))) if len(crank) >= 2 else 0.0
-        tol = min(max(dtheta, 0.0), 3.6)
+        tol = min(max(2.0*dtheta, 0.36), 3.6)
         return int(np.floor((crank[-1, 1] - theta0 + tol)/360.0 + 1e-9))
     if gasAvg is None or not freq:
         return 0
     dt = float(np.max(np.diff(gasAvg[-5:, 0]))) if len(gasAvg) >= 2 else 0.0
-    tol = min(max(dt, 0.0), 0.01/freq)
+    tol = min(max(2.0*dt, 1e-3/freq), 0.01/freq)
     return int(np.floor((float(gasAvg[-1, 0]) + tol)*freq + 1e-6))
 
 
