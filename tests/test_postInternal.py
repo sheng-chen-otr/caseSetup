@@ -177,6 +177,34 @@ def test_summary_no_complete_cycle(tmp_path):
     assert s['CYCLES_DONE'] == 0 and s['AVG_ENERGY'] == '' and s['AVG_POWER'] == ''
 
 
+def test_summary_cycle_ends_half_step_early(tmp_path):
+    #OpenFOAM's Time::end() stops up to 0.5*deltaT before endTime (e.g. 0.239969 s at 4.167 Hz)
+    dt = (1.0/FREQ)/4000.0
+    case = makeCase(tmp_path, cycles=1.0 - 0.5*dt*FREQ)
+    s = postInternal.buildSummary(str(case), avgCycles=1)
+    assert s['CYCLES_DONE'] == 1 and s['AVG_CYCLES'] == 1
+    w = 2*math.pi*FREQ
+    work = -DAMP*AMP**2*w**2/(2*FREQ)
+    assert s['AVG_ENERGY'] == pytest.approx(work, rel=2e-3)
+    series = postInternal.cycleSeries(str(case))
+    assert list(series['cycle']) == [1]
+    assert len(postInternal.pvLoops(str(case))) == 1
+
+
+def test_completed_cycles_tolerance():
+    #reproduce 0.239969 s at 4.167 Hz with ~2.5e-5 s steps (OpenFOAM stopped 0.47*dt before 1/4.167)
+    t = np.linspace(0.0, 0.239969, 9600)[1:]
+    gasAvg = np.column_stack([t, np.ones_like(t)])
+    assert postInternal.completedCycles(4.167, gasAvg) == 1
+    #genuinely incomplete cycle (0.99 cycles) is not rounded up
+    tShort = np.linspace(0.0, 0.99/4.167, 4001)[1:]
+    assert postInternal.completedCycles(4.167, np.column_stack([tShort, np.ones_like(tShort)])) == 0
+    #crank drive half a step short of 360 deg
+    theta = np.arange(0.2, 359.9 + 1e-12, 0.2)
+    crank = np.column_stack([np.linspace(0.0, 0.1, len(theta)), theta])
+    assert postInternal.completedCycles(10.0, None, crank, 0.0) == 1
+
+
 def test_summary_csv_round_trip(tmp_path):
     case = makeCase(tmp_path)
     s = postInternal.buildSummary(str(case))
