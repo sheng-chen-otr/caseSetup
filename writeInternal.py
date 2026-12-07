@@ -1304,9 +1304,10 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
 
 
 def getTurbulence(fullCaseSetupDict):
-    #laminar (default) or a RAS model name
+    #laminar (default), a RAS model name, or an IDDES (LES) model name
     model = getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'TURB_MODEL')
     aliases = {'laminar': 'laminar', 'kosst': 'kOmegaSST', 'komegasst': 'kOmegaSST',
+               'kosstiddes': 'kOmegaSSTIDDES', 'komegasstiddes': 'kOmegaSSTIDDES',
                'kepsilon': 'kEpsilon', 'komega': 'kOmega'}
     if model.lower() not in aliases:
         sys.exit('ERROR! TURB_MODEL %s is not supported for internal cases, use one of %s!'
@@ -2938,6 +2939,11 @@ def writeTurbulenceInternal(templateLoc, fullCaseSetupDict):
     print('\n\tWriting turbulenceProperties (%s)...' % (turbModel))
     if turbModel == 'laminar':
         replaceDict = {'SIMULATION_TYPE': 'laminar', 'RAS_BLOCK': ''}
+    elif turbModel.endswith('IDDES'):
+        if isSteady(fullCaseSetupDict):
+            sys.exit('ERROR! TURB_MODEL %s is transient-only (cannot be used with steady SOLVER)!' % (turbModel))
+        replaceDict = {'SIMULATION_TYPE': 'LES',
+                       'RAS_BLOCK': 'LES { LESModel %s; delta IDDESDelta; turbulence on; printCoeffs on; }' % (turbModel)}
     else:
         replaceDict = {'SIMULATION_TYPE': 'RAS',
                        'RAS_BLOCK': 'RAS { RASModel %s; turbulence on; printCoeffs on; }' % (turbModel)}

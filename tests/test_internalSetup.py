@@ -210,9 +210,28 @@ def test_run_times():
 def test_turbulence_aliases():
     full = {'GLOBAL_SIM_CONTROL': {'TURB_MODEL': ['kosst']}}
     assert writeInternal.getTurbulence(full) == 'kOmegaSST'
+    full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['kosstiddes']
+    assert writeInternal.getTurbulence(full) == 'kOmegaSSTIDDES'
+    full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['kOmegaSSTIDDES']
+    assert writeInternal.getTurbulence(full) == 'kOmegaSSTIDDES'
     full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['spalart']
     with pytest.raises(SystemExit):
         writeInternal.getTurbulence(full)
+
+
+def test_write_turbulence_iddes(tmp_path, monkeypatch, repo_root):
+    templateLoc = os.path.join(repo_root, 'setupTemplates', 'internal')
+    monkeypatch.chdir(tmp_path)
+    full = {'GLOBAL_SIM_CONTROL': {'TURB_MODEL': ['kosstiddes'], 'SOLVER': ['rhoPimpleFoam']}}
+    writeInternal.writeTurbulenceInternal(templateLoc, full)
+    text = (tmp_path / 'constant/turbulenceProperties').read_text()
+    assert 'simulationType  LES;' in text
+    assert 'LESModel kOmegaSSTIDDES;' in text
+    assert 'delta IDDESDelta;' in text
+
+    full['GLOBAL_SIM_CONTROL']['SOLVER'] = ['rhoSimpleFoam']
+    with pytest.raises(SystemExit):
+        writeInternal.writeTurbulenceInternal(templateLoc, full)
 
 
 #----- config plumbing
