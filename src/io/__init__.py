@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from .base_loader import BaseDataLoader, LoaderRegistry, default_registry, load_telemetry
 from .cache_manager import ParquetCacheManager, compute_case_fingerprint
+from .csv_loader import (
+    CsvColumnConfig,
+    CsvDataLoader,
+    CsvImportConfig,
+    CsvPreview,
+    inspect_csv_preview,
+)
 from .drive_client import (
     DriveCaseRef,
     DriveDownloadSummary,
@@ -43,6 +50,10 @@ __all__ = [
     "BaseDataLoader",
     "BaseSSHTransport",
     "BaseTailSource",
+    "CsvColumnConfig",
+    "CsvDataLoader",
+    "CsvImportConfig",
+    "CsvPreview",
     "DriveCaseRef",
     "DriveDownloadSummary",
     "DriveItem",
@@ -68,6 +79,7 @@ __all__ = [
     "compute_case_fingerprint",
     "create_ssh_transport",
     "default_registry",
+    "inspect_csv_preview",
     "is_tailable_relative_path",
     "load_drive_settings",
     "load_telemetry",

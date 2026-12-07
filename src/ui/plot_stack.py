@@ -308,7 +308,21 @@ class PlotPaneWidget(QWidget):
                 )
                 if not segments:
                     continue
-                pen_style = Qt.DashLine if run.source_type == "experimental" else Qt.SolidLine
+                _LINE_STYLE_MAP = {
+                    "solid": Qt.SolidLine,
+                    "dashed": Qt.DashLine,
+                    "dotted": Qt.DotLine,
+                    "dashdot": Qt.DashDotLine,
+                }
+                if case_cfg.line_style in _LINE_STYLE_MAP:
+                    pen_style = _LINE_STYLE_MAP[case_cfg.line_style]
+                else:
+                    pen_style = Qt.DashLine if run.source_type == "experimental" else Qt.SolidLine
+                marker_sym = (
+                    case_cfg.marker
+                    if (case_cfg.marker and case_cfg.marker != "none")
+                    else None
+                )
                 for seg_idx, (_seg_label, x_arr, y_arr) in enumerate(segments):
                     is_last = seg_idx == len(segments) - 1
                     width = 1.6 if is_last else 1.0
@@ -318,7 +332,18 @@ class PlotPaneWidget(QWidget):
                     qcolor.setAlpha(alpha)
                     pen = pg.mkPen(qcolor, width=width, style=pen_style)
                     y_plot = np.where(y_arr > 0.0, y_arr, np.nan) if self.config.y_log else y_arr
-                    self.plot_item.plot(x_arr, y_plot, pen=pen)
+                    if marker_sym and is_last:
+                        self.plot_item.plot(
+                            x_arr,
+                            y_plot,
+                            pen=pen,
+                            symbol=marker_sym,
+                            symbolSize=6,
+                            symbolBrush=pg.mkBrush(qcolor),
+                            symbolPen=pg.mkPen(qcolor),
+                        )
+                    else:
+                        self.plot_item.plot(x_arr, y_plot, pen=pen)
                     if is_last:
                         self._rendered.append(
                             _RenderedSeries(

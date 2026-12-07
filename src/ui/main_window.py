@@ -59,10 +59,12 @@ from ..core.workspace import (
 )
 from ..io.base_loader import default_registry
 from ..io.cache_manager import ParquetCacheManager
+from ..io.csv_loader import CsvDataLoader, CsvImportConfig
 from ..io.internal_loader import InternalSetupLoader, apply_motion_file_to_run
 from ..io.ssh_tailer import SSHTailSource
 from ..io.tail_source import IncrementalTailSession, LocalTailSource, TailPollResult
 from .cluster_monitor_dialog import ClusterMonitorDialog, ClusterTailRequest
+from .csv_import_dialog import CsvImportDialog
 from .cursor_table import CursorTableWidget, format_value
 from .doe_scatter import DOEScatterWidget
 from .drive_browser_dialog import DriveBrowserDialog
@@ -195,7 +197,7 @@ class _DetachedWorksheetWindow(QMainWindow):
         self._redocked = False
         self._shutting_down = False
 
-        self.setWindowTitle(f"{ws.name} — internalSetup Telemetry Analyzer")
+        self.setWindowTitle(f"{ws.name} — caseSetup Post Viewer")
         self.resize(1100, 720)
 
         toolbar = QToolBar("Worksheet", self)
@@ -238,7 +240,7 @@ class MainWindow(QMainWindow):
         cache_manager: Optional[ParquetCacheManager] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("internalSetup Telemetry Analyzer")
+        self.setWindowTitle("caseSetup Post Viewer")
         self.resize(1400, 880)
 
         self.workspace: WorkspaceState = WorkspaceState.default_workspace()
@@ -276,6 +278,10 @@ class MainWindow(QMainWindow):
         drive_act = QAction("Open from Google Drive…", self)
         drive_act.triggered.connect(self._open_drive_dialog)
         file_menu.addAction(drive_act)
+
+        import_csv_act = QAction("Import CSV…", self)
+        import_csv_act.triggered.connect(self._import_csv_dialog)
+        file_menu.addAction(import_csv_act)
 
         doe_act = QAction("Scan DOE Job Folder…", self)
         doe_act.triggered.connect(self._open_doe_scan_dialog)
@@ -335,6 +341,11 @@ class MainWindow(QMainWindow):
         self.open_btn = QPushButton("Open Case…", self)
         self.open_btn.clicked.connect(self._open_case_dialog)
         toolbar.addWidget(self.open_btn)
+
+        self.import_csv_btn = QPushButton("Import CSV…", self)
+        self.import_csv_btn.setToolTip("Import an external CSV/TSV dataset for comparison")
+        self.import_csv_btn.clicked.connect(self._import_csv_dialog)
+        toolbar.addWidget(self.import_csv_btn)
 
         self.drive_btn = QPushButton("Drive…", self)
         self.drive_btn.clicked.connect(self._open_drive_dialog)
@@ -633,6 +644,9 @@ class MainWindow(QMainWindow):
                 visible=pending_cfg.visible,
                 source_unit_overrides=pending_cfg.source_unit_overrides,
                 display_unit_overrides=pending_cfg.display_unit_overrides,
+                line_style=pending_cfg.line_style,
+                marker=pending_cfg.marker,
+                csv_import_config=pending_cfg.csv_import_config,
                 allow_tab_switch=False,
             )
         else:
@@ -656,6 +670,9 @@ class MainWindow(QMainWindow):
         visible: bool = True,
         source_unit_overrides: Optional[Dict[str, str]] = None,
         display_unit_overrides: Optional[Dict[str, str]] = None,
+        line_style: Optional[str] = None,
+        marker: Optional[str] = None,
+        csv_import_config: Optional[Dict[str, object]] = None,
         allow_tab_switch: bool = True,
     ) -> CaseConfig:
         """Register an already-loaded `TelemetryRun` in the workspace and refresh UI."""
@@ -690,11 +707,20 @@ class MainWindow(QMainWindow):
                 visible=visible,
                 source_unit_overrides=dict(source_unit_overrides or {}),
                 display_unit_overrides=dict(display_unit_overrides or {}),
+                line_style=line_style,
+                marker=marker,
+                csv_import_config=dict(csv_import_config) if csv_import_config is not None else None,
             )
             self.workspace.cases.append(existing)
         else:
             if color is not None:
                 existing.color = color
+            if line_style is not None:
+                existing.line_style = line_style
+            if marker is not None:
+                existing.marker = marker
+            if csv_import_config is not None:
+                existing.csv_import_config = dict(csv_import_config)
             existing.visible = visible
 
         if self.workspace.baseline_run_id is None:
@@ -1705,6 +1731,49 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "Open Case Directory")
         if folder:
             self.load_case_async(folder)
+
+    def import_csv(
+        self,
+        path: Union[str, Path],
+        config: Optional[CsvImportConfig] = None,
+    ) -> CaseConfig:
+        """Load an external CSV/TSV file with `config` and add it as a comparison run."""
+        loader = CsvDataLoader()
+        run = loader.load(path, config=config)
+        cfg_dict = config.to_dict() if config is not None else None
+        line_style = config.line_style if config is not None else "dashed"
+        marker = config.marker if config is not None else "o"
+        case_cfg = self.add_run(
+            run,
+            line_style=line_style,
+            marker=marker,
+            csv_import_config=cfg_dict,
+        )
+        self.statusBar().showMessage(f"Imported CSV: {run.name} ({len(run.channels)} channels)")
+        self.case_loaded.emit(run.run_id)
+        return case_cfg
+
+    def _import_csv_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import CSV / TSV Telemetry",
+            "",
+            "CSV / TSV Files (*.csv *.tsv);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            dlg = CsvImportDialog(path, parent=self)
+        except Exception as exc:  # pragma: no cover
+            QMessageBox.warning(self, "CSV Preview Error", str(exc))
+            return
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        cfg = dlg.get_import_config()
+        try:
+            self.import_csv(path, config=cfg)
+        except Exception as exc:  # pragma: no cover
+            QMessageBox.warning(self, "CSV Import Error", str(exc))
 
     def _save_workspace_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(

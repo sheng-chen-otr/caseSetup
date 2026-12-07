@@ -182,6 +182,9 @@ class CaseConfig:
     source_unit_overrides: Dict[str, str] = field(default_factory=dict)
     display_unit_overrides: Dict[str, str] = field(default_factory=dict)
     motion_file_override: Optional[str] = None
+    line_style: Optional[str] = None
+    marker: Optional[str] = None
+    csv_import_config: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -190,6 +193,7 @@ class CaseConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CaseConfig":
         """Deserialize from a dictionary."""
+        raw_csv_cfg = data.get("csv_import_config")
         return cls(
             run_id=str(data["run_id"]),
             name=str(data.get("name", data["run_id"])),
@@ -203,6 +207,9 @@ class CaseConfig:
                 str(k): str(v) for k, v in data.get("display_unit_overrides", {}).items()
             },
             motion_file_override=data.get("motion_file_override"),
+            line_style=data.get("line_style"),
+            marker=data.get("marker"),
+            csv_import_config=dict(raw_csv_cfg) if isinstance(raw_csv_cfg, dict) else None,
         )
 
 
