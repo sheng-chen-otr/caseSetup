@@ -22,6 +22,7 @@ and limitations.
 
 import os
 import sys
+import shutil
 import configparser
 
 import numpy as np
@@ -321,7 +322,10 @@ def cleanUpCaseSetup(geomDict, writeCaseSetupDict, fullCaseSetupDict, addonKeyWo
 
 
 #links each geometry from jobPath/02_reference/MSH into constant/triSurface
-def linkGeomFiles(geomDict, caseDir, jobPath):
+def linkGeomFiles(geomDict, caseDir, jobPath, clean=False):
+    triDir = os.path.join(caseDir, 'constant', 'triSurface')
+    if clean and os.path.isdir(triDir):
+        shutil.rmtree(triDir)
     #have to check if constant/triSurface folder exists
     if os.path.exists("%s/constant" % (caseDir)):
         if os.path.exists("%s/constant/triSurface" % (caseDir)):

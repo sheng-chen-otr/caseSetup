@@ -159,3 +159,22 @@ def test_writeNewCaseSetup_writes_only_starter_sections(tmp_path, templateLoc):
     text = (tmp_path / 'caseSetup').read_text()
     assert '[DEFAULTS]' in text and '[GEOMETRY]' in text
     assert '[GLOBAL_CONTROL]' not in text
+
+
+def test_link_geom_files_clean_removes_stale_entries(tmp_path, monkeypatch):
+    job = tmp_path / 'job'
+    msh = job / '02_reference' / 'MSH'
+    case = job / 'CASES' / 'case01'
+    tri = case / 'constant' / 'triSurface'
+    msh.mkdir(parents=True)
+    tri.mkdir(parents=True)
+    (msh / 'WALL-new.stl').write_text('solid s\nendsolid s\n')
+    (tri / 'MOVE-old-gap.stl').write_text('stale')
+    (tri / 'combined.fms').write_text('stale')
+
+    monkeypatch.chdir(case)
+    setupCore.linkGeomFiles({'WALL-new.stl': {'scale': '1'}}, str(case), str(job), clean=True)
+
+    assert not (tri / 'MOVE-old-gap.stl').exists()
+    assert not (tri / 'combined.fms').exists()
+    assert (tri / 'WALL-new.stl').is_symlink()

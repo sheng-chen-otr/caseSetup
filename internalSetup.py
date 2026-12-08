@@ -292,7 +292,7 @@ def main(argv=None):
     probes = writeInternal.getProbes(fullCaseSetupDict, caseDir)
     lines = writeInternal.getLines(fullCaseSetupDict, caseDir)
 
-    setupCore.linkGeomFiles(geomDict, caseDir, jobPath)
+    setupCore.linkGeomFiles(geomDict, caseDir, jobPath, clean=True)
     writeInternal.writeSampleGeometry(samples, mshDir)
     if motionInfo:
         motionInfo['edgeRefs'] = edgeRefs
