@@ -374,6 +374,132 @@ def readMesherSettings(caseDir='.'):
     return settings
 
 
+def stripEmptyPatches(caseDir='.'):
+    #remove 0-face physical patches from constant/polyMesh/boundary so mapFieldsPar -consistent
+    #never falls back to calculatedFvPatchField on empty cfMesh patches
+    polyDir = os.path.join(caseDir, 'constant', 'polyMesh')
+    path, opener = None, None
+    for name, fn in (('boundary', open), ('boundary.gz', gzip.open)):
+        cand = os.path.join(polyDir, name)
+        if os.path.isfile(cand):
+            path, opener = cand, fn
+            break
+    if path is None:
+        return []
+    with opener(path, 'rt', encoding='utf-8', errors='replace') as f:
+        text = f.read()
+
+    #skip comments and FoamFile header block to locate the top-level "<count> ("
+    n = len(text)
+    i = 0
+
+    def skipWsComments(pos):
+        while pos < n:
+            if text[pos].isspace():
+                pos += 1
+            elif text.startswith('//', pos):
+                nl = text.find('\n', pos)
+                pos = n if nl == -1 else nl + 1
+            elif text.startswith('/*', pos):
+                end = text.find('*/', pos + 2)
+                pos = n if end == -1 else end + 2
+            else:
+                break
+        return pos
+
+    def skipBlock(pos):
+        #pos points at '{'
+        depth = 0
+        while pos < n:
+            if text.startswith('//', pos):
+                nl = text.find('\n', pos)
+                pos = n if nl == -1 else nl + 1
+            elif text.startswith('/*', pos):
+                end = text.find('*/', pos + 2)
+                pos = n if end == -1 else end + 2
+            elif text[pos] == '{':
+                depth += 1
+                pos += 1
+            elif text[pos] == '}':
+                depth -= 1
+                pos += 1
+                if depth == 0:
+                    return pos
+            else:
+                pos += 1
+        return pos
+
+    i = skipWsComments(i)
+    if text.startswith('FoamFile', i):
+        brace = text.find('{', i)
+        if brace != -1:
+            i = skipBlock(brace)
+    i = skipWsComments(i)
+    mCount = re.match(r'(\d+)', text[i:])
+    if not mCount:
+        return []
+    countStart = i
+    countEnd = i + mCount.end()
+    j = skipWsComments(countEnd)
+    if j >= n or text[j] != '(':
+        return []
+    listStart = j + 1
+
+    #parse patch entries inside (...)
+    entries = []
+    pos = listStart
+    while pos < n:
+        pos = skipWsComments(pos)
+        if pos >= n or text[pos] == ')':
+            break
+        entryStart = pos
+        if text[pos] == '"':
+            qEnd = text.find('"', pos + 1)
+            if qEnd == -1:
+                return []
+            patchName = text[pos + 1:qEnd]
+            pos = qEnd + 1
+        else:
+            mName = re.match(r'[^\s{}()]+', text[pos:])
+            if not mName:
+                return []
+            patchName = mName.group(0)
+            pos += mName.end()
+        pos = skipWsComments(pos)
+        if pos >= n or text[pos] != '{':
+            return []
+        bodyStart = pos
+        pos = skipBlock(pos)
+        body = text[bodyStart:pos]
+        entries.append((patchName, body, text[entryStart:pos]))
+    if pos >= n or text[pos] != ')':
+        return []
+    listEnd = pos
+
+    keepTypes = ('processor', 'processorCyclic', 'cyclic', 'cyclicAMI')
+    kept = []
+    removed = []
+    for patchName, body, raw in entries:
+        mFaces = re.search(r'\bnFaces\s+(\d+)\s*;', body)
+        mType = re.search(r'\btype\s+(\w+)\s*;', body)
+        nFaces = int(mFaces.group(1)) if mFaces else -1
+        pType = mType.group(1) if mType else ''
+        if nFaces == 0 and pType not in keepTypes:
+            removed.append(patchName)
+        else:
+            kept.append(raw)
+
+    if not removed:
+        return []
+
+    inner = '\n' + '\n'.join('    ' + raw.lstrip() for raw in kept) + '\n' if kept else '\n'
+    newText = text[:countStart] + str(len(kept)) + text[countEnd:listStart] + inner + text[listEnd:]
+    with opener(path, 'wt', encoding='utf-8') as f:
+        f.write(newText)
+    print('stripped %d empty patch(es) from %s: %s' % (len(removed), path, ', '.join(removed)))
+    return removed
+
+
 def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4', threads=16,
                    motionZones=(), execDir=None, hasTopoSet=True, decompose=True, improveQuality=True):
     #ordered cfMesh meshing pipeline: no decomposePar before cartesianMesh, OMP_NUM_THREADS=1 in MPI
@@ -420,6 +546,13 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
             'env': {'OMP_NUM_THREADS': str(threads)},
             'log': 'log.improveMeshQuality',
         })
+    steps.append({
+        'name': 'stripEmptyPatches',
+        'cmd': [],
+        'env': {},
+        'log': 'log.stripEmptyPatches',
+        'stripEmptyPatches': True,
+    })
     steps.append({'name': 'checkMesh', 'cmd': ['checkMesh'], 'env': {}, 'log': 'log.checkMesh'})
     if hasTopoSet:
         steps.append({'name': 'topoSet', 'cmd': ['topoSet'], 'env': {}, 'log': 'log.topoSet'})
@@ -506,6 +639,15 @@ def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, paralle
                 if os.path.isdir(path):
                     shutil.rmtree(path)
             continue
+        if step.get('stripEmptyPatches'):
+            removed = stripEmptyPatches(segDir)
+            if step.get('log'):
+                with open(os.path.join(segDir, step['log']), 'w') as f:
+                    if removed:
+                        f.write('stripped %d empty patch(es): %s\n' % (len(removed), ', '.join(removed)))
+                    else:
+                        f.write('no empty patches found\n')
+            continue
         runEnv = os.environ.copy()
         runEnv.update(step.get('env', {}))
         res = subprocess.run(step['cmd'], cwd=segDir, env=runEnv,
@@ -544,6 +686,8 @@ def main(argv):
         predeformPrep(argv[1] if len(argv) == 2 else '.')
     elif len(argv) in (1, 2) and argv[0] == 'predeform-apply':
         predeformApply(argv[1] if len(argv) == 2 else '.')
+    elif len(argv) in (1, 2) and argv[0] == 'strip-empty-patches':
+        stripEmptyPatches(argv[1] if len(argv) == 2 else '.')
     elif argv and argv[0] == 'build-cfmesh':
         parser = argparse.ArgumentParser(prog='remeshRun.py build-cfmesh')
         parser.add_argument('seg')
@@ -561,7 +705,8 @@ def main(argv):
                            decompose=not args.no_decompose, dryRun=args.dry_run)
     else:
         sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | '
-                 'predeform-prep [dir] | predeform-apply [dir] | build-cfmesh <seg> [options]')
+                 'predeform-prep [dir] | predeform-apply [dir] | strip-empty-patches [dir] | '
+                 'build-cfmesh <seg> [options]')
 
 
 if __name__ == '__main__':

@@ -4623,6 +4623,10 @@ def _cfmeshRunSteps(cfg, skipSteps, runDict):
         "> log.improveMeshQuality 2>&1; "
         "if [ $? != 0 ]; then echo 'improveMeshQuality failed'; exit 1; fi;" % (cfg['threads']))
     steps.append(
+        "echo 'stripping 0-face patches...'; "
+        "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' strip-empty-patches . > log.stripEmptyPatches 2>&1; "
+        "if [ $? != 0 ]; then cat log.stripEmptyPatches; exit 1; fi;")
+    steps.append(
         "echo 'running checkMesh...'; checkMesh > log.checkMesh 2>&1; grep -E 'cells:|Failed|Mesh OK' log.checkMesh; "
         "if grep -q 'Zero or negative cell volume' log.checkMesh; then "
         "echo 'ERROR: negative cell volumes in the mesh, see log.checkMesh and log.cartesianMesh'; exit 1; fi;")

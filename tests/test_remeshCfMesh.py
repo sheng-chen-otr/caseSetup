@@ -72,6 +72,7 @@ def testCfMeshCommandsParallel():
         'reconstructParMesh',
         'cleanupProcessors',
         'improveMeshQuality',
+        'stripEmptyPatches',
         'checkMesh',
         'topoSet',
         'reorderFaceZones',
@@ -91,11 +92,12 @@ def testCfMeshCommandsParallel():
         '-nSurfaceIterations', '5', '-qualityThreshold', '0.1',
     ]
     assert plan[4]['env'] == {'OMP_NUM_THREADS': '16'}
-    assert plan[7]['cmd'] == [
+    assert plan[5]['stripEmptyPatches'] is True
+    assert plan[8]['cmd'] == [
         'python3', '/opt/caseSetup/meshUtilities/reorderFaceZones.py', 'pistonFaces', 'valveFaces',
     ]
-    assert plan[8]['cmd'] == ['renumberMesh', '-overwrite']
-    assert plan[9]['cmd'] == ['decomposePar', '-force', '-constant']
+    assert plan[9]['cmd'] == ['renumberMesh', '-overwrite']
+    assert plan[10]['cmd'] == ['decomposePar', '-force', '-constant']
 
 
 def testCfMeshCommandsSerial():
@@ -109,7 +111,10 @@ def testCfMeshCommandsSerial():
         decompose=False,
     )
     names = [s['name'] for s in plan]
-    assert names == ['surfaceFeatureEdges', 'cartesianMesh', 'improveMeshQuality', 'checkMesh', 'renumberMesh']
+    assert names == [
+        'surfaceFeatureEdges', 'cartesianMesh', 'improveMeshQuality',
+        'stripEmptyPatches', 'checkMesh', 'renumberMesh',
+    ]
     assert plan[1]['cmd'] == ['cartesianMesh']
     assert plan[1]['env'] == {'OMP_NUM_THREADS': '12'}
     assert plan[2]['env'] == {'OMP_NUM_THREADS': '12'}
@@ -127,7 +132,7 @@ def testBuildCfMeshSegmentDryRunPreservesMeshDict(tmp_path):
     plan = remeshRun.buildCfMeshSegment('seg02', caseDir=caseDir, dryRun=True)
     assert [s['name'] for s in plan] == [
         'surfaceFeatureEdges', 'cartesianMesh', 'reconstructParMesh', 'cleanupProcessors',
-        'improveMeshQuality', 'checkMesh', 'topoSet', 'renumberMesh', 'decomposePar',
+        'improveMeshQuality', 'stripEmptyPatches', 'checkMesh', 'topoSet', 'renumberMesh', 'decomposePar',
     ]
     assert (tmp_path / 'meshes' / 'seg02' / 'system' / 'meshDict').read_text() == segMeshDict
     assert (tmp_path / 'meshes' / 'seg02' / 'system' / 'controlDict').read_text() == 'endTime 10;\n'
@@ -197,3 +202,66 @@ def testRemeshRunNextPrepareGraftOnCfMeshSegment(tmp_path, monkeypatch):
     assert (tmp_path / 'processor0' / '0.01' / 'polyMesh' / 'points0').exists()
     assert (tmp_path / 'constant' / 'dynamicMeshDict').read_text() == 'seg02;\n'
     assert remeshRun.nextStep() == 'solve seg02 0.01'
+
+
+def testStripEmptyPatchesRemovesZeroFaceWallsAndKeepsCoupled(tmp_path):
+    boundary = '''FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       polyBoundaryMesh;
+    location    "constant/polyMesh";
+    object      boundary;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+4
+(
+    WALL-ch_hot
+    {
+        type            wall;
+        inGroups        1(wall);
+        nFaces          120;
+        startFace       1000;
+    }
+    MOVE-displacer-90_displacer-90-side
+    {
+        type            wall;
+        inGroups        1(wall);
+        nFaces          0;
+        startFace       1120;
+    }
+    MOVE-displacer-90_displacer-90-hot
+    {
+        type            wall;
+        inGroups        1(wall);
+        nFaces          80;
+        startFace       1120;
+    }
+    procBoundary0to1
+    {
+        type            processor;
+        nFaces          0;
+        startFace       1200;
+        matchTolerance  0.0001;
+        myProcNo        0;
+        neighbProcNo    1;
+    }
+)
+'''
+    bPath = tmp_path / 'constant' / 'polyMesh' / 'boundary'
+    writeFile(str(bPath), boundary)
+
+    removed = remeshRun.stripEmptyPatches(str(tmp_path))
+    assert removed == ['MOVE-displacer-90_displacer-90-side']
+
+    updated = bPath.read_text()
+    assert '\n3\n(' in updated
+    assert 'MOVE-displacer-90_displacer-90-side' not in updated
+    assert 'WALL-ch_hot' in updated
+    assert 'MOVE-displacer-90_displacer-90-hot' in updated
+    assert 'procBoundary0to1' in updated
+
+    #second call is a no-op
+    assert remeshRun.stripEmptyPatches(str(tmp_path)) == []
+
