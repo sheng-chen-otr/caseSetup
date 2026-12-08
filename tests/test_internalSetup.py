@@ -1349,6 +1349,56 @@ def test_porous_fiber_deforming(tmp_path, monkeypatch, repo_root):
         writeInternal.getPorous(geomDict, full)
 
 
+def test_porous_in_plane_conduction(tmp_path, monkeypatch, repo_root):
+    (tmp_path / 'constant').mkdir()
+    (tmp_path / 'system').mkdir()
+    monkeypatch.chdir(tmp_path)
+    #wireMesh with CONDUCTION = yes, OUT_OF_PLANE_DIR = auto (E1 x E2), IN_PLANE_K = auto -> 0.5*(1 - eps)*SOLID_K
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', RESISTANCE='wireMesh', POROSITY='0.8',
+                                              WIRE_DIA='1e-4', REF_VELOCITY='2', HEAT='solved', HA='auto',
+                                              SOLID_K='16.2', CONDUCTION='yes', OUT_OF_PLANE_DIR='auto',
+                                              IN_PLANE_K='auto', OUT_OF_PLANE_K='0',
+                                              WALL_CONTACT_PIDS='Wall', WALL_CONTACT='0.5')
+    zone = writeInternal.getPorous(geomDict, full)[0]
+    assert zone['conduction']['nOut'] == pytest.approx([0.0, 0.0, 1.0])
+    assert zone['conduction']['kInPlane'] == pytest.approx(0.5*0.2*16.2)
+    assert zone['conduction']['kOutOfPlane'] == pytest.approx(0.0)
+    assert zone['conduction']['contactPids'] == ['Wall'] and zone['conduction']['contact'] == pytest.approx(0.5)
+    writeInternal.writeFvOptionsInternal([zone], full, {})
+    text = (tmp_path / 'constant/fvOptions').read_text()
+    assert 'const scalar kInPlane = 1.62;' in text
+    assert 'const scalar kOutOfPlane = 0;' in text
+    assert 'const vector nOut(0, 0, 1);' in text
+    assert 'kInPlane*max(scalar(0), 1 - c2) + kOutOfPlane*c2' in text
+    assert 'contactKeys.append(word("wall"));' in text
+    assert 'IOobject("Qwall_" + zoneName' in text and text.count('#{') == text.count('#}')
+    writeInternal.writeFunctionObjectsInternal({}, full, {'bodies': [], 'zones': [], 'porOwners': {}}, [zone])
+    assert '(Qwall_POR-matrix);' in (tmp_path / 'system/internalFunctionObjects').read_text()
+    #explicit OUT_OF_PLANE_DIR (normalized), IN_PLANE_K and OUT_OF_PLANE_K
+    full['POR-matrix']['OUT_OF_PLANE_DIR'] = ['2', '0', '0']
+    full['POR-matrix']['IN_PLANE_K'] = ['3.5']
+    full['POR-matrix']['OUT_OF_PLANE_K'] = ['0.4']
+    zone2 = writeInternal.getPorous(geomDict, full)[0]
+    assert zone2['conduction']['nOut'] == pytest.approx([1.0, 0.0, 0.0])
+    assert zone2['conduction']['kInPlane'] == pytest.approx(3.5)
+    assert zone2['conduction']['kOutOfPlane'] == pytest.approx(0.4)
+    writeInternal.writeFvOptionsInternal([zone2], full, {})
+    text2 = (tmp_path / 'constant/fvOptions').read_text()
+    assert 'const vector nOut(1, 0, 0);' in text2 and 'const scalar kOutOfPlane = 0.4;' in text2
+    #out-of-plane-only conduction (kInPlane = 0, kOutOfPlane > 0) uses kRef = kOutOfPlane
+    full['POR-matrix']['IN_PLANE_K'] = ['0']
+    full['POR-matrix']['OUT_OF_PLANE_K'] = ['0.5']
+    zone3 = writeInternal.getPorous(geomDict, full)[0]
+    writeInternal.writeFvOptionsInternal([zone3], full, {})
+    assert 'const scalar kRef = 0.5;' in (tmp_path / 'constant/fvOptions').read_text()
+    #CONDUCTION = no omits conduction
+    full['POR-matrix']['CONDUCTION'] = ['no']
+    zone_off = writeInternal.getPorous(geomDict, full)[0]
+    assert 'conduction' not in zone_off
+    writeInternal.writeFvOptionsInternal([zone_off], full, {})
+    assert 'kInPlane' not in (tmp_path / 'constant/fvOptions').read_text()
+
+
 def test_warm_start(tmp_path, monkeypatch, repo_root):
     monkeypatch.chdir(tmp_path)
     templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', HEAT='solved', HA='2e4', SOLID_T='600 300')

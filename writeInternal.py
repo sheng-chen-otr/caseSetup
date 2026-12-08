@@ -2279,6 +2279,39 @@ def getPorous(geomDict, fullCaseSetupDict):
                 zone['fiber']['cs'] = number('SOLID_CP')
             elif heat == 'solved':
                 zone['Cs'] = (1.0 - number('POROSITY'))*number('SOLID_RHO')*number('SOLID_CP')
+                condFlag = setup.get('CONDUCTION', ['no'])[0].lower()
+                if condFlag not in ('yes', 'no'):
+                    sys.exit('ERROR! [%s] CONDUCTION must be yes or no!' % (name))
+                if condFlag == 'yes':
+                    dirSetting = [v for v in setup.get('OUT_OF_PLANE_DIR', ['auto']) if v != '']
+                    if not dirSetting or dirSetting[0].lower() == 'auto':
+                        nOut = np.cross(np.array(zone['e1'], dtype=float), np.array(zone['e2'], dtype=float))
+                    else:
+                        nOut = np.array(number('OUT_OF_PLANE_DIR', 3), dtype=float)
+                    norm = float(np.linalg.norm(nOut))
+                    if norm <= 0:
+                        sys.exit('ERROR! [%s] OUT_OF_PLANE_DIR (or E1 x E2) must be a non-zero vector!' % (name))
+                    nOut = (nOut / norm).tolist()
+                    inPlaneK = setup.get('IN_PLANE_K', ['auto'])[0].lower()
+                    if inPlaneK == 'auto':
+                        eps = porosity if resistance == 'wireMesh' else number('POROSITY')
+                        solidK = number('SOLID_K')
+                        if not 0 < eps < 1 or solidK < 0:
+                            sys.exit('ERROR! [%s] CONDUCTION with IN_PLANE_K auto needs 0 < POROSITY < 1 and SOLID_K >= 0' % (name))
+                        kInPlane = 0.5*(1.0 - eps)*solidK
+                    else:
+                        kInPlane = number('IN_PLANE_K')
+                        if kInPlane < 0:
+                            sys.exit('ERROR! [%s] IN_PLANE_K must be >= 0' % (name))
+                    kOutOfPlane = number('OUT_OF_PLANE_K') if [v for v in setup.get('OUT_OF_PLANE_K', ['0']) if v != ''] else 0.0
+                    if kOutOfPlane < 0:
+                        sys.exit('ERROR! [%s] OUT_OF_PLANE_K must be >= 0' % (name))
+                    contactPids = [k for k in setup.get('WALL_CONTACT_PIDS', ['']) if k != '']
+                    contact = float(setup.get('WALL_CONTACT', ['1'])[0] or 0)
+                    if not 0 <= contact <= 1:
+                        sys.exit('ERROR! [%s] WALL_CONTACT must be between 0 and 1' % (name))
+                    zone['conduction'] = {'nOut': nOut, 'kInPlane': kInPlane, 'kOutOfPlane': kOutOfPlane,
+                                          'contactPids': contactPids, 'contact': contact}
             matrixT = ('%g K' % (zone['Ts'][0]) if zone['Ts'][0] == zone['Ts'][1]
                        else '%g K (-z end) to %g K (+z end), linear' % tuple(zone['Ts']))
             if 'fiber' in zone:
@@ -2289,6 +2322,12 @@ def getPorous(geomDict, fullCaseSetupDict):
                       % (name, heat, 'per cell (Gedeon-Wood screens, local velocity)' if zone.get('haLocal')
                          else '%.4g W/m3/K' % (zone['ha']), matrixT,
                          ', (1-eps)*rhos*cs %.4g J/m3/K' % (zone['Cs']) if heat == 'solved' else ' (fixed)'))
+                if zone.get('conduction'):
+                    cond = zone['conduction']
+                    print('\t\t\tconduction: in-plane %.4g W/m/K, out-of-plane %.4g W/m/K along (%g %g %g), wall contact %s'
+                          % (cond['kInPlane'], cond['kOutOfPlane'], cond['nOut'][0], cond['nOut'][1], cond['nOut'][2],
+                             '%s (factor %g)' % (' '.join(cond['contactPids']), cond['contact'])
+                             if cond['contactPids'] else 'none'))
         porous.append(zone)
     return porous
 
@@ -2345,6 +2384,13 @@ def porousHeatSource(zone, cv, props=None):
         cellCode = ''
         velocity = ''
         hE = 'hEff'
+    condFields = ''
+    if zone.get('conduction'):
+        condFields = '''
+                (new volScalarField(IOobject("kEff_" + zoneName, now, m), m,
+                    dimensionedScalar(dimPower/dimLength/dimTemperature, Zero)))->store();
+                (new volScalarField(IOobject("Qwall_" + zoneName, now, m), m,
+                    dimensionedScalar(dimPower/dimVolume, Zero)))->store();'''
     addSup = '''        codeAddSupRho
         #{
 %s
@@ -2388,7 +2434,7 @@ def porousHeatSource(zone, cv, props=None):
                 (new volScalarField(IOobject("eLin_" + zoneName, now, m), m,
                     dimensionedScalar(dimEnergy/dimMass, Zero)))->store();
                 (new volScalarField(IOobject("TLin_" + zoneName, now, m), m,
-                    dimensionedScalar(dimTemperature, Zero)))->store();%s
+                    dimensionedScalar(dimTemperature, Zero)))->store();%s%s
             }
 %s%s
             //new time step: the matrix temperature at the end of the last step is the old level
@@ -2413,7 +2459,7 @@ def porousHeatSource(zone, cv, props=None):
                 diag[c] -= k*V[c];
                 source[c] -= (%s*(TsOld[c] - T[c]) + k*e[c])*V[c];
             }
-        #};''' % (addConstants, zone['Ts'][0], zone['Ts'][1], hEffInit, lookups, velocity, kLine, cellCode, hE)
+        #};''' % (addConstants, zone['Ts'][0], zone['Ts'][1], hEffInit, condFields, lookups, velocity, kLine, cellCode, hE)
     correct = '''        codeCorrect
         #{
 %s
@@ -2433,7 +2479,8 @@ def porousHeatSource(zone, cv, props=None):
                     Ts[c] = TsOld[c] - Qs[c]*dt/Cs;
                 }
             }
-        #};''' % (constants, lookups, hE)
+%s
+        #};''' % (constants, lookups, hE, matrixConductionCode(zone))
     lines = ['%sHeat' % (name), '{', '    type            scalarCodedSource;', '    name            %sHeat;' % (name),
              '    scalarCodedSourceCoeffs', '    {', '        selectionMode   cellZone;',
              '        cellZone        %s;' % (zone['name']), '        fields          (e);', '',
@@ -2785,28 +2832,19 @@ def porousFiberDragSource(zone, props, incompressible, nu, rhoInf):
     return '\n'.join(lines)
 
 
-def fiberConductionCode(zone):
-    #C++ (codeCorrect of the fibre heat source, after the gas-fibre exchange): heat through the fibre bed, conduction
-    #along the fibres k_s*phi/3 plus radiation 16 sigma Ts^3 dw/(3 phi), between neighbouring zone cells (processor faces
-    #included, conservative) and from the walls whose patch names contain a WALL_CONTACT_PIDS keyword (wall T, contact
-    #factor on the conductance over the cell-centre distance). Explicit, sub-cycled to dt*sum(G)/C <= 0.4.
-    #Qwall_<zone> = heat from the walls (W/m3, an extra heat input for energy balances). Ts is reset from TsOld before
-    #this on every call (outer correctors), so the step is not applied twice
-    fiber = zone['fiber']
-    if zone['heat'] != 'solved' or (fiber['ks'] <= 0 and not fiber['radiation'] and not fiber['contactPids']):
-        return ''
-    keys = '\n'.join('                contactKeys.append(word("%s"));' % (k.lower()) for k in fiber['contactPids'])
-    return '''            //heat through the fibre bed and from the walls it touches
+def _solidConductionCode(extraConsts, kEffSetupCpp, faceFactorCpp, contactPids, contact):
+    #shared explicit sub-cycled solid conduction C++ block (used by randomFiber isotropic conduction and wireMesh
+    #in-plane conduction). Explicit, sub-cycled to dt*sum(G)/C <= 0.4. Ts is reset from TsOld before this on every
+    #call (outer correctors), so the step is not applied twice
+    keys = '\n'.join('                contactKeys.append(word("%s"));' % (k.lower()) for k in contactPids)
+    return '''            //solid-matrix conduction (sub-cycled explicit) and optional wall contact
             {
                 volScalarField& kEff = const_cast<volScalarField&>(m.lookupObject<volScalarField>("kEff_" + zoneName));
                 volScalarField& Qwall = const_cast<volScalarField&>(m.lookupObject<volScalarField>("Qwall_" + zoneName));
                 const volScalarField& Tgas = m.lookupObject<volScalarField>("T");
-                const scalar dw = %.9g;
-                const scalar ks = %.9g;
                 const scalar contact = %.9g;
-                const bool radiation = %s;
-                const scalar sigma = 5.670374e-8;
                 wordList contactKeys;
+%s
 %s
                 const scalarField& V = m.V();
                 const labelUList& own = m.owner();
@@ -2816,17 +2854,12 @@ def fiberConductionCode(zone):
                 kEff.primitiveFieldRef() = 0;
                 Qwall.primitiveFieldRef() = 0;
                 scalarField Cs(m.nCells(), 0);
-                forAll(zoneCells, i)
-                {
-                    const label c = zoneCells[i];
-                    const scalar phiC = max(solidFrac[c], scalar(0));
-                    if (phiC > 1e-9)
-                    {
-                        kEff[c] = ks*phiC/3 + (radiation ? 16*sigma*pow3(Ts[c])*dw/(3*phiC) : 0);
-                        Cs[c] = phiC*rhoCs*V[c];
-                    }
-                }
+%s
                 kEff.correctBoundaryConditions();
+                auto faceFactor = [&](const vector& dVec) -> scalar
+                {
+                    %s
+                };
                 //face conductances (W/K): between zone cells (harmonic k), processor faces, wall contact
                 scalarField Gi(own.size(), 0);
                 forAll(own, f)
@@ -2835,7 +2868,12 @@ def fiberConductionCode(zone):
                     const scalar kN = kEff[nei[f]];
                     if (kP > 0 && kN > 0)
                     {
-                        Gi[f] = 2*kP*kN/(kP + kN)*magSf[f]/mag(C[nei[f]] - C[own[f]]);
+                        const vector d = C[nei[f]] - C[own[f]];
+                        const scalar dMag = mag(d);
+                        if (dMag > VSMALL)
+                        {
+                            Gi[f] = 2*kP*kN/(kP + kN)*faceFactor(d)*magSf[f]/dMag;
+                        }
                     }
                 }
                 const fvBoundaryMesh& patches = m.boundary();
@@ -2855,7 +2893,11 @@ def fiberConductionCode(zone):
                         {
                             if (kP[i] > 0 && kN[i] > 0)
                             {
-                                Gb[p][i] = 2*kP[i]*kN[i]/(kP[i] + kN[i])*pp.magSf()[i]/mag(d[i]);
+                                const scalar dMag = mag(d[i]);
+                                if (dMag > VSMALL)
+                                {
+                                    Gb[p][i] = 2*kP[i]*kN[i]/(kP[i] + kN[i])*faceFactor(d[i])*pp.magSf()[i]/dMag;
+                                }
                             }
                         }
                         continue;
@@ -2878,7 +2920,11 @@ def fiberConductionCode(zone):
                         {
                             if (kP[i] > 0)
                             {
-                                Gb[p][i] = contact*kP[i]*pp.magSf()[i]/mag(d[i]);
+                                const scalar dMag = mag(d[i]);
+                                if (dMag > VSMALL)
+                                {
+                                    Gb[p][i] = contact*kP[i]*faceFactor(d[i])*pp.magSf()[i]/dMag;
+                                }
                             }
                         }
                     }
@@ -2962,7 +3008,61 @@ def fiberConductionCode(zone):
                     }
                 }
                 Ts.correctBoundaryConditions();
-            }''' % (fiber['dw'], fiber['ks'], fiber['contact'], 'true' if fiber['radiation'] else 'false', keys)
+            }''' % (contact, keys, extraConsts, kEffSetupCpp, faceFactorCpp)
+
+
+def matrixConductionCode(zone):
+    #anisotropic solid-matrix conduction: kInPlane perpendicular to nOut, kOutOfPlane along nOut
+    cond = zone.get('conduction')
+    if not cond or zone['heat'] != 'solved':
+        return ''
+    kIn, kOut = cond['kInPlane'], cond['kOutOfPlane']
+    kRef = max(kIn, kOut)
+    if kRef <= 0:
+        return ''
+    nOut = cond['nOut']
+    extraConsts = '''                const scalar kInPlane = %.9g;
+                const scalar kOutOfPlane = %.9g;
+                const scalar kRef = %.9g;
+                const vector nOut(%.9g, %.9g, %.9g);''' % (kIn, kOut, kRef, nOut[0], nOut[1], nOut[2])
+    kEffSetupCpp = '''                const scalar csPerVol = %.9g;
+                forAll(zoneCells, i)
+                {
+                    const label c = zoneCells[i];
+                    kEff[c] = kRef;
+                    Cs[c] = csPerVol*V[c];
+                }''' % (zone['Cs'])
+    faceFactorCpp = ('const scalar c2 = sqr((dVec & nOut)/mag(dVec)); '
+                     'return (kInPlane*max(scalar(0), 1 - c2) + kOutOfPlane*c2)/kRef;')
+    return _solidConductionCode(extraConsts, kEffSetupCpp, faceFactorCpp, cond['contactPids'], cond['contact'])
+
+
+def fiberConductionCode(zone):
+    #C++ (codeCorrect of the fibre heat source, after the gas-fibre exchange): heat through the fibre bed, conduction
+    #along the fibres k_s*phi/3 plus radiation 16 sigma Ts^3 dw/(3 phi), between neighbouring zone cells (processor faces
+    #included, conservative) and from the walls whose patch names contain a WALL_CONTACT_PIDS keyword (wall T, contact
+    #factor on the conductance over the cell-centre distance). Explicit, sub-cycled to dt*sum(G)/C <= 0.4.
+    #Qwall_<zone> = heat from the walls (W/m3, an extra heat input for energy balances). Ts is reset from TsOld before
+    #this on every call (outer correctors), so the step is not applied twice
+    fiber = zone['fiber']
+    if zone['heat'] != 'solved' or (fiber['ks'] <= 0 and not fiber['radiation'] and not fiber['contactPids']):
+        return ''
+    extraConsts = '''                const scalar dw = %.9g;
+                const scalar ks = %.9g;
+                const bool radiation = %s;
+                const scalar sigma = 5.670374e-8;''' % (fiber['dw'], fiber['ks'], 'true' if fiber['radiation'] else 'false')
+    kEffSetupCpp = '''                forAll(zoneCells, i)
+                {
+                    const label c = zoneCells[i];
+                    const scalar phiC = max(solidFrac[c], scalar(0));
+                    if (phiC > 1e-9)
+                    {
+                        kEff[c] = ks*phiC/3 + (radiation ? 16*sigma*pow3(Ts[c])*dw/(3*phiC) : 0);
+                        Cs[c] = phiC*rhoCs*V[c];
+                    }
+                }'''
+    return _solidConductionCode(extraConsts, kEffSetupCpp, 'return scalar(1);',
+                                fiber['contactPids'], fiber['contact'])
 
 
 def porousFiberHeatSource(zone, props, cv):
@@ -3621,11 +3721,15 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
         if 'fiber' in zone:
             fos.append(functionObject('fiber_%s' % (zone['name']), cellZone + [('operation', 'volIntegrate;'),
                                                                         ('fields', '(solidFrac_%s);' % (zone['name']))]))
-            #heat from the walls the fibres touch (W, into the fibres; the gas gets it through porHeatToGas)
+            #heat from the walls the matrix touches (W, into the matrix; the gas gets it through porHeatToGas)
             if zone['heat'] == 'solved' and zone['fiber']['contactPids']:
                 fos.append(functionObject('porWallToFiber_%s' % (zone['name']),
                                           cellZone + [('operation', 'volIntegrate;'),
                                                       ('fields', '(Qwall_%s);' % (zone['name']))]))
+        elif zone.get('conduction') and zone['conduction']['contactPids']:
+            fos.append(functionObject('porWallToMatrix_%s' % (zone['name']),
+                                      cellZone + [('operation', 'volIntegrate;'),
+                                                  ('fields', '(Qwall_%s);' % (zone['name']))]))
         fos.append(functionObject('por_%s' % (zone['name']), cellZone + [('operation', 'volAverage;'),
                                                                        ('fields', '(%s);' % (' '.join(fields)))]))
     #steady: initial residuals per iteration for the convergence plot
