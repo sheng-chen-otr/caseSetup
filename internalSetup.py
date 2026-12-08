@@ -23,6 +23,7 @@ import os
 import sys
 import shutil
 import argparse
+import configparser
 
 import setupCore
 from setupCore import __version__
@@ -95,6 +96,59 @@ def findPidBodies(pidDict):
 #U_DEFAULT / T_DEFAULT blank = the file's defaults
 FROM_UNUSED = ('BC_GROUPS', 'MESH_GROUPS')
 FROM_BLANK = ('U_DEFAULT', 'T_DEFAULT')
+
+#default keys for non-geometry sampling sections ([PROBES] / [PROBES-<name>] and [LINES] / [LINES-<name>])
+PROBES_DEFAULTS = [
+    ('FILE', 'required'),
+    ('UNITS', 'm'),
+    ('FIELDS', 'auto'),
+    ('FIXED_LOCATIONS', 'yes'),
+    ('N_POINTS', '20'),
+    ('WRITE_CONTROL', 'timeStep'),
+    ('WRITE_INTERVAL', '1'),
+]
+LINES_DEFAULTS = [
+    ('FILE', 'required'),
+    ('UNITS', 'm'),
+    ('TYPE', 'lineUniform'),
+    ('FIELDS', 'auto'),
+    ('N_POINTS', '50'),
+    ('INTERPOLATION', 'cellPoint'),
+    ('AXIS', 'auto'),
+    ('WRITE_CONTROL', 'writeTime'),
+    ('WRITE_INTERVAL', '1'),
+]
+
+
+def isProbeSection(section):
+    return section == 'PROBES' or section.startswith('PROBES-')
+
+
+def isLineSection(section):
+    return section == 'LINES' or section.startswith('LINES-')
+
+
+def fillProbeLineSections(writeCaseSetupDict, fullCaseSetupDict, caseDir, configName='internalSetup'):
+    #pick up even empty [PROBES*] / [LINES*] sections from the file and populate missing defaults
+    rawSections = []
+    cfgPath = os.path.join(caseDir, configName)
+    if os.path.isfile(cfgPath):
+        cfg = configparser.ConfigParser()
+        cfg.optionxform = str
+        with open(cfgPath) as fh:
+            cfg.read_file(fh)
+        rawSections = [s for s in cfg.sections() if isProbeSection(s) or isLineSection(s)]
+    sections = list(rawSections)
+    for s in writeCaseSetupDict:
+        if (isProbeSection(s) or isLineSection(s)) and s not in sections:
+            sections.append(s)
+    updateFlag = False
+    for section in sections:
+        defaults = PROBES_DEFAULTS if isProbeSection(section) else LINES_DEFAULTS
+        if setupCore.fillAddonSection(writeCaseSetupDict, section, defaults, keepExtra=True):
+            updateFlag = True
+        fullCaseSetupDict[section] = writeCaseSetupDict[section]
+    return sections, updateFlag
 
 
 def fromItems(moveItems):
@@ -216,8 +270,9 @@ def main(argv=None):
     for section in fromSections:
         if setupCore.fillAddonSection(writeCaseSetupDict, section, fromItems(moveItems), keepExtra=True):
             updateFlag = True
-    probeLineSections = [s for s in writeCaseSetupDict
-                         if s in ('PROBES', 'LINES') or s.startswith(('PROBES-', 'LINES-'))]
+    probeLineSections, plUpdated = fillProbeLineSections(writeCaseSetupDict, fullCaseSetupDict, caseDir, configName)
+    if plUpdated:
+        updateFlag = True
     setupCore.cleanUpCaseSetup(geomDict, writeCaseSetupDict, fullCaseSetupDict, addonKeyWords,
                                fromSections + probeLineSections)
     setupCore.writeToCaseSetup(writeCaseSetupDict, caseDir, configName, updateFlag)

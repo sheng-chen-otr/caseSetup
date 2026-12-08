@@ -151,6 +151,27 @@ def test_cleanup_preserves_probes_and_lines():
     assert "SMP-stale" not in write_dict
 
 
+def test_empty_probes_and_lines_sections_auto_populate(tmp_path):
+    (tmp_path / "internalSetup").write_text(
+        "[PROBES-rakes]\n\n"
+        "[LINES-profiles]\n"
+        "FILE = lines.csv\n",
+        encoding="utf-8",
+    )
+    write_dict = {"LINES-profiles": {"FILE": ["lines.csv"]}}
+    full_dict = dict(write_dict)
+    sections, updated = internalSetup.fillProbeLineSections(write_dict, full_dict, str(tmp_path))
+    assert updated is True
+    assert sections == ["PROBES-rakes", "LINES-profiles"]
+    assert write_dict["PROBES-rakes"]["FILE"] == ["required"]
+    assert write_dict["PROBES-rakes"]["UNITS"] == ["m"]
+    assert write_dict["PROBES-rakes"]["FIXED_LOCATIONS"] == ["yes"]
+    assert write_dict["LINES-profiles"]["FILE"] == ["lines.csv"]
+    assert write_dict["LINES-profiles"]["TYPE"] == ["lineUniform"]
+    assert write_dict["LINES-profiles"]["N_POINTS"] == ["50"]
+    assert write_dict["LINES-profiles"]["WRITE_CONTROL"] == ["writeTime"]
+
+
 def test_internal_loader_ingests_probes_and_masks_vgreat(tmp_path):
     try:
         from src.io.internal_loader import InternalSetupLoader
