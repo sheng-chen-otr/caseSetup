@@ -489,7 +489,7 @@ def test_gsheet_stage_status_hooks(tmp_path, monkeypatch, repo_root):
             assert f'"{stage}"' in run
         assert '"Failed ($GSHEET_STAGE)"' in run
         assert '"Motion check"' in motion and '"Motion check done"' in motion
-        assert '"Post-processing"' in post and '"Done"' in post and '"Post failed"' in post
+        assert '"Post-processing"' in post and '"Complete"' in post and '"Post failed"' in post
         for name in ('runScript', 'motionCheckScript', 'postScript'):
             assert subprocess.run(['bash', '-n', str(case / name)]).returncode == 0
     #GSHEET = False omits all status hooks; EXPORT = none omits Exporting status hook

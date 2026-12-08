@@ -713,7 +713,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
         summary['RUN_DATE'] = formatDate(min(starts)) if starts else ''
         if logEnded(logs[-1]):
             summary['COMPLETION_DATE'] = formatDate(datetime.datetime.fromtimestamp(os.path.getmtime(logs[-1])))
-    summary['STATUS'] = 'Done' if summary['COMPLETION_DATE'] else 'Incomplete'
+    summary['STATUS'] = 'Complete' if summary['COMPLETION_DATE'] else 'Incomplete'
     exportTime = logDuration(os.path.join(caseDir, 'log.foamToEnsight')) if os.path.isfile(os.path.join(caseDir, 'log.foamToEnsight')) else None
 
     #run status: complete cycles from t = 0 (the motion tables start at 0), by crank angle for DRIVE crank

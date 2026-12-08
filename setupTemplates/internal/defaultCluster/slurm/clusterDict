@@ -64,7 +64,7 @@
         "images": "if ls EnSight/*.case > /dev/null 2>&1; then echo 'running pvPostInternal (images)...'; (unset $(env | grep -oE '^(SLURM|PMI|PMIX)_[^=]*'); PYTHONUNBUFFERED=1 <PVBATCH> --force-offscreen-rendering '<EXEC_DIR>/postUtilities/pvPostInternal.py') > log.pvPostInternal 2>&1; if [ $? != 0 ]; then echo 'pvPostInternal failed, see log.pvPostInternal'; STATUS=1; fi; else echo 'no EnSight export, no images'; fi;",
         "movies": "if [ -d postProcessing/images ]; then echo 'making videos...'; python3 '<EXEC_DIR>/postUtilities/imagesToMovies.py' > log.imagesToMovies 2>&1; if [ $? != 0 ]; then echo 'imagesToMovies failed, see log.imagesToMovies'; STATUS=1; fi; fi;",
         "copyBack": "echo 'copying the run data back to Drive...'; (if [ -n \"<POST_ENV>\" ]; then source <POST_ENV>/bin/activate; fi; export CASESETUP_CONFIG=<POST_CONFIG>; python3 '<EXEC_DIR>/postUtilities/copyBackInternal.py') > log.copyBackInternal 2>&1; if [ $? != 0 ]; then echo 'copy back failed, see log.copyBackInternal'; STATUS=1; fi;",
-        "gsheetDone": "if [ \"$STATUS\" -ne 0 ]; then _gsheet_status \"Post failed\"; else _gsheet_status \"Done\"; fi;",
+        "gsheetDone": "if [ \"$STATUS\" -ne 0 ]; then _gsheet_status \"Post failed\"; else _gsheet_status \"Complete\"; fi;",
         "done": "echo 'post done'; exit $STATUS;"
     },
     "submit": {

@@ -51,7 +51,7 @@
         "gsheet": "echo 'pushing the summary to the gsheet...'; python3 '<EXEC_DIR>/postUtilities/gsheetInternal.py' --config ~/openFoam/.config/caseSetup/pushConfig.ini > log.gsheetInternal 2>&1; if [ $? != 0 ]; then echo 'gsheet push failed, see log.gsheetInternal'; STATUS=1; fi;",
         "images": "if ls EnSight/*.case > /dev/null 2>&1; then echo 'running pvPostInternal (images)...'; ~/openFoam/CODEHOST/SOFTWARES/PV5111HLOS/bin/pvbatch --force-offscreen-rendering '<EXEC_DIR>/postUtilities/pvPostInternal.py' > log.pvPostInternal 2>&1; if [ $? != 0 ]; then echo 'pvPostInternal failed, see log.pvPostInternal'; STATUS=1; fi; else echo 'no EnSight export, no images'; fi;",
         "movies": "if [ -d postProcessing/images ]; then echo 'making videos...'; python3 '<EXEC_DIR>/postUtilities/imagesToMovies.py' > log.imagesToMovies 2>&1; if [ $? != 0 ]; then echo 'imagesToMovies failed, see log.imagesToMovies'; STATUS=1; fi; fi;",
-        "gsheetDone": "if [ \"$STATUS\" -ne 0 ]; then _gsheet_status \"Post failed\"; else _gsheet_status \"Done\"; fi;",
+        "gsheetDone": "if [ \"$STATUS\" -ne 0 ]; then _gsheet_status \"Post failed\"; else _gsheet_status \"Complete\"; fi;",
         "done": "echo 'post done'; exit $STATUS;"
     },
     "submit": {
