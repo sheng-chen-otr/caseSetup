@@ -1780,6 +1780,260 @@ def writeSampleGeometry(samples, mshDir, triDir=os.path.join('constant', 'triSur
         motionUtilities.writeStlTriangles(os.path.join(triDir, s['surfaceFile']), scaled)
 
 
+#----- point probes (PROBES / PROBES-<name>) and line samples (LINES / LINES-<name>)
+
+probeUnitScales = {'m': 1.0, 'mm': 1e-3}
+lineTypes = ('lineUniform', 'lineCell')
+lineInterpolations = ('cellPoint', 'cell', 'cellPointFace', 'pointMVC', 'cellPatchConstrained')
+lineAxes = ('auto', 'x', 'y', 'z', 'xyz', 'distance')
+
+
+def _sanitizeFoIdentifier(name):
+    #safe OpenFOAM dictionary / space-free identifier
+    clean = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(name).strip()).strip('_')
+    return clean or 'item'
+
+
+def _resolveCaseCsv(section, setup, caseDir):
+    #FILE path (absolute, ~ and $VARS expanded, relative paths from the case directory)
+    value = ' '.join(v for v in setup.get('FILE', ['']) if v != '').strip()
+    if value in ('', 'required'):
+        sys.exit('ERROR! [%s] FILE is required: path to the csv (absolute, or relative to the case directory)' % (section))
+    path = os.path.expandvars(os.path.expanduser(value))
+    if not os.path.isabs(path):
+        path = os.path.join(caseDir, path)
+    path = os.path.normpath(path)
+    if not os.path.isfile(path):
+        sys.exit('ERROR! [%s] FILE %s not found (looked for %s)' % (section, value, path))
+    return path
+
+
+def _parseSamplingCommon(section, setup, defaultFields, defaultWriteControl):
+    unitsRaw = ''.join(setup.get('UNITS', ['m'])).strip().lower() or 'm'
+    if unitsRaw not in probeUnitScales:
+        sys.exit('ERROR! [%s] UNITS must be one of %s, got %s!' % (section, ' | '.join(probeUnitScales), unitsRaw))
+    scale = probeUnitScales[unitsRaw]
+    fields = [v for v in setup.get('FIELDS', ['auto']) if v != '']
+    if not fields or (len(fields) == 1 and fields[0].lower() == 'auto'):
+        fields = list(defaultFields)
+    writeControl = ''.join(setup.get('WRITE_CONTROL', [defaultWriteControl])).strip() or defaultWriteControl
+    if writeControl not in ('timeStep', 'writeTime'):
+        sys.exit('ERROR! [%s] WRITE_CONTROL must be timeStep or writeTime, got %s!' % (section, writeControl))
+    wiRaw = ''.join(setup.get('WRITE_INTERVAL', ['1'])).strip() or '1'
+    try:
+        writeInterval = int(wiRaw)
+    except ValueError:
+        writeInterval = 0
+    if writeInterval < 1:
+        sys.exit('ERROR! [%s] WRITE_INTERVAL must be a positive integer, got %s!' % (section, wiRaw))
+    return scale, fields, writeControl, writeInterval
+
+
+def _readCsvRows(path, section):
+    with open(path, 'r', encoding='utf-8-sig', newline='') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            sys.exit('ERROR! [%s] CSV %s has no header row!' % (section, path))
+        rows = []
+        for raw in reader:
+            cleaned = {}
+            for k, v in raw.items():
+                if k is None:
+                    continue
+                cleaned[k.strip().lower()] = (v or '').strip()
+            if any(cleaned.values()):
+                rows.append(cleaned)
+    if not rows:
+        sys.exit('ERROR! [%s] CSV %s has no data rows!' % (section, path))
+    return rows
+
+
+def _autoLineAxis(start, end):
+    dx, dy, dz = abs(end[0] - start[0]), abs(end[1] - start[1]), abs(end[2] - start[2])
+    tol = 1e-12
+    if dx <= tol and dy <= tol and dz > tol:
+        return 'z'
+    if dx <= tol and dz <= tol and dy > tol:
+        return 'y'
+    if dy <= tol and dz <= tol and dx > tol:
+        return 'x'
+    return 'distance'
+
+
+def getProbes(fullCaseSetupDict, caseDir='.'):
+    #parse [PROBES] / [PROBES-<name>] sections; CSV may be point rows (x,y,z) or line-rake rows (x0,y0,z0,x1,y1,z1)
+    probes = []
+    sections = [s for s in fullCaseSetupDict if s == 'PROBES' or s.startswith('PROBES-')]
+    if not sections:
+        return probes
+    print('\n\tSetting up probes...')
+    incompressible = getFlow(fullCaseSetupDict) == 'incompressible'
+    defaultFields = ['p', 'U'] if incompressible else ['p', 'T', 'U', 'rho']
+    for section in sections:
+        setup = fullCaseSetupDict[section]
+        path = _resolveCaseCsv(section, setup, caseDir)
+        scale, fields, writeControl, writeInterval = _parseSamplingCommon(section, setup, defaultFields, 'timeStep')
+        flRaw = ''.join(setup.get('FIXED_LOCATIONS', ['yes'])).strip().lower() or 'yes'
+        if flRaw not in ('yes', 'no', 'true', 'false'):
+            sys.exit('ERROR! [%s] FIXED_LOCATIONS must be yes or no, got %s!' % (section, flRaw))
+        fixedLocations = flRaw in ('yes', 'true')
+        npRaw = ''.join(setup.get('N_POINTS', ['20'])).strip() or '20'
+        try:
+            defaultN = int(npRaw)
+        except ValueError:
+            defaultN = 0
+        if defaultN < 1:
+            sys.exit('ERROR! [%s] N_POINTS must be a positive integer, got %s!' % (section, npRaw))
+
+        rows = _readCsvRows(path, section)
+        cols = set(rows[0].keys())
+        isPoints = {'x', 'y', 'z'}.issubset(cols)
+        isLines = {'x0', 'y0', 'z0', 'x1', 'y1', 'z1'}.issubset(cols)
+        if not isPoints and not isLines:
+            sys.exit('ERROR! [%s] CSV %s must have columns (x,y,z) or (x0,y0,z0,x1,y1,z1), got %s!'
+                     % (section, path, sorted(cols)))
+
+        points = []
+        usedNames = set()
+
+        def _uniqueName(rawName):
+            base = _sanitizeFoIdentifier(rawName)
+            cand = base
+            suffix = 1
+            while cand in usedNames:
+                cand = '%s_%d' % (base, suffix)
+                suffix += 1
+            usedNames.add(cand)
+            return cand
+
+        if isPoints:
+            for idx, row in enumerate(rows):
+                try:
+                    xyz = (float(row['x']) * scale, float(row['y']) * scale, float(row['z']) * scale)
+                except ValueError:
+                    sys.exit('ERROR! [%s] invalid coordinates in row %d of %s!' % (section, idx + 2, path))
+                rawName = row.get('name') or ('p%d' % idx)
+                if row.get('group') and not rawName.startswith(row['group']):
+                    rawName = '%s_%s' % (row['group'], rawName)
+                points.append({'name': _uniqueName(rawName), 'xyz': xyz})
+        else:
+            for idx, row in enumerate(rows):
+                try:
+                    p0 = np.array([float(row['x0']), float(row['y0']), float(row['z0'])], dtype=float) * scale
+                    p1 = np.array([float(row['x1']), float(row['y1']), float(row['z1'])], dtype=float) * scale
+                except ValueError:
+                    sys.exit('ERROR! [%s] invalid line coordinates in row %d of %s!' % (section, idx + 2, path))
+                nStr = row.get('npoints', '')
+                try:
+                    nPts = int(nStr) if nStr else defaultN
+                except ValueError:
+                    nPts = 0
+                if nPts < 1:
+                    sys.exit('ERROR! [%s] invalid nPoints %r in row %d of %s!' % (section, nStr, idx + 2, path))
+                baseName = row.get('name') or ('line%d' % idx)
+                if nPts == 1:
+                    pts = [0.5 * (p0 + p1)]
+                else:
+                    pts = [p0 + (p1 - p0) * (k / float(nPts - 1)) for k in range(nPts)]
+                for k, pt in enumerate(pts):
+                    pname = baseName if nPts == 1 else '%s_%d' % (baseName, k)
+                    points.append({'name': _uniqueName(pname), 'xyz': (float(pt[0]), float(pt[1]), float(pt[2]))})
+
+        shortName = section[len('PROBES-'):] if section.startswith('PROBES-') else ''
+        foName = 'probes_%s' % (_sanitizeFoIdentifier(shortName)) if shortName else 'probes'
+        probes.append({
+            'section': section, 'foName': foName, 'file': path, 'fields': fields,
+            'fixedLocations': fixedLocations, 'points': points,
+            'writeControl': writeControl, 'writeInterval': writeInterval,
+        })
+        print('\t\t%s (%s): %d probe(s), fields (%s), fixedLocations %s, %s'
+              % (section, foName, len(points), ' '.join(fields), 'true' if fixedLocations else 'false',
+                 'writeTime' if writeControl == 'writeTime' else 'every %d step(s)' % (writeInterval)))
+    return probes
+
+
+def getLines(fullCaseSetupDict, caseDir='.'):
+    #parse [LINES] / [LINES-<name>] sections -> OpenFOAM sets function objects (lineUniform / lineCell)
+    linesGroups = []
+    sections = [s for s in fullCaseSetupDict if s == 'LINES' or s.startswith('LINES-')]
+    if not sections:
+        return linesGroups
+    print('\n\tSetting up sample lines...')
+    incompressible = getFlow(fullCaseSetupDict) == 'incompressible'
+    defaultFields = ['p', 'U'] if incompressible else ['p', 'T', 'U', 'rho']
+    for section in sections:
+        setup = fullCaseSetupDict[section]
+        path = _resolveCaseCsv(section, setup, caseDir)
+        scale, fields, writeControl, writeInterval = _parseSamplingCommon(section, setup, defaultFields, 'writeTime')
+        lineType = ''.join(setup.get('TYPE', ['lineUniform'])).strip() or 'lineUniform'
+        if lineType not in lineTypes:
+            sys.exit('ERROR! [%s] TYPE must be one of %s, got %s!' % (section, ' | '.join(lineTypes), lineType))
+        interp = ''.join(setup.get('INTERPOLATION', ['cellPoint'])).strip() or 'cellPoint'
+        if interp not in lineInterpolations:
+            sys.exit('ERROR! [%s] INTERPOLATION must be one of %s, got %s!'
+                     % (section, ' | '.join(lineInterpolations), interp))
+        axisDefault = ''.join(setup.get('AXIS', ['auto'])).strip() or 'auto'
+        if axisDefault not in lineAxes:
+            sys.exit('ERROR! [%s] AXIS must be one of %s, got %s!' % (section, ' | '.join(lineAxes), axisDefault))
+        npRaw = ''.join(setup.get('N_POINTS', ['50'])).strip() or '50'
+        try:
+            defaultN = int(npRaw)
+        except ValueError:
+            defaultN = 0
+        if lineType == 'lineUniform' and defaultN < 2:
+            sys.exit('ERROR! [%s] N_POINTS must be an integer >= 2 for lineUniform, got %s!' % (section, npRaw))
+
+        rows = _readCsvRows(path, section)
+        cols = set(rows[0].keys())
+        if not {'x0', 'y0', 'z0', 'x1', 'y1', 'z1'}.issubset(cols):
+            sys.exit('ERROR! [%s] CSV %s must have columns (x0,y0,z0,x1,y1,z1), got %s!'
+                     % (section, path, sorted(cols)))
+
+        lines = []
+        usedNames = set()
+        for idx, row in enumerate(rows):
+            try:
+                start = (float(row['x0']) * scale, float(row['y0']) * scale, float(row['z0']) * scale)
+                end = (float(row['x1']) * scale, float(row['y1']) * scale, float(row['z1']) * scale)
+            except ValueError:
+                sys.exit('ERROR! [%s] invalid line coordinates in row %d of %s!' % (section, idx + 2, path))
+            if math.dist(start, end) <= 1e-12:
+                sys.exit('ERROR! [%s] line in row %d of %s has zero length!' % (section, idx + 2, path))
+            nStr = row.get('npoints', '')
+            try:
+                nPts = int(nStr) if nStr else defaultN
+            except ValueError:
+                nPts = 0
+            if lineType == 'lineUniform' and nPts < 2:
+                sys.exit('ERROR! [%s] nPoints must be >= 2 in row %d of %s, got %r!' % (section, idx + 2, path, nStr))
+            axis = (row.get('axis') or axisDefault).strip() or 'auto'
+            if axis not in lineAxes:
+                sys.exit('ERROR! [%s] invalid axis %r in row %d of %s (valid: %s)!'
+                         % (section, axis, idx + 2, path, ' | '.join(lineAxes)))
+            if axis == 'auto':
+                axis = _autoLineAxis(start, end)
+            baseName = _sanitizeFoIdentifier(row.get('name') or ('line%d' % idx))
+            name = baseName
+            suffix = 1
+            while name in usedNames:
+                name = '%s_%d' % (baseName, suffix)
+                suffix += 1
+            usedNames.add(name)
+            lines.append({'name': name, 'start': start, 'end': end, 'nPoints': nPts, 'axis': axis})
+
+        shortName = section[len('LINES-'):] if section.startswith('LINES-') else ''
+        foName = 'lines_%s' % (_sanitizeFoIdentifier(shortName)) if shortName else 'lines'
+        linesGroups.append({
+            'section': section, 'foName': foName, 'file': path, 'type': lineType,
+            'fields': fields, 'interpolation': interp, 'lines': lines,
+            'writeControl': writeControl, 'writeInterval': writeInterval,
+        })
+        print('\t\t%s (%s): %d line(s), type %s, fields (%s), %s'
+              % (section, foName, len(lines), lineType, ' '.join(fields),
+                 'writeTime' if writeControl == 'writeTime' else 'every %d step(s)' % (writeInterval)))
+    return linesGroups
+
+
 #----- porous media (POR-<name>: Darcy-Forchheimer pressure drop, heat exchange with the matrix)
 
 def wireMeshCoeffs(porosity, wireDia, refVelocity, gas):
@@ -3286,7 +3540,8 @@ def minMaxFields(fullCaseSetupDict):
     return fields
 
 
-def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None, porous=None, samples=None):
+def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None, porous=None, samples=None,
+                                 probes=None, lines=None):
     #gas averages, mass (must stay constant in a closed volume) and wall heat flux for compressible runs,
     #pressure force per moving body and area-averaged p on each motion face (both flow types)
     #gas volume for post: V = volIntegrate(rho)/volAverage(rho), no extra function object needed
@@ -3409,6 +3664,42 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                     entries.append(('surfaceFormat', 'vtk;'))
             fos.append(functionObject(foName, entries, writeControl=s['writeControl'],
                                       writeInterval=s['writeInterval']))
+    for p in (probes or []):
+        locLines = '\n'.join('        (%.8g %.8g %.8g)' % pt['xyz'] for pt in p['points'])
+        entries = [
+            ('type', 'probes;'),
+            ('libs', '(sampling);'),
+            ('fixedLocations', 'true;' if p['fixedLocations'] else 'false;'),
+            ('fields', '(%s);' % (' '.join(p['fields']))),
+            ('probeLocations', '\n    (\n%s\n    );' % (locLines)),
+        ]
+        fos.append(functionObject(p['foName'], entries, writeControl=p['writeControl'],
+                                  writeInterval=p['writeInterval']))
+    for lg in (lines or []):
+        setBlocks = []
+        for ln in lg['lines']:
+            blk = [
+                '        %s' % (ln['name']),
+                '        {',
+                '            type    %s;' % (lg['type']),
+                '            axis    %s;' % (ln['axis']),
+                '            start   (%.8g %.8g %.8g);' % ln['start'],
+                '            end     (%.8g %.8g %.8g);' % ln['end'],
+            ]
+            if lg['type'] == 'lineUniform':
+                blk.append('            nPoints %d;' % (ln['nPoints']))
+            blk.append('        }')
+            setBlocks.append('\n'.join(blk))
+        entries = [
+            ('type', 'sets;'),
+            ('libs', '(sampling);'),
+            ('interpolationScheme', '%s;' % (lg['interpolation'])),
+            ('setFormat', 'csv;'),
+            ('fields', '(%s);' % (' '.join(lg['fields']))),
+            ('sets', '\n    {\n%s\n    }' % ('\n'.join(setBlocks))),
+        ]
+        fos.append(functionObject(lg['foName'], entries, writeControl=lg['writeControl'],
+                                  writeInterval=lg['writeInterval']))
     with open('system/internalFunctionObjects', 'w') as f:
         f.write('\n'.join(fos) + '\n')
 
@@ -4479,7 +4770,7 @@ def hasPressureBC(wallGroups):
                for groups in wallGroups.values() for group in groups)
 
 
-def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None):
+def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None, probes=None, lines=None):
     #marker for postRun, resolved BC groups and the start crank angle for post
     fullCaseSetupDict['SETUP_INFO'] = {'TOOL': ['internal'], 'VERSION': [__version__],
                                         'FLOW': [getFlow(fullCaseSetupDict)],
@@ -4511,5 +4802,15 @@ def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None):
         fullCaseSetupDict['SMP_RESOLVED'] = {
             s['name']: [s['type']] + ['smp_%s_%s' % (s['shortName'], op) for op in s['operations']]
             for s in samples
+        }
+    if probes:
+        fullCaseSetupDict['PROBES_RESOLVED'] = {
+            p['foName']: [pt['name'] for pt in p['points']]
+            for p in probes
+        }
+    if lines:
+        fullCaseSetupDict['LINES_RESOLVED'] = {
+            lg['foName']: [ln['name'] for ln in lg['lines']]
+            for lg in lines
         }
     return fullCaseSetupDict

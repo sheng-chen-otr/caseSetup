@@ -57,6 +57,10 @@ CASE_FILES = ['log.*', '*.out', 'internalSetup', 'fullCaseSetupDict', 'pvPostInt
  os.path.join('constant','triSurface','*.stl*',),
  os.path.join('constant','triSurface','*.obj*',)]
 DATA_FILES = [os.path.join('postProcessing', '**', '*.dat'),
+              os.path.join('postProcessing', 'probes', '**', '*'),
+              os.path.join('postProcessing', 'probes_*', '**', '*'),
+              os.path.join('postProcessing', 'lines', '**', '*.csv'),
+              os.path.join('postProcessing', 'lines_*', '**', '*.csv'),
               os.path.join('system', '**', '*')]
 IMAGE_FILES = [os.path.join('postProcessing', 'images', '**', '*.png'),
                os.path.join('postProcessing', 'meshImages', '**', '*.png')]

@@ -485,7 +485,10 @@ class InternalSetupLoader(BaseDataLoader):
                 if (post / name).is_dir():
                     return True
             for entry in post.iterdir():
-                if entry.is_dir() and entry.name.startswith(("smp_", "SMP_", "por_", "HEAT_POR-")):
+                if entry.is_dir() and (
+                    entry.name == "probes"
+                    or entry.name.startswith(("smp_", "SMP_", "por_", "HEAT_POR-", "probes_"))
+                ):
                     return True
 
         return False
@@ -898,7 +901,12 @@ class InternalSetupLoader(BaseDataLoader):
                                 group="porous",
                             )
 
-        # 10. Ingest samples (both SMP_* and smp_*)
+        # 10. Ingest samples (both SMP_* and smp_*) and point probes (probes, probes_*)
+        probe_names_map: Dict[str, List[str]] = {}
+        if config is not None and config.has_section("PROBES_RESOLVED"):
+            for k, v in config.items("PROBES_RESOLVED"):
+                probe_names_map[k] = v.split()
+
         if post_dir.is_dir():
             for fo_dir in sorted(post_dir.iterdir()):
                 if not fo_dir.is_dir():
@@ -919,6 +927,51 @@ class InternalSetupLoader(BaseDataLoader):
                                 raw_header=col,
                                 source_file=f"postProcessing/{fname}",
                                 group="samples",
+                            )
+                elif fname == "probes" or fname.startswith("probes_"):
+                    field_files: List[str] = []
+                    seen_fields = set()
+                    for sub in sorted(fo_dir.iterdir()):
+                        if sub.is_dir() and _safe_float(sub.name) is not None:
+                            for fpath in sorted(sub.iterdir()):
+                                if fpath.is_file() and fpath.name not in seen_fields:
+                                    seen_fields.add(fpath.name)
+                                    field_files.append(fpath.name)
+                    resolved_names = probe_names_map.get(fname, [])
+                    for field_name in field_files:
+                        p_names, p_arr = _read_tabular_dat(fo_dir, (field_name,))
+                        if p_arr is None or p_names is None:
+                            continue
+                        t_vals = p_arr[:, 0]
+                        for idx, col in enumerate(p_names[1:], start=1):
+                            clean_col = _strip_unit_suffix(col)
+                            comp_suffix = ""
+                            base_idx_str = clean_col
+                            if "_" in clean_col:
+                                head, tail = clean_col.rsplit("_", 1)
+                                if head.isdigit() and tail.lower() in ("x", "y", "z"):
+                                    base_idx_str = head
+                                    comp_suffix = f"_{tail}"
+                            if base_idx_str.isdigit():
+                                p_idx = int(base_idx_str)
+                                p_label = (
+                                    resolved_names[p_idx]
+                                    if p_idx < len(resolved_names)
+                                    else f"p{p_idx}"
+                                )
+                            else:
+                                p_label = base_idx_str
+                            vals = p_arr[:, idx].copy()
+                            # OpenFOAM writes -VGREAT / VGREAT (~1e300) when a probe is outside the moving mesh
+                            vals[np.abs(vals) > 1e100] = np.nan
+                            ch_field = f"{field_name}{comp_suffix}"
+                            _add_channel(
+                                f"{fname}/{p_label}/{ch_field}",
+                                t_vals,
+                                vals,
+                                raw_header=ch_field,
+                                source_file=f"postProcessing/{fname}",
+                                group="probes",
                             )
 
         # 11. Ingest fieldMinMax (long-format)

@@ -9,7 +9,7 @@ The internal templates target ESI OpenFOAM v2412. The moving-mesh, porous-region
     \item Edit \codeword{internalSetup} in the case directory.
     \item The default template is \codeword{setupTemplates/internal}; select it with \codeword{-s internal}.
     \item Use \codeword{rhoPimpleFoam} for compressible flow or \codeword{pimpleFoam} for incompressible flow.
-    \item The tool builds a \codeword{blockMesh} background and refines it with \codeword{snappyHexMesh}. It does not add an external tunnel.
+    \item The tool builds a \codeword{blockMesh} background and refines it with \codeword{snappyHexMesh} (default), or meshes directly with \codeword{cfMesh} (\codeword{cartesianMesh} via \codeword{[MESH] MESHER = cfmesh}). It does not add an external tunnel.
     \item Moving cases use \codeword{displacementInterpolation} along z. Positions come from the crank-angle motion table.
     \item You can drive the crank with gas forces. See Section~\ref{sec:crankDrive}.
 \end{itemize}
@@ -136,6 +136,14 @@ An \codeword{SMP-<name>} geometry file in \codeword{[GEOMETRY] GEOM} defines a s
 \end{itemize}
 \codeword{postInternal.py} time-averages every \codeword{smp_*} output over the averaging window and adds \codeword{SMP_<name>_<FIELD>[_<COMP>]_<OP>} to \codeword{summary.csv}.
 
+\subsection{Point Probes and Sample Lines (PROBES, LINES)}
+\label{sec:probesLines}
+Non-geometry sampling sections \codeword{[PROBES]} / \codeword{[PROBES-<name>]} and \codeword{[LINES]} / \codeword{[LINES-<name>]} read coordinates from a CSV \codeword{FILE} (relative to the case directory, or absolute) and write OpenFOAM \codeword{probes} or \codeword{sets} function objects:
+\begin{itemize}
+    \item \codeword{[PROBES]} / \codeword{[PROBES-<name>]} - accepts either point rows (\codeword{x,y,z} with optional \codeword{name} and \codeword{group}) or line-rake rows (\codeword{x0,y0,z0,x1,y1,z1} sampled into \codeword{N_POINTS}, default 20, or per-row \codeword{nPoints}). Keys: \codeword{UNITS = m | mm}, \codeword{FIELDS = auto} (\codeword{p T U rho} compressible, \codeword{p U} incompressible) or field list, \codeword{FIXED_LOCATIONS = yes | no}, \codeword{WRITE_CONTROL = timeStep | writeTime}, \codeword{WRITE_INTERVAL}.
+    \item \codeword{[LINES]} / \codeword{[LINES-<name>]} - reads line rows (\codeword{x0,y0,z0,x1,y1,z1} with optional \codeword{name}, \codeword{nPoints}, \codeword{axis}) and writes OpenFOAM \codeword{sets} in CSV format. Keys: \codeword{UNITS = m | mm}, \codeword{TYPE = lineUniform | lineCell}, \codeword{INTERPOLATION = cellPoint | cell | cellPointFace | pointMVC | cellPatchConstrained}, \codeword{AXIS = auto | x | y | z | xyz | distance}, \codeword{N_POINTS} (default 50), \codeword{FIELDS}, \codeword{WRITE_CONTROL} (default \codeword{writeTime}), \codeword{WRITE_INTERVAL}.
+\end{itemize}
+
 \subsection{Mesh Groups}
 The \codeword{GEOM} line sets the surface level and layer settings for the whole file. Use \codeword{MESH_GROUPS} to override them for selected PIDs. As with \codeword{BC_GROUPS}, define mesh groups in the \codeword{WALL} or \codeword{MOVE} section. For a \codeword{FROM} body, set the groups in the section for the geometry file that contains its faces:
 \begin{lstlisting}
@@ -164,6 +172,23 @@ When a case has mesh-group layers, patches without layers use \codeword{nSurface
 \textbf{NOTE:} \codeword{snappyHexMesh} can drop layers where they do not fit. After each mesh is built, the run script reports how many layers were added to each mesh-group patch. It warns if fewer than half the requested layers or thickness were added. Check the report for the case mesh and every remeshing segment; different layer coverage between segments can change the wall heat flux after a map.
 
 The wall heat flux depends on how many cells resolve the thermal layer ($\delta \approx 0.8$\,mm for air at 10\,Hz and about 1--2\,mm for helium at 12.6\,bar and 5\,Hz). If the base cells are too large, different segment meshes can produce different heat fluxes. Check that \codeword{HEAT_<group>} stays consistent when you change the layer settings.
+
+\subsection{cfMesh Backend}\label{sec:cfmesh}
+Remove \codeword{defaultMesh} from \codeword{DEFAULT_MODULES} to expose \codeword{[MESH]} and switch from \codeword{snappyHexMesh} to \codeword{cfMesh} (\codeword{cartesianMesh}):
+\begin{lstlisting}
+    [MESH]
+    MESHER = snappy
+    FEATURE_ANGLE = 30
+    ALLOW_DISCONTINUITY = 1
+    CFMESH_PARALLEL = on
+    CFMESH_THREADS = 16
+\end{lstlisting}
+\begin{itemize}
+    \item \codeword{MESHER = cfmesh} skips \codeword{blockMeshDict} and \codeword{snappyHexMeshDict}. Instead, the setup merges all linked surfaces into \codeword{constant/triSurface/combined.stl} (preserving \codeword{<file>_<pid>} solid names), runs \codeword{surfaceFeatureEdges -angle <FEATURE_ANGLE>} to build \codeword{combined.fms}, and writes \codeword{system/meshDict}.
+    \item \codeword{system/meshDict} reuses \codeword{BASE_CELL} as \codeword{maxCellSize}, maps \codeword{WALL-*} / \codeword{FAN-*} / \codeword{MOVE-*} / \codeword{*-fine} / \codeword{*-extrafine} / \codeword{MESH_GROUPS} to \codeword{localRefinement}, emits \codeword{objectRefinements} boxes for \codeword{POR-*} zones, and writes \codeword{patchBoundaryLayers} with \codeword{allowDiscontinuity <ALLOW_DISCONTINUITY>}.
+    \item When \codeword{CFMESH_PARALLEL = on}, \codeword{runScript} sets \codeword{OMP_NUM_THREADS=1} and runs \codeword{cartesianMesh -parallel} directly (without \codeword{decomposePar}, as cfMesh partitions the octree internally), followed by \codeword{reconstructParMesh -constant -mergeTol 1e-6} before \codeword{checkMesh}, \codeword{topoSet}, \codeword{reorderFaceZones.py} and \codeword{renumberMesh -overwrite}. When \codeword{off}, it sets \codeword{OMP_NUM_THREADS=<CFMESH_THREADS>} and runs serial \codeword{cartesianMesh}.
+    \item Use \codeword{python3 meshUtilities/abMorphBenchmark.py --baseCase <path>} to run an automated A/B mesh and \codeword{moveDynamicMesh} quality benchmark comparing \codeword{snappy} and \codeword{cfmesh} across all segments without running the flow solver.
+\end{itemize}
 
 \subsection{Run Control}
 \begin{lstlisting}
@@ -212,7 +237,7 @@ After changing these values, \codeword{internalSetup.py -d} rewrites the control
 \end{lstlisting}
 \begin{itemize}
     \item \codeword{SOLVER} - \codeword{rhoPimpleFoam}: perfect gas, absolute pressure in Pa, energy equation, wall heat transfer. \codeword{pimpleFoam}: incompressible, kinematic pressure (p/$\rho$) referenced to 0 at \codeword{LOC_IN_MESH}, no temperature. The incompressible option is only useful for looking at the flow through the displacer: the gas is not compressed, so the pressure level, the piston work and the heat transfer have no meaning.
-    \item \codeword{TURB_MODEL} - \codeword{laminar} (default), \codeword{kOmegaSST}, \codeword{kEpsilon} or \codeword{kOmega}. The wall model column of \codeword{GEOM} (\codeword{low}/\codeword{high}) selects low or high Reynolds wall treatment.
+    \item \codeword{TURB_MODEL} - \codeword{laminar} (default), \codeword{kOmegaSST}, \codeword{kEpsilon}, \codeword{kOmega} (URANS; the wall model column of \codeword{GEOM}, \codeword{low}/\codeword{high}, selects low or high Reynolds wall treatment), or \codeword{kOmegaSSTIDDES} (\codeword{kosstiddes}, transient-only hybrid RANS-LES using \codeword{IDDESDelta}).
     \item \codeword{DISSIPATION} - \codeword{no} (default) or \codeword{yes}. \codeword{rhoPimpleFoam} solves the energy in total-energy form: $\partial(\rho e)/\partial t + \nabla\cdot(\rho \mathbf{U} e) + \partial(\rho K)/\partial t + \nabla\cdot(\rho \mathbf{U} K) + \nabla\cdot(p\mathbf{U}) = -\nabla\cdot\mathbf{q}$, with $K = |\mathbf{U}|^2/2$ and without the viscous work $\nabla\cdot(\boldsymbol{\tau}\cdot\mathbf{U})$ and the work of momentum sources. Subtracting the kinetic energy equation (momentum $\cdot\,\mathbf{U}$) leaves $\rho\,De/Dt = -p\nabla\cdot\mathbf{U} - \mathbf{U}\cdot\nabla\cdot\boldsymbol{\tau} - \mathbf{U}\cdot\mathbf{f} - \nabla\cdot\mathbf{q}$: the drag work $-\mathbf{U}\cdot\mathbf{f}$ of a porous zone is in $e$, and $-\mathbf{U}\cdot\nabla\cdot\boldsymbol{\tau} = \boldsymbol{\tau}:\nabla\mathbf{U} - \nabla\cdot(\boldsymbol{\tau}\cdot\mathbf{U})$ is the viscous dissipation up to a divergence, which over the whole gas is only the viscous work of the walls. The heat made by friction and drag is therefore already in the gas energy; only its placement near walls differs. \codeword{yes} adds the ESI \codeword{viscousDissipation} fvOption and the drag work of every porous zone (\codeword{porDragHeat_<zone>}) on top, which counts that heat twice (seen in a closed-engine test as a gas energy rise above the heat and work put in). It is kept for testing only.
     \item \codeword{N_OUTER_CORR} - PIMPLE outer correctors. \codeword{1} is PISO: stable only around a Courant number of 1 on the moving mesh, so keep \codeword{MAX_CO} near 1. For larger time steps (\codeword{MAX_CO} well above 1) use 3 or more outer correctors, without under-relaxation (below).
     \item \codeword{OUTER_TOL_P}, \codeword{OUTER_TOL} - with more than one outer corrector, a time step ends once the initial residuals of the latest p and of U and e solves are below these (default $10^{-4}$ and $10^{-5}$), followed by one final iteration (PIMPLE \codeword{residualControl}). \codeword{N_OUTER_CORR} is then an upper limit used only by the hard steps, so a large value (e.g. 8 for a fixed time step at a large Courant number) costs little in the quiet part of the cycle. The log shows \codeword{PIMPLE: converged in N iterations}. Blank = every step runs all outer correctors.
@@ -377,7 +402,7 @@ With \codeword{REMESH = auto} the cycle is split into segments. Each segment has
 \begin{itemize}
     \item The case mesh is the first segment (\codeword{seg01}). The others are full cases in \codeword{meshes/seg02 ...} with the geometry moved to their meshing angle. \codeword{system/remeshSegments} lists the mesh names with their start and end angles (plus the meshing angle as a fourth column when \codeword{REMESH_ANCHOR = midpoint}).
     \item With \codeword{REMESH_ANCHOR = midpoint}, after \codeword{snappyHexMesh}, \codeword{topoSet} and zone reordering, \codeword{runScript} saves the undeformed midpoint mesh as \codeword{points0} (\codeword{remeshRun.py predeform-prep}), runs a single-step \codeword{moveDynamicMesh} via \codeword{system/controlDictPreDeform} to move \codeword{points} to the segment start angle, and replaces \codeword{constant/polyMesh/points} while keeping \codeword{points0} at the midpoint (\codeword{remeshRun.py predeform-apply}). \codeword{checkMesh}, \codeword{mapFieldsPar} and \codeword{remeshRun.py graft} therefore see exact start-angle geometry while preserving midpoint \codeword{points0}.
-    \item \codeword{runScript} makes all meshes in the same job (snappy, topoSet, zone reordering and checkMesh for each), then loops: solve until the crank reaches the end of the segment, map the fields onto the next mesh with \codeword{mapFieldsPar}, restart. The map is volume weighted (conservative); the few new cells along the walls that the old mesh does not overlap at all (snapped walls never match exactly) would be left at zero, so \codeword{remeshMassFix -combine} fills them from their neighbours on the new mesh; the wall values are mapped from the nearest old face. A separate nearest-cell map is not used: it crashes in v2412 on large parallel cases. The crank motion solver stops the run itself (\codeword{stopAngle} in each \codeword{constant/dynamicMeshDict.seg*}); its last step lands exactly on the segment end. Prescribed motion runs as the crank drive with \codeword{LOAD = speed}.
+    \item \codeword{runScript} makes all meshes in the same job (snappy or cfMesh, topoSet, zone reordering and checkMesh for each; with \codeword{MESHER = cfmesh}, missing segment meshes can also be built on demand via \codeword{remeshRun.py build-cfmesh}), then loops: solve until the crank reaches the end of the segment, map the fields onto the next mesh with \codeword{mapFieldsPar}, restart. The map is volume weighted (conservative); the few new cells along the walls that the old mesh does not overlap at all (snapped walls never match exactly) would be left at zero, so \codeword{remeshMassFix -combine} fills them from their neighbours on the new mesh; the wall values are mapped from the nearest old face. A separate nearest-cell map is not used: it crashes in v2412 on large parallel cases. The crank motion solver stops the run itself (\codeword{stopAngle} in each \codeword{constant/dynamicMeshDict.seg*}); its last step lands exactly on the segment end. Prescribed motion runs as the crank drive with \codeword{LOAD = speed}.
     \item The new mesh is written into the time directory of the map (\codeword{polyMesh} with \codeword{points0} and a \codeword{remeshSegment} marker), so the run stays one case and the post-processing works as before.
     \item Mapping changes the gas mass slightly (of the order of $10^{-4}$ per map). For \codeword{rhoPimpleFoam} the utility \codeword{remeshMassFix} (\codeword{foamLibs/remeshMassFix}, compiled by the run script) scales p and $\rho$ back to the mass before the map, T is kept.
     \item Surface fluxes cannot be mapped, so the restart rebuilds them from U. The first step after a map uses \codeword{REMESH_DT} ($10^{-6}$ s) and the adjustable time step ramps up again (needs \codeword{MAX_CO} above 0). With $10^{-5}$ s one map of an engine cycle diverged in its first step.
@@ -722,6 +747,7 @@ Written to \codeword{system/internalFunctionObjects}, every time step:
     \item \codeword{porDrag_<zone>} - force of the gas on a porous zone moving with a body (N, vector).
     \item \codeword{porWallToFiber_<zone>} - heat from the contact walls into a random-fibre bed (W, section~\ref{sec:fiberModel}).
     \item \codeword{fiber_<zone>} - fibre volume of a random-fibre zone (m$^3$; constant when \codeword{SOLID_MASS} is kept).
+    \item \codeword{probes} / \codeword{probes_<name>} and \codeword{lines} / \codeword{lines_<name>} - point probes and CSV line samples configured by \codeword{[PROBES*]} and \codeword{[LINES*]} (Section~\ref{sec:probesLines}).
 \end{itemize}
 
 \subsection{Post-Processing}\label{sec:internalPost}
@@ -740,8 +766,8 @@ Logs: \codeword{log.postInternal}, \codeword{log.gsheetInternal}, \codeword{log.
     python3 /path/to/caseSetup/postUtilities/postInternal.py [cases ...] [--avgCycles N] [--pvCycles N] [--noPlots] [--gsheet]
 \end{lstlisting}
 \begin{itemize}
-    \item Run information: job, name, description, run and completion dates, cell count, mesh, solve and post times (hours), the main setup values and the BC groups.
-    \item Status: end time, cycles done, finished.
+    \item Run information: job, name, description, CPU model (\codeword{CPU_INFO}), run and completion dates, cell count, mesh, decompose, topoSet, checkMesh, mapping, solve and post times (hours), plus per-segment statistics (\codeword{*_AVG}, \codeword{*_STD}, \codeword{*_MEDIAN}) when remeshing, the main setup values and the BC groups.
+    \item Status: end time, cycles done (allowing up to 2 steps or 0.1\,\% of a cycle when OpenFOAM's \codeword{Time::end()} stops slightly before \codeword{endTime}), finished.
     \item Results, averaged over the last \codeword{N} complete cycles: work per body per cycle, \codeword{AVG_ENERGY} (J/cycle, positive = work out of the gas; a displacer alone gives a negative value, the work needed to drive it), \codeword{AVG_POWER}, mean/max/min gas pressure, mean T and $\rho$, pressure mean and amplitude on each moving face, force amplitude per body.
     \item Compressible: gas mass drift, p--V work, gas volume range, heat per BC group (W, positive into the gas).
     \item Crank drive: work from $\oint T\,d\theta$, cycles counted by crank angle, mean/min/max speed, speed change over the last cycle (convergence), mean gas torque, load power and electrical power.
@@ -821,7 +847,7 @@ Each image has a title with the case, panel, variable, time and crank angle. Run
 \end{lstlisting}
 
 \subsubsection{Copy Back to Google Drive}
-\codeword{postUtilities/copyBackInternal.py} uploads the run data of a case to \codeword{<folder>/<JOB>/<case>/} on Google Drive, keeping the case's own sub-paths: logs and Slurm \codeword{.out} files, \codeword{internalSetup}, \codeword{fullCaseSetupDict}, \codeword{pvPostInternalSetup}, \codeword{summary.csv} and the plots, every \codeword{postProcessing/**/*.dat}, the images and the videos. Only new or changed files are uploaded (MD5 compared with the copy on Drive). It is the last step of \codeword{postScript} when \codeword{COPY_BACK = True} (\codeword{[CLUSTER_ENVIRONMENT]}), and can be run by hand:
+\codeword{postUtilities/copyBackInternal.py} uploads the run data of a case to \codeword{<folder>/<JOB>/<case>/} on Google Drive, keeping the case's own sub-paths: logs and Slurm \codeword{.out} files, \codeword{internalSetup}, \codeword{fullCaseSetupDict}, \codeword{pvPostInternalSetup}, \codeword{summary.csv} and the plots, \codeword{system/**}, every \codeword{postProcessing/**/*.dat}, \codeword{postProcessing/probes*}, \codeword{postProcessing/lines*/*.csv}, the images and the videos. Only new or changed files are uploaded (MD5 compared with the copy on Drive). It is the last step of \codeword{postScript} when \codeword{COPY_BACK = True} (\codeword{[CLUSTER_ENVIRONMENT]}), and can be run by hand:
 \begin{lstlisting}
     python3 /path/to/caseSetup/postUtilities/copyBackInternal.py [cases ...] [--dryRun] [--noImages]
 \end{lstlisting}

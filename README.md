@@ -637,8 +637,11 @@ the file prefix says what the body is, the PIDs (STL solid names / OBJ groups) a
 - `MOVE-<name>` - rigid moving body (displacer). `FROM = <file>` makes a body out of PIDs in another file (e.g. the piston crown in the chamber file). a PID named `MOVE-<name>` in a WALL file creates the section `[MOVE-<name>]` for you (FROM = that file, ZONE_PIDS = the PID, MOTION_COLUMN = `<name>`, one body per PID), and the section is dropped again when the PID is gone. a FROM body's faces are their own BC group: its `T_DEFAULT` / `U_DEFAULT` set them (blank = the defaults of the file they are in), it has no `BC_GROUPS`, and the setup stops if a group in the WALL section also matches them.
 - `POR-<name>` - porous zone (regenerator, heater/cooler core, steel wool), see fans and porous zones below.
 - `SMP-<name>` - sample surface or closed volume (never meshed). Each `[SMP-<name>]` section configures `TYPE = surface | faceZone | volume` (`surface` uses `sampledTriSurfaceMesh`; `faceZone` uses `topoSet` `searchableSurfaceToFaceZone` and supports `phi`; `volume` uses `topoSet` `searchableSurfaceToCell` -> `cellZone` with `volFieldValue`), `FIELDS = auto` (`p T U rho` compressible, `p U` incompressible) or a space-separated field list, `OPERATIONS = auto` (`areaAverage` / `volAverage`) or space-separated operations (`areaIntegrate`, `areaNormalIntegrate`, `sum`, `volIntegrate`, `weightedAreaAverage`, etc.), `WEIGHT_FIELD`, `WRITE_FIELDS = no | yes` (writes VTK surface fields when `yes`), `WRITE_CONTROL = timeStep | writeTime`, and `WRITE_INTERVAL`. `postInternal.py` adds `SMP_<name>_<FIELD>[_<COMP>]_<OP>` time-averages to `summary.csv`.
+- `PROBES` / `PROBES-<name>` and `LINES` / `LINES-<name>` - non-geometry sampling sections driven by a CSV `FILE` (coordinates in `UNITS = m | mm`). `[PROBES*]` accepts point rows (`x,y,z` with optional `name`/`group`) or line-rake rows (`x0,y0,z0,x1,y1,z1` with `N_POINTS`), `FIXED_LOCATIONS = yes | no`, `FIELDS = auto` or list, `WRITE_CONTROL`, `WRITE_INTERVAL`. `[LINES*]` writes OpenFOAM `sets` (`TYPE = lineUniform | lineCell`, `INTERPOLATION = cellPoint | cell | ...`, `AXIS = auto | x | y | z | xyz | distance`, `N_POINTS`) in CSV format.
 - `REF-<name>` - volume refinement region (`mode inside` at the geometry's `refinement` level, excluded from `blockMesh` bounds and patches). Each `[REF-<name>]` section sets `MOVES_WITH = none | <body> | mesh` (`none` = static; `<body>` translates rigidly with that `MOVE` body at every meshing/remeshing angle; `mesh` deforms in z with the mesh).
 - `REGN` is reserved, not available yet.
+
+Meshing backend is selected in `[MESH]` (hidden in `DEFAULT_MODULES` until `defaultMesh` is removed): `MESHER = snappy` (default: `blockMesh` + `snappyHexMesh`) or `cfmesh` (`surfaceFeatureEdges -angle <FEATURE_ANGLE>` on a combined multi-solid STL `combined.stl` -> `combined.fms`, then `cartesianMesh` using `system/meshDict` with `ALLOW_DISCONTINUITY`, `CFMESH_PARALLEL`, `CFMESH_THREADS`, and `reconstructParMesh` when parallel). `meshUtilities/abMorphBenchmark.py` runs an automated A/B mesh + `moveDynamicMesh` quality benchmark comparing `snappy` vs `cfmesh`.
 
 ```ini
 [GEOMETRY]
@@ -682,7 +685,7 @@ T_DEFAULT = adiabatic
 
 ### Run control, solver, gas
 - `[GLOBAL_CONTROL]`: `FREQ`, `N_CYCLES` (endTime), `WRITE_PER_CYCLE`, `MAX_CO`, `MAX_DT`, `INIT_DT`. `MAX_CO = 0` or blank gives a fixed time step of `MAX_DT` (`adjustTimeStep no`); the setup warns if the write interval is not a whole number of steps.
-- `[GLOBAL_SIM_CONTROL]`: `SOLVER = rhoPimpleFoam` (default: absolute p, energy equation, wall heat flux) or `pimpleFoam` (incompressible, kinematic p, no T: only for the flow through the displacer). `TURB_MODEL = laminar` (default), `kOmegaSST`, `kEpsilon`, `kOmega` (URANS; the GEOM wall column picks `low` = resolved y+ ~ 1 or `high` = wall functions). `N_OUTER_CORR = 1` is PISO (keep the Courant number around 1); for larger time steps use 3+ outer correctors. `RELAX_P/U/E = auto` writes no under-relaxation for transient runs: relaxing the transient compressible loop loses energy (half the compression work in a closed-cylinder test), the setup warns if you set them. `P_MAX_ITER` (default 1000) caps the GAMG iterations of p: a near-static gas (very slow piston) or a fine mesh stalls just above the 1e-8 tolerance and runs every solve to the cap, 50-100 is fine there.
+- `[GLOBAL_SIM_CONTROL]`: `SOLVER = rhoPimpleFoam` (default: absolute p, energy equation, wall heat flux) or `pimpleFoam` (incompressible, kinematic p, no T: only for the flow through the displacer). `TURB_MODEL = laminar` (default), `kOmegaSST`, `kEpsilon`, `kOmega` (URANS; the GEOM wall column picks `low` = resolved y+ ~ 1 or `high` = wall functions), or `kOmegaSSTIDDES` (`kosstiddes`, transient-only hybrid RANS-LES). `N_OUTER_CORR = 1` is PISO (keep the Courant number around 1); for larger time steps use 3+ outer correctors. `RELAX_P/U/E = auto` writes no under-relaxation for transient runs: relaxing the transient compressible loop loses energy (half the compression work in a closed-cylinder test), the setup warns if you set them. `P_MAX_ITER` (default 1000) caps the GAMG iterations of p: a near-static gas (very slow piston) or a fine mesh stalls just above the 1e-8 tolerance and runs every solve to the cap, 50-100 is fine there.
 - `[GLOBAL_MATERIAL]`: `GAS = air | nitrogen | helium | hydrogen | custom`, `CHARGE_PRESSURE`, `INIT_T` (both at the start angle, the gas mass follows from them), `TRANSPORT = const | sutherland`; `MOL_WEIGHT`, `CP`, `MU`, `PR` override the preset. `INIT_T_FIELD = matrix` (or a POR zone name) warm-starts the gas on the matrix temperature profile along z, same gas mass.
 
 ### Mesh motion
@@ -755,7 +758,7 @@ python3 /path/to/caseSetup/postUtilities/imagesToMovies.py [--fps N]
 
 images are set up like pvPost: `pvPostInternalSetup` in the case (copied there by the setup, kept if it exists) lists the slices (`NAMES`, `NORMALS`, `ORIGINS` = center | loc | x,y,z, `FOLLOW` = a body so a z slice moves with the displacer, `ZONE_OUTLINE` = draw the porous zones on the slices, default True), the surface patches and views, the variables and `[MOVIES] FPS`. `[VOLUME]` draws volume renderings (the gas resampled to a regular grid of `RESAMPLE` points along the longest side, opacity from `OPACITY` / `OPACITY_RAMP`, moving bodies as translucent context, box outline only with `OUTLINE True`) and `[CLIP]` clipped half volumes (`NORMALS` like `-Y` point at the removed half and the camera); `VOLUME_IMG` / `CLIP_IMG` switch them. variables (equation, label, range auto | symmetric | [min, max], colour map) are in `postUtilities/default/defaultInternalVariables`; ranges are fixed over the run. output: `postProcessing/images/<panel>/` (one png per written time) and `postProcessing/movies/<case>_<panel>.mp4`. the porous zones (regenerator, steel wool) are part of the gas in every slice, volume and clip: foamToEnsight writes each cellZone as its own part and only the unzoned cells as `internalMesh`, pvPostInternal merges them back. pvbatch renders on one core, a fine mesh with every panel type can take hours: use `--panels` or `--every` if `POST_TIME` is tight.
 
-`summary.csv`, `pV.png` (last cycles overlaid, compressible) and `cycleConvergence.png` (work per body, mean gas T, mass drift, heat per BC group and crank speed per cycle) in the case folder: run info and times, cycles done, work per body and `AVG_ENERGY`/`AVG_POWER` over the last N cycles, gas p/T/rho, face pressures, and for compressible runs mass drift, p-V work and heat per BC group; for the crank drive also speed, load and generator power. solver checks over the same cycles, from the solver logs: `COURANT_MAX`, `COURANT_ABOVE_1` (share of steps above 1, with `N_OUTER_CORR 1` keep it near 0) and `P_CAP_FRACTION` (share of steps whose final p solve stopped at `P_MAX_ITER`); both print a warning when they matter. `gsheetInternal.py` pushes the summary to the database sheet, one row per run found by JOB + NAME (the folder above `CASES/` and the case folder; `CASENAME` is not used). settings: `~/.config/caseSetup/gsheet.ini`
+`summary.csv`, `pV.png` (last cycles overlaid, compressible) and `cycleConvergence.png` (work per body, mean gas T, mass drift, heat per BC group and crank speed per cycle) in the case folder: run info (`CPU_INFO`, `CELL_COUNT`, `MESH_TIME`, `DECOMPOSE_TIME`, `TOPOSET_TIME`, `CHECKMESH_TIME`, `MAPPING_TIME`, `SOLVE_TIME`, `POST_TIME`, plus `*_AVG`/`*_STD`/`*_MEDIAN` across remesh segments), cycles done (allowing up to 2 steps / 0.1% of a cycle for OpenFOAM's `Time::end()` stopping slightly before `endTime`), work per body and `AVG_ENERGY`/`AVG_POWER` over the last N cycles, gas p/T/rho, face pressures, and for compressible runs mass drift, p-V work and heat per BC group; for the crank drive also speed, load and generator power. solver checks over the same cycles, from the solver logs: `COURANT_MAX`, `COURANT_ABOVE_1` (share of steps above 1, with `N_OUTER_CORR 1` keep it near 0) and `P_CAP_FRACTION` (share of steps whose final p solve stopped at `P_MAX_ITER`); both print a warning when they matter. `gsheetInternal.py` pushes the summary to the database sheet, one row per run found by JOB + NAME (the folder above `CASES/` and the case folder; `CASENAME` is not used). settings: `~/.config/caseSetup/gsheet.ini`
 
 ```ini
 [gsheet]
@@ -767,7 +770,7 @@ credentials = ~/.config/caseSetup/internal_cfd_credentials.json
 or `INTERNAL_GSHEET_*`. keep the service account key out of git. the gsheet and Drive steps run in their own shell with `POST_ENV` activated (a venv with `gspread`, `google-auth`, `google-api-python-client`, e.g. `~/gdrive_env`) and `POST_CONFIG` as the settings folder (blank = `~/.config/caseSetup`; it has to be on a disk the compute nodes see). clusters whose compute nodes have no internet (e.g. Rorqual): set `GSHEET = False` and `COPY_BACK = False` and push from the login node, both scripts take several cases at once.
 
 ### Copy back to Google Drive
-`postUtilities/copyBackInternal.py [cases ...] [--dryRun] [--noImages]` uploads the run data to `<folder>/<JOB>/<case>/` on Google Drive, keeping the case's sub-paths: logs and Slurm `.out` files, `internalSetup`, `fullCaseSetupDict`, `pvPostInternalSetup`, `summary.csv` and plots, every `postProcessing/**/*.dat`, the images and the videos. only new or changed files are uploaded (md5 against Drive), so rerunning it is cheap. it is the last step of `postScript` (`COPY_BACK = True` in `[CLUSTER_ENVIRONMENT]`). settings: `~/.config/caseSetup/drive.ini`
+`postUtilities/copyBackInternal.py [cases ...] [--dryRun] [--noImages]` uploads the run data to `<folder>/<JOB>/<case>/` on Google Drive, keeping the case's sub-paths: logs and Slurm `.out` files, `internalSetup`, `fullCaseSetupDict`, `pvPostInternalSetup`, `summary.csv` and plots, `system/**`, every `postProcessing/**/*.dat`, `postProcessing/probes*`, `postProcessing/lines*/*.csv`, the images and the videos. only new or changed files are uploaded (md5 against Drive), so rerunning it is cheap. it is the last step of `postScript` (`COPY_BACK = True` in `[CLUSTER_ENVIRONMENT]`). settings: `~/.config/caseSetup/drive.ini`
 
 ```ini
 [drive]
@@ -781,7 +784,15 @@ or `INTERNAL_DRIVE_FOLDER` / `INTERNAL_DRIVE_CREDENTIALS`, or `--config` / `--fo
 `internalDemoCase/CASES/staticDemo` (heated/cooled box, no motion) and `internalDemoCase/CASES/motionDemo` (displacer with a dwell profile and side gap, plus a piston crown). run `internalSetup.py` in either, then `./runScript`.
 
 ### Not available yet
-dedicated regenerator outlets (`REGN`; the regenerator itself works as a `POR` zone), conjugate heat transfer in the heater/cooler walls, `--continue` (extend a finished run by N cycles), `TURB_MODEL = kOmegaSSTIDDES` (hybrid RANS-LES), motion along axes other than z, alpha engines (cylinders side by side with different motions).
+dedicated regenerator outlets (`REGN`; the regenerator itself works as a `POR` zone), conjugate heat transfer in the heater/cooler walls, `--continue` (extend a finished run by N cycles), motion along axes other than z, alpha engines (cylinders side by side with different motions).
+
+---
+
+## Thermo-Mechanical FEA (`feaSetup`) and GUI (`src/`)
+
+- **`feaSetup.py`** sets up 3D thermo-mechanical CalculiX (`ccx`) FEA cases from a `feaSetup` INI file (`-s fea` or `-s fea-alliance`, `--new`, `--modules`, `-m`/`--meshOnly`, `-r`/`--remesh`). It meshes CAD parts into CalculiX tetrahedral meshes (`meshUtilities/ccxMesh.py`), maps CFD thermal/pressure loads (`cfdToCcx.py`), computes kinematic loads (`kinematics.py`), and writes `.inp` decks and cluster submission scripts (`writeCcx.py`).
+- **FEA post-processing** (`postUtilities/postFea.py`, `pvPostFea.py`, `gsheetFea.py`, `copyBackFea.py`) extracts stress/temperature/displacement summaries, renders ParaView images, pushes rows to Google Sheets, and syncs results to Drive.
+- **Desktop GUI (`src/`)** provides a graphical interface for configuring and inspecting `internalSetup` cases, importing CSV data, browsing Google Drive, and launching remote SSH/cluster runs.
 
 ---
 
@@ -795,6 +806,10 @@ caseSetup-dev/
 ├── writeConstant.py                # OpenFOAM constant/ directory generators
 ├── writeScripts.py                 # Solver and cluster script generators
 ├── internalSetup.py                # Internal flow (Stirling) entry point
+├── feaSetup.py                     # Thermo-mechanical FEA (CalculiX) entry point
+├── writeCcx.py                     # CalculiX .inp deck and cluster script writer
+├── cfdToCcx.py                     # CFD-to-FEA thermal/pressure load mapping
+├── kinematics.py                   # Rigid-body kinematics for FEA loads
 ├── setupCore.py                    # Shared config/geometry plumbing (both tools), __version__
 ├── writeInternal.py                # Internal flow dict, BC, motion and script writers
 ├── motionUtilities.py              # Motion tables, zone checks, clearance, gap refinement
@@ -845,6 +860,8 @@ caseSetup-dev/
 │   ├── reorderFaceZones.py         # puts the motion zones first (v2412 zone-order bug)
 │   ├── decompCoeffs.py             # hierarchical/simple split for the run's task count
 │   ├── remeshRun.py                # remesh loop: next segment, map, graft the new mesh
+│   ├── abMorphBenchmark.py         # A/B snappy vs cfMesh mesh + morph quality benchmark
+│   ├── ccxMesh.py                  # CalculiX tetrahedral meshing utilities
 │   ├── ansaMesh.py                 # ANSA mesh import/export utilities
 │   ├── fidelityMesh.py             # Fidelity mesh integration
 │   ├── getStats.py                 # mesh quality metrics
@@ -857,6 +874,10 @@ caseSetup-dev/
 │   ├── copyBackInternal.py         # copies internal run data back to Google Drive
 │   ├── pvPostInternal.py           # internal case images (pvbatch, pvPostInternalSetup)
 │   ├── imagesToMovies.py           # one mp4 per image panel (ffmpeg)
+│   ├── postFea.py                  # FEA summary and metrics
+│   ├── pvPostFea.py                # FEA ParaView rendering
+│   ├── gsheetFea.py                # pushes FEA summaries to Google Sheets
+│   ├── copyBackFea.py              # copies FEA run data back to Google Drive
 │   ├── postRun.py                  # Post-run analysis orchestration
 │   ├── summary.py                  # Results summary generation
 │   ├── plotForces.py               # Force coefficient visualization
@@ -889,6 +910,7 @@ caseSetup-dev/
 │   ├── rideHeightConfig                    # Ride-height configuration
 │   └── suspensionAnimator.py               # suspension motion GIF (--animateSuspension)
 │
+├── src/                            # Desktop GUI (case editor, CSV import, Drive, SSH)
 └── documentation/                  # Project documentation
     └── source/                     # LaTeX/technical documentation
 ```
