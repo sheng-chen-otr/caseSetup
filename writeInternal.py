@@ -4710,7 +4710,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     if export not in ('ensight', 'none'):
         sys.exit('ERROR! GLOBAL_COMPUTE_SETUP EXPORT must be ensight or none!')
     if export == 'none':
-        skipSteps.append('export')
+        skipSteps += ['export', 'gsheetExport']
     #post job: summary, gsheet, images and videos (images need the EnSight export)
     cluster = clusterSettings(fullCaseSetupDict)
     gsheet = cluster.get('GSHEET', ['True'])[0].lower()
@@ -4792,10 +4792,11 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                     if not inserted:
                         lines += _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
                         inserted = True
-                elif key not in skipSteps:
+                elif key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet')):
                     lines.append(clusterDict[section][key])
         else:
-            lines = [clusterDict[section][key] for key in clusterDict[section] if key not in skipSteps]
+            lines = [clusterDict[section][key] for key in clusterDict[section]
+                     if key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet'))]
         script = '\n'.join(lines)
         for key, val in replaceDict.items():
             script = script.replace(key, val)

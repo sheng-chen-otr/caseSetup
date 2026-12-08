@@ -20,7 +20,7 @@ and limitations.
 #(key,value rows), the database row pushed to the database gsheet by gsheetInternal.py
 #usage (in the case directory): python3 postInternal.py [--avgCycles N] [--gsheet]
 #
-#fixed keys: JOB NAME DESCRIPTION RUN_DATE COMPLETION_DATE CELL_COUNT MESH_TIME SOLVE_TIME POST_TIME
+#fixed keys: JOB NAME DESCRIPTION COMMENTS STATUS RUN_DATE COMPLETION_DATE CELL_COUNT MESH_TIME SOLVE_TIME POST_TIME
 #AVG_POWER AVG_ENERGY, then setup values, run status and results (each becomes a sheet column)
 #times in hours, dates YYYY-MM-DD HH:MM
 #AVG_ENERGY: net work per cycle done by the gas on the moving bodies (sum over bodies of the integral of
@@ -39,7 +39,7 @@ import time
 
 import numpy as np
 
-FIXED_KEYS = ['JOB', 'NAME', 'DESCRIPTION', 'COMMENTS', 'RUN_DATE', 'COMPLETION_DATE', 'CELL_COUNT',
+FIXED_KEYS = ['JOB', 'NAME', 'DESCRIPTION', 'COMMENTS', 'STATUS', 'RUN_DATE', 'COMPLETION_DATE', 'CELL_COUNT',
               'MESH_TIME', 'SOLVE_TIME', 'POST_TIME', 'AVG_POWER', 'AVG_ENERGY']
 MESH_LOGS = ['log.blockMesh', 'log.decomposePar', 'log.snappyHexMesh', 'log.topoSet', 'log.checkMesh']
 
@@ -713,6 +713,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
         summary['RUN_DATE'] = formatDate(min(starts)) if starts else ''
         if logEnded(logs[-1]):
             summary['COMPLETION_DATE'] = formatDate(datetime.datetime.fromtimestamp(os.path.getmtime(logs[-1])))
+    summary['STATUS'] = 'Done' if summary['COMPLETION_DATE'] else 'Incomplete'
     exportTime = logDuration(os.path.join(caseDir, 'log.foamToEnsight')) if os.path.isfile(os.path.join(caseDir, 'log.foamToEnsight')) else None
 
     #run status: complete cycles from t = 0 (the motion tables start at 0), by crank angle for DRIVE crank

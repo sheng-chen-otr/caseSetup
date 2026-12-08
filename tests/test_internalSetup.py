@@ -436,14 +436,15 @@ def test_post_script_and_chaining(tmp_path, monkeypatch, repo_root):
     assert '#SBATCH --cpus-per-task=8' in post and '#SBATCH --mem=32G' in post and '#SBATCH --time=0-03:00' in post
     assert 'module load StdEnv/2023 python/3.11 scipy-stack paraview/5.13.1 ffmpeg' in post
     #summary, gsheet, images, videos in order, from the repo
-    assert (post.index("/opt/caseSetup/postUtilities/postInternal.py'") < post.index("/opt/caseSetup/postUtilities/gsheetInternal.py'")
+    assert (post.index("/opt/caseSetup/postUtilities/postInternal.py'")
+            < post.index("/opt/caseSetup/postUtilities/gsheetInternal.py') > log.gsheetInternal")
             < post.index("pvbatch --force-offscreen-rendering '/opt/caseSetup/postUtilities/pvPostInternal.py' > log.pvPostInternal")
             < post.index("/opt/caseSetup/postUtilities/imagesToMovies.py' > log.imagesToMovies"))
     #motion cases: postScript --mesh makes the mesh images and videos of the dry run, submitScript --check chains it
     assert "pvPostInternal.py' --mesh > log.pvPostMesh" in post and '--imageDir postProcessing/meshImages' in post
     assert post.index('"--mesh"') < post.index('log.postInternal')
     #no post environment set: nothing activated, settings from the default folder
-    assert post.count('(if [ -n "" ]; then source /bin/activate; fi; export CASESETUP_CONFIG=;') == 2
+    assert post.count('(if [ -n "" ]; then source /bin/activate; fi; export CASESETUP_CONFIG=;') == 3
     assert subprocess.run(['bash', '-n', str(case / 'postScript')]).returncode == 0
     submit = (case / 'submitScript').read_text()
     assert submit.index('motionCheckScript)') < submit.index('postScript --mesh)') < submit.index('"--post"')
@@ -469,6 +470,49 @@ def test_post_script_and_chaining(tmp_path, monkeypatch, repo_root):
     full['GLOBAL_COMPUTE_SETUP']['GSHEET'] = ['maybe']
     with pytest.raises(SystemExit):
         writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', None)
+
+
+def test_gsheet_stage_status_hooks(tmp_path, monkeypatch, repo_root):
+    for setupName in ('internal', 'internal-relaxed', 'internal-otr'):
+        templateLoc = os.path.join(repo_root, 'setupTemplates', setupName)
+        full = setupCore.getGlobalDefaults(templateLoc)
+        full.setdefault('CLUSTER_ENVIRONMENT', {})['GSHEET'] = ['True']
+        full['CLUSTER_ENVIRONMENT'].setdefault('POST_MODULES', [''])
+        case = tmp_path / setupName
+        case.mkdir()
+        monkeypatch.chdir(case)
+        writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'])
+        run = (case / 'runScript').read_text()
+        motion = (case / 'motionCheckScript').read_text()
+        post = (case / 'postScript').read_text()
+        for stage in ('Meshing', 'Mesh done', 'Solving', 'Exporting', 'Solved'):
+            assert f'"{stage}"' in run
+        assert '"Failed ($GSHEET_STAGE)"' in run
+        assert '"Motion check"' in motion and '"Motion check done"' in motion
+        assert '"Post-processing"' in post and '"Done"' in post and '"Post failed"' in post
+        for name in ('runScript', 'motionCheckScript', 'postScript'):
+            assert subprocess.run(['bash', '-n', str(case / name)]).returncode == 0
+    #GSHEET = False omits all status hooks; EXPORT = none omits Exporting status hook
+    templateLoc = os.path.join(repo_root, 'setupTemplates', 'internal')
+    full = setupCore.getGlobalDefaults(templateLoc)
+    full['CLUSTER_ENVIRONMENT']['GSHEET'] = ['False']
+    case_no = tmp_path / 'no_gsheet'
+    case_no.mkdir()
+    monkeypatch.chdir(case_no)
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'])
+    for name in ('runScript', 'motionCheckScript', 'postScript'):
+        text = (case_no / name).read_text()
+        assert 'gsheetInternal.py' not in text and 'GSHEET_STAGE' not in text
+        assert '"Meshing"' not in text and '"Solving"' not in text and '"Post-processing"' not in text
+        assert subprocess.run(['bash', '-n', str(case_no / name)]).returncode == 0
+    full['CLUSTER_ENVIRONMENT']['GSHEET'] = ['True']
+    full['GLOBAL_COMPUTE_SETUP']['EXPORT'] = ['none']
+    case_noexp = tmp_path / 'no_export'
+    case_noexp.mkdir()
+    monkeypatch.chdir(case_noexp)
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', None)
+    assert '"Exporting"' not in (case_noexp / 'runScript').read_text()
+    assert '"Solving"' in (case_noexp / 'runScript').read_text()
 
 
 def test_motion_check_covers_every_remesh_segment(tmp_path, monkeypatch, repo_root):

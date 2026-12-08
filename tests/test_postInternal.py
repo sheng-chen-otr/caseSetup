@@ -334,7 +334,8 @@ def test_not_internal_case(tmp_path):
 
 def test_plan_empty_sheet_writes_fixed_header():
     headers, row, updates, added = gsheetInternal.planUpdate([], [], {'JOB': 'J', 'NAME': 'a', 'AVG_POWER': 5.0, 'X_NEW': 1})
-    assert headers[:12] == postInternal.FIXED_KEYS and headers[-1] == 'X_NEW'
+    assert headers[:len(postInternal.FIXED_KEYS)] == postInternal.FIXED_KEYS and headers[-1] == 'X_NEW'
+    assert 'STATUS' in postInternal.FIXED_KEYS
     assert row is None and updates[headers.index('AVG_POWER')] == 5.0
 
 
@@ -394,6 +395,34 @@ def test_push_appends_then_updates():
     assert ws.values[2] == ['J', 'b', 2.0, 3]
     gsheetInternal.pushSummary(ws, {'JOB': 'J', 'NAME': 'a', 'AVG_POWER': 9.0})
     assert ws.values[1][:3] == ['J', 'a', 9.0] and len(ws.values) == 3
+
+
+def test_status_push_without_summary_and_preserves_columns(tmp_path, monkeypatch):
+    case = tmp_path / 'JOB02' / 'CASES' / 'run03'
+    case.mkdir(parents=True)
+    (case / 'fullCaseSetupDict').write_text('[TITLES]\nCASEDESCRP = stage test\n')
+    ws = FakeWorksheet([])
+    monkeypatch.setattr(gsheetInternal, 'getSettings', lambda *a, **kw: {'sheetID': 'x', 'worksheet': '', 'credentials': 'k'})
+    monkeypatch.setattr(gsheetInternal, 'openWorksheet', lambda s: ws)
+    #meshing stage before summary.csv exists creates the row with STATUS
+    gsheetInternal.main([str(case), '--status', 'Meshing'])
+    headers = ws.values[0]
+    row = ws.values[1]
+    assert row[headers.index('JOB')] == 'JOB02'
+    assert row[headers.index('NAME')] == 'run03'
+    assert row[headers.index('DESCRIPTION')] == 'stage test'
+    assert row[headers.index('STATUS')] == 'Meshing'
+    #existing metrics and comments are preserved when status updates
+    row.extend([''] * (len(headers) - len(row)))
+    row[headers.index('COMMENTS')] = 'keep me'
+    row[headers.index('AVG_POWER')] = 42.5
+    gsheetInternal.main([str(case), '--status', 'Solving'])
+    assert ws.values[1][headers.index('STATUS')] == 'Solving'
+    assert ws.values[1][headers.index('COMMENTS')] == 'keep me'
+    assert ws.values[1][headers.index('AVG_POWER')] == 42.5
+    gsheetInternal.main([str(case), '--status', 'Post-processing'])
+    assert ws.values[1][headers.index('STATUS')] == 'Post-processing'
+    assert len(ws.values) == 2
 
 
 #----- steady through-flow

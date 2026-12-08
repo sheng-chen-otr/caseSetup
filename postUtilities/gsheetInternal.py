@@ -20,7 +20,7 @@ and limitations.
 #JOB + NAME (added at the bottom if missing). header names in row 1; a summary key without a column gets a
 #new column at the end. a run already in the sheet is overwritten (empty values clear old ones, unless
 #--keepEmpty); COMMENTS is only written with --comment, columns not in the summary are left alone. reads summary.csv in the case (run postInternal.py first)
-#usage: python3 gsheetInternal.py [case ...] [--comment "text"] [--dryRun] [--config file] [--sheetId id] [--worksheet name]
+#usage: python3 gsheetInternal.py [case ...] [--status TEXT] [--comment "text"] [--dryRun] [--config file] [--sheetId id] [--worksheet name]
 #
 #settings (arguments override environment variables, which override the file):
 #  <CASESETUP_CONFIG or ~/.config/caseSetup>/gsheet.ini (or --config)   [gsheet] sheetID = ..., worksheet = ... (optional, default first
@@ -197,6 +197,28 @@ def planUpdate(headers, rows, summary, comment=None, keepEmpty=False):
     return headers, rowNumber, updates, headers[nOld:]
 
 
+def buildStatusSummary(caseDir, status):
+    #minimal summary for stage status updates before summary.csv exists (or without overwriting results)
+    caseDir = os.path.abspath(caseDir)
+    jobDir = os.path.dirname(os.path.dirname(caseDir))
+    job = os.path.basename(jobDir) if os.path.basename(os.path.dirname(caseDir)) == 'CASES' else ''
+    name = os.path.basename(caseDir)
+    description = ''
+    for setupFile in ('fullCaseSetupDict', 'internalSetup'):
+        path = os.path.join(caseDir, setupFile)
+        if os.path.isfile(path):
+            config = configparser.ConfigParser()
+            config.optionxform = str
+            try:
+                config.read(path)
+                description = ' '.join(config.get('TITLES', 'CASEDESCRP', fallback='').split())
+            except configparser.Error:
+                description = ''
+            if description:
+                break
+    return {'JOB': job, 'NAME': name, 'DESCRIPTION': description, 'STATUS': status}
+
+
 def pushSummary(worksheet, summary, comment=None, dryRun=False, keepEmpty=False):
     allValues = worksheet.get_all_values()
     headers = allValues[HEADER_ROW - 1] if len(allValues) >= HEADER_ROW else []
@@ -236,6 +258,8 @@ def main(argv=None):
     parser.add_argument('--worksheet', default=None, help='worksheet name (default: first sheet)')
     parser.add_argument('--config', default=None, help='path to the config file (default: ~/.config/caseSetup/gsheet.ini)')
     parser.add_argument('--dryRun', action='store_true', help='show what would be written, change nothing')
+    parser.add_argument('--status', default=None,
+                        help='push only a stage status update (e.g. Meshing, Solving, Post-processing) without requiring summary.csv')
     parser.add_argument('--keepEmpty', action='store_true',
                         help='for a run already in the sheet, keep old values where the new summary is empty')
     args = parser.parse_args(argv)
@@ -243,7 +267,10 @@ def main(argv=None):
     worksheet = openWorksheet(settings)
     print('\n\tPushing to "%s"...' % (worksheet.title))
     for case in args.cases:
-        pushSummary(worksheet, postInternal.readSummary(case), args.comment, args.dryRun, args.keepEmpty)
+        if args.status is not None:
+            pushSummary(worksheet, buildStatusSummary(case, args.status), args.comment, args.dryRun, keepEmpty=True)
+        else:
+            pushSummary(worksheet, postInternal.readSummary(case), args.comment, args.dryRun, args.keepEmpty)
 
 
 if __name__ == '__main__':
