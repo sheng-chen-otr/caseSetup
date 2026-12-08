@@ -92,6 +92,57 @@ def findPidBodies(pidDict):
     return bodies
 
 
+def findPidPorous(pidDict):
+    #POR-<name> PIDs in files that are not POR files: one porous zone per PID, {section: (geometry, pid)}
+    zones = {}
+    for geomName, pids in pidDict.items():
+        if geomName.startswith('POR'):
+            continue
+        for pid in pids:
+            if not pid.upper().startswith('POR-') or len(pid) <= len('POR-'):
+                continue
+            section = 'POR-%s' % (pid[len('POR-'):])
+            if section in zones:
+                sys.exit('ERROR! PID %s is in %s and %s: POR- PIDs need unique names'
+                         % (pid, zones[section][0], geomName))
+            zones[section] = (geomName, pid)
+    return zones
+
+
+def addPidPorous(writeCaseSetupDict, fullCaseSetupDict, pidPorous, geomNames, porItems):
+    #new [POR-<name>] section for each POR- PID in another geometry file, filled from defaultPorous
+    updateFlag = False
+    active = {}
+    for section, (geomName, pid) in pidPorous.items():
+        if section in geomNames:
+            print('\t\tWARNING: PID %s in %s has the same name as the geometry %s, no section added for it'
+                  % (pid, geomName, section))
+            continue
+        existed = section in writeCaseSetupDict
+        if setupCore.fillAddonSection(writeCaseSetupDict, section, porItems, keepExtra=True):
+            updateFlag = True
+            if not existed:
+                print('\n\tAdded [%s] for the PID %s in %s, please check it' % (section, pid, geomName))
+        fullCaseSetupDict[section] = writeCaseSetupDict[section]
+        active[section] = (geomName, pid)
+    return active, updateFlag
+
+
+def applyPidPorous(geomDict, pidDict, activePidPorous):
+    #promote extracted POR- PIDs into virtual POR-<name>.stl entries in geomDict and strip them from parent pidDict
+    realGeomDict = dict(geomDict)
+    if not activePidPorous:
+        return realGeomDict
+    nameToFile = {setupCore.stripExt(g): g for g in realGeomDict}
+    for section, (parentName, pid) in activePidPorous.items():
+        parentFile = nameToFile[parentName]
+        if parentName in pidDict and pid in pidDict[parentName]:
+            pidDict[parentName] = [p for p in pidDict[parentName] if p != pid]
+        geomDict['%s.stl' % (section,)] = dict(realGeomDict[parentFile])
+        pidDict[section] = [pid]
+    return realGeomDict
+
+
 #FROM bodies: no BC_GROUPS (their faces are one group) and no MESH_GROUPS (set in the file's section),
 #U_DEFAULT / T_DEFAULT blank = the file's defaults
 FROM_UNUSED = ('BC_GROUPS', 'MESH_GROUPS')
@@ -270,17 +321,26 @@ def main(argv=None):
     for section in fromSections:
         if setupCore.fillAddonSection(writeCaseSetupDict, section, fromItems(moveItems), keepExtra=True):
             updateFlag = True
+    #POR- PIDs in WALL/MOVE files become their own POR sections
+    porItems = setupCore.readAddonTemplate(templateLoc, 'defaultPorous', 'POR_SETUP')
+    activePidPorous, porUpdated = addPidPorous(writeCaseSetupDict, fullCaseSetupDict,
+                                               findPidPorous(pidDict), geomNames, porItems)
+    if porUpdated:
+        updateFlag = True
     probeLineSections, plUpdated = fillProbeLineSections(writeCaseSetupDict, fullCaseSetupDict, caseDir, configName)
     if plUpdated:
         updateFlag = True
     setupCore.cleanUpCaseSetup(geomDict, writeCaseSetupDict, fullCaseSetupDict, addonKeyWords,
-                               fromSections + probeLineSections)
+                               fromSections + list(activePidPorous.keys()) + probeLineSections)
     setupCore.writeToCaseSetup(writeCaseSetupDict, caseDir, configName, updateFlag)
+
+    realGeomDict = applyPidPorous(geomDict, pidDict, activePidPorous)
 
     #PIDs, mesh motion and BC groups, checked before anything is written to the case
     writeInternal.getFlow(fullCaseSetupDict)
     mesher = getMesher(fullCaseSetupDict)
-    motionInfo = writeInternal.buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir)
+    motionInfo = writeInternal.buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir,
+                                           pidPorous=activePidPorous)
     if motionInfo and writeInternal.isSteady(fullCaseSetupDict):
         sys.exit('ERROR! %s is a steady solver: MOVE bodies need rhoPimpleFoam or pimpleFoam'
                  % (fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SOLVER'][0]))
@@ -292,7 +352,8 @@ def main(argv=None):
     probes = writeInternal.getProbes(fullCaseSetupDict, caseDir)
     lines = writeInternal.getLines(fullCaseSetupDict, caseDir)
 
-    setupCore.linkGeomFiles(geomDict, caseDir, jobPath, clean=True)
+    setupCore.linkGeomFiles(realGeomDict, caseDir, jobPath, clean=True)
+    writeInternal.writePidPorousGeometry(activePidPorous, realGeomDict, mshDir)
     writeInternal.writeSampleGeometry(samples, mshDir)
     if motionInfo:
         motionInfo['edgeRefs'] = edgeRefs

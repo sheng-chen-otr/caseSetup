@@ -1079,6 +1079,8 @@ def mergeSurfacesToStl(geomDict, triDir, outPath):
         scale = float(geomDict[geom]['scale'])
         tris = geometryIO.readSurfaceTriangles(srcPath)
         for pid, triArr in tris.items():
+            if pid.upper().startswith('POR-'):
+                continue
             combinedTris['%s_%s' % (geomName, pid)] = triArr * scale
     outDir = os.path.dirname(outPath)
     if outDir:
@@ -1778,6 +1780,35 @@ def writeSampleGeometry(samples, mshDir, triDir=os.path.join('constant', 'triSur
             if os.path.islink(p) or os.path.isfile(p):
                 os.remove(p)
         motionUtilities.writeStlTriangles(os.path.join(triDir, s['surfaceFile']), scaled)
+
+
+def writePidPorousGeometry(pidPorous, realGeomDict, mshDir, triDir=os.path.join('constant', 'triSurface')):
+    #extract POR-<name> PIDs from their parent STLs into standalone triDir/POR-<name>.stl files,
+    #and replace each parent symlink in triDir with a copy that omits the extracted POR- PIDs
+    if not pidPorous:
+        return
+    os.makedirs(triDir, exist_ok=True)
+    nameToFile = {stripExt(g): g for g in realGeomDict}
+    byParent = {}
+    for section, (parentName, pid) in pidPorous.items():
+        byParent.setdefault(parentName, []).append((section, pid))
+    for parentName, items in byParent.items():
+        parentFile = nameToFile[parentName]
+        allTris = geometryIO.readSurfaceTriangles(os.path.join(mshDir, parentFile))
+        extractedPids = set()
+        for section, pid in items:
+            outPath = os.path.join(triDir, '%s.stl' % (section,))
+            if os.path.islink(outPath) or os.path.isfile(outPath):
+                os.remove(outPath)
+            motionUtilities.writeStlTriangles(outPath, {pid: allTris[pid]})
+            extractedPids.add(pid)
+        remaining = {pid: t for pid, t in allTris.items() if pid not in extractedPids}
+        parentDest = os.path.join(triDir, parentFile.replace('.gz', ''))
+        for path in (parentDest, os.path.join(triDir, parentFile)):
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+        motionUtilities.writeStlTriangles(parentDest, remaining)
+        print('\t\tExtracted POR- PID(s) (%s) from %s' % (', '.join(s for s, _ in items), parentFile))
 
 
 #----- point probes (PROBES / PROBES-<name>) and line samples (LINES / LINES-<name>)
@@ -3829,7 +3860,7 @@ def getMoveSections(fullCaseSetupDict):
     return [section for section in fullCaseSetupDict if section.startswith('MOVE')]
 
 
-def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
+def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir, pidPorous=None):
     #zones, bodies, start angle, geometry shifts and gap refinement for the MOVE bodies
     #returns None for a static case
     moveSections = getMoveSections(fullCaseSetupDict)
@@ -3862,12 +3893,18 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
     getCrank(fullCaseSetupDict)
 
     #triangles per PID of every geometry, scaled to metres
+    pidPorous = dict(pidPorous or {})
     geomFiles = {stripExt(geom): geom for geom in geomDict}
     tris = {}
     for geomName, geom in geomFiles.items():
+        if geomName in pidPorous:
+            continue
         scale = float(geomDict[geom]['scale'])
         tris[geomName] = {pid: t*scale for pid, t in
                           geometryIO.readSurfaceTriangles(os.path.join(mshDir, geom)).items()}
+    for section, (parentName, pid) in pidPorous.items():
+        if parentName in tris and pid in tris[parentName]:
+            tris[section] = {pid: tris[parentName].pop(pid)}
 
     #anchors: flat fixed faces of the WALL geometry
     zones = []
@@ -4152,7 +4189,7 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir):
             'nCycles': nCycles, 'movingPids': movingPids, 'gapRefs': gapRefs, 'geomFiles': geomFiles,
             'scales': scales, 'porOwners': porOwners, 'porPids': dict((g, list(pidDict[g])) for g in porOwners),
             'porDeform': porDeform, 'refOwners': refOwners, 'refDeform': refDeform,
-            'segments': segments, 'remeshAnchor': remeshAnchor,
+            'pidPorous': pidPorous, 'segments': segments, 'remeshAnchor': remeshAnchor,
             'meshAngle': meshAngles[0], 'meshAngles': meshAngles, 'meshSetups': meshSetups}
 
 
@@ -4175,13 +4212,34 @@ def writeMotionGeometry(motionInfo, mshDir, angle=None, triDir=os.path.join('con
     angle = motionInfo.get('meshAngle', motionInfo['startAngle']) if angle is None else angle
     os.makedirs(triDir, exist_ok=True)
     written = []
+    pidPorous = motionInfo.get('pidPorous', {})
+    extractedByParent = {}
+    for sec, (parentName, pid) in pidPorous.items():
+        extractedByParent.setdefault(parentName, set()).add(pid)
     for geomName, pidShift in motionShifts(motionInfo, angle).items():
         geom = motionInfo['geomFiles'][geomName]
         dest = os.path.join(triDir, geom.replace('.gz', ''))
         for path in (dest, os.path.join(triDir, geom)):
             if os.path.islink(path) or os.path.isfile(path):
                 os.remove(path)
-        geometryIO.translateSurfacePIDs(os.path.join(mshDir, geom), dest, pidShift)
+        if geomName in pidPorous:
+            parentName, pid = pidPorous[geomName]
+            parentGeom = motionInfo['geomFiles'][parentName]
+            parentTris = geometryIO.readSurfaceTriangles(os.path.join(mshDir, parentGeom))
+            shift = np.array(pidShift.get(pid, (0.0, 0.0, 0.0)), dtype=float)
+            motionUtilities.writeStlTriangles(dest, {pid: parentTris[pid] + shift})
+        elif geomName in extractedByParent:
+            allTris = geometryIO.readSurfaceTriangles(os.path.join(mshDir, geom))
+            dropped = extractedByParent[geomName]
+            shifted = {}
+            for pid, t in allTris.items():
+                if pid in dropped:
+                    continue
+                shift = np.array(pidShift.get(pid, (0.0, 0.0, 0.0)), dtype=float)
+                shifted[pid] = t + shift
+            motionUtilities.writeStlTriangles(dest, shifted)
+        else:
+            geometryIO.translateSurfacePIDs(os.path.join(mshDir, geom), dest, pidShift)
         written.append(os.path.basename(dest))
         if verbose:
             print('\t\t%s shifted to the start angle: %s' % (geom, ', '.join('%s %+.4g' % (pid, s[2])
