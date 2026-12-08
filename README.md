@@ -717,7 +717,7 @@ P_BUFFER = charge       # pressure behind the bodies
 `FREQ` is the start speed. the crank state is saved at the write times (restarts continue from it), log in `postProcessing/crank/<start>/crank.dat`. endTime is still `N_CYCLES/FREQ`, so a run whose speed changes covers about `N_CYCLES` cycles.
 
 ### Through-flow: inlets, outlets, steady solvers
-for pipes, ducts and exhaust stacks. `SOLVER = rhoSimpleFoam` (steady compressible), `buoyantSimpleFoam` (steady, gravity `GRAVITY = 0 0 -9.81`, for hot stacks), `simpleFoam` (steady incompressible), or the transient `rhoPimpleFoam` / `pimpleFoam`. steady runs use `N_ITER` / `WRITE_ITER` in `[GLOBAL_CONTROL]` and stop early on residuals. transient runs that are not cyclic set `END_TIME` (s) and `WRITE_INTERVAL` (blank = `END_TIME`/20) instead of the cycle keys; post averages over the last 10 % of the run (`--avgTime` to change). inlets and outlets are BC groups on PIDs:
+for pipes, ducts and exhaust stacks. `SOLVER = rhoSimpleFoam` (steady compressible), `buoyantSimpleFoam` (steady, gravity `GRAVITY = 0 0 -9.81`, for hot stacks), `simpleFoam` (steady incompressible), or the transient `rhoPimpleFoam` / `buoyantPimpleFoam` (transient compressible with gravity) / `pimpleFoam`. steady runs use `N_ITER` / `WRITE_ITER` in `[GLOBAL_CONTROL]` and stop early on residuals. transient runs that are not cyclic set `END_TIME` (s) and `WRITE_INTERVAL` (blank = `END_TIME`/20) instead of the cycle keys; post averages over the last 10 % of the run (`--avgTime` to change). inlets and outlets are BC groups on PIDs:
 
 ```ini
 [WALL-stack]

@@ -440,7 +440,8 @@ def main(argv=None):
     if config.has_section('SETUP_INFO') and config['SETUP_INFO'].get('FLOW', ''):
         compressible = config['SETUP_INFO']['FLOW'] == 'compressible'
     else:
-        compressible = config['GLOBAL_SIM_CONTROL']['SOLVER'] in ('rhoPimpleFoam', 'rhoSimpleFoam', 'buoyantSimpleFoam')
+        compressible = config['GLOBAL_SIM_CONTROL']['SOLVER'] in ('rhoPimpleFoam', 'buoyantPimpleFoam',
+                                                                  'rhoSimpleFoam', 'buoyantSimpleFoam')
     pRef = float(config['GLOBAL_MATERIAL']['CHARGE_PRESSURE']) if compressible else 0.0
     locInMesh = [float(v) for v in config['GLOBAL_REFINEMENT']['LOC_IN_MESH'].split()]
     motion = Motion(caseDir, config)

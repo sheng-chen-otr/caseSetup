@@ -104,6 +104,7 @@ def getGasProperties(fullCaseSetupDict):
 
 #solver -> (flow, steady, buoyant)
 solverTypes = {'rhoPimpleFoam': ('compressible', False, False), 'pimpleFoam': ('incompressible', False, False),
+               'buoyantPimpleFoam': ('compressible', False, True),
                'rhoSimpleFoam': ('compressible', True, False), 'buoyantSimpleFoam': ('compressible', True, True),
                'simpleFoam': ('incompressible', True, False)}
 
@@ -116,8 +117,8 @@ def getSolverType(fullCaseSetupDict):
 
 
 def getFlow(fullCaseSetupDict):
-    #compressible (rhoPimpleFoam, rhoSimpleFoam, buoyantSimpleFoam) or incompressible (pimpleFoam, simpleFoam:
-    #kinematic p, no energy equation)
+    #compressible (rhoPimpleFoam, buoyantPimpleFoam, rhoSimpleFoam, buoyantSimpleFoam) or incompressible (pimpleFoam,
+    #simpleFoam: kinematic p, no energy equation)
     return getSolverType(fullCaseSetupDict)[0]
 
 

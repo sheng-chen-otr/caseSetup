@@ -342,7 +342,7 @@ def main(argv=None):
     motionInfo = writeInternal.buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir,
                                            pidPorous=activePidPorous)
     if motionInfo and writeInternal.isSteady(fullCaseSetupDict):
-        sys.exit('ERROR! %s is a steady solver: MOVE bodies need rhoPimpleFoam or pimpleFoam'
+        sys.exit('ERROR! %s is a steady solver: MOVE bodies need rhoPimpleFoam, buoyantPimpleFoam, or pimpleFoam'
                  % (fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SOLVER'][0]))
     movingPids = motionInfo['movingPids'] if motionInfo else {}
     wallGroups = writeInternal.getWallGroups(geomDict, fullCaseSetupDict, pidDict, movingPids)

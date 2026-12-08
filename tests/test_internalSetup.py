@@ -1099,6 +1099,51 @@ def test_buoyant_thermo_and_gravity(tmp_path, monkeypatch, repo_root):
     assert not (tmp_path / 'constant/g').exists()
 
 
+def test_buoyant_pimple_foam_iddes(tmp_path, monkeypatch, repo_root):
+    #buoyantPimpleFoam: transient compressible with gravity, p_rgh, PIMPLE, and IDDES support
+    geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
+    templateLoc, full = _fullDefaults(repo_root, 'buoyantPimpleFoam')
+    full['GLOBAL_MATERIAL']['CHARGE_PRESSURE'] = ['101325']
+    full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['kosstiddes']
+    full['GLOBAL_SIM_CONTROL']['GRAVITY'] = ['0', '0', '-9.81']
+    full['GLOBAL_CONTROL']['END_TIME'] = ['5.0']
+    full['GLOBAL_CONTROL']['WRITE_INTERVAL'] = ['0.5']
+    full['GLOBAL_CONTROL']['MAX_CO'] = ['1']
+    full['GLOBAL_CONTROL']['MAX_DT'] = ['1e-3']
+
+    assert writeInternal.getFlow(full) == 'compressible'
+    assert not writeInternal.isSteady(full)
+    assert writeInternal.isBuoyant(full)
+    assert os.path.isfile(os.path.join(repo_root, 'zeroTemplates', 'solvers', 'buoyantPimpleFoam'))
+
+    writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, full, wallGroups)
+    assert 'p_rgh uniform 101325;' in (tmp_path / 'system/caseProperties').read_text()
+
+    writeInternal.writeThermoInternal(templateLoc, full)
+    assert 'heRhoThermo' in (tmp_path / 'constant/thermophysicalProperties').read_text()
+    assert 'value           (0 0 -9.81);' in (tmp_path / 'constant/g').read_text()
+
+    writeInternal.writeTurbulenceInternal(templateLoc, full)
+    turb = (tmp_path / 'constant/turbulenceProperties').read_text()
+    assert 'simulationType  LES;' in turb and 'LESModel kOmegaSSTIDDES;' in turb
+
+    writeInternal.writeControlDictInternal(templateLoc, full)
+    ctrl = (tmp_path / 'system/controlDict').read_text()
+    assert 'application     buoyantPimpleFoam;' in ctrl
+    assert 'endTime         5;' in ctrl and 'maxCo           1;' in ctrl
+
+    writeInternal.writeNumericsInternal(templateLoc, full, pressureBC=True)
+    schemes = (tmp_path / 'system/fvSchemes').read_text()
+    assert 'default Euler;' in schemes and 'bounded' not in schemes
+    solution = (tmp_path / 'system/fvSolution').read_text()
+    assert 'PIMPLE' in solution and 'SIMPLE' not in solution
+    assert 'p_rgh  { tolerance 0.0001; relTol 0; }' in solution
+
+    writeInternal.writeFunctionObjectsInternal(wallGroups, full)
+    fos = (tmp_path / 'system/internalFunctionObjects').read_text()
+    assert 'p_rgh' in fos and 'residuals' not in fos
+
+
 def test_flow_function_objects(tmp_path, monkeypatch, repo_root):
     geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
     templateLoc, full = _fullDefaults(repo_root, 'rhoSimpleFoam')
