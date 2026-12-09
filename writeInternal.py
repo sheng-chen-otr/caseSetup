@@ -1148,9 +1148,128 @@ def prepCfMeshSurface(geomDict, fullCaseSetupDict, motionInfo=None, mshDir=None,
     return result
 
 
-def _cfmeshBoxLines(geomDict, baseCell, triDir, fallbackTriDir):
-    #objectRefinements box entries for POR-* and REF-* geometries
+def _detectCfMeshShape(allTris):
+    #auto-detect sphere, hollowCone, or cone (incl. solid/annular cylinder) from scaled triangle vertices (M, 3, 3)
+    #returns dict with 'type' and geometry parameters, or None to fall back to axis-aligned box
+    if allTris is None or len(allTris) == 0:
+        return None
+    pts = np.unique(np.round(allTris.reshape(-1, 3), 9), axis=0)
+    if len(pts) < 12:
+        return None
+    bbMin, bbMax = pts.min(axis=0), pts.max(axis=0)
+    span = bbMax - bbMin
+    maxSpan = float(np.max(span))
+    if maxSpan <= 1e-12:
+        return None
+
+    #1. sphere: nearly cubic bbox, all vertices within 2% of mean radius, all 8 octants populated
+    if float(np.min(span)) >= 0.94 * maxSpan:
+        c = 0.5 * (bbMin + bbMax)
+        rel = pts - c
+        d = np.linalg.norm(rel, axis=1)
+        R = float(np.mean(d))
+        if R > 1e-12 and float(np.max(np.abs(d - R))) <= 0.02 * R:
+            octants = set(tuple(int(v >= 0.0) for v in row) for row in rel)
+            if len(octants) == 8:
+                return {'type': 'sphere', 'centre': c, 'radius': R}
+
+    #2. cone / hollowCone (covers solid and annular cylinders): test coordinate axes + PCA axes
+    axes = [np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])]
+    centered = pts - pts.mean(axis=0)
+    try:
+        _, eigvecs = np.linalg.eigh(centered.T @ centered)
+        for col in range(3):
+            vec = eigvecs[:, col]
+            nrm = float(np.linalg.norm(vec))
+            if nrm > 1e-12:
+                axes.append(vec / nrm)
+    except np.linalg.LinAlgError:
+        pass
+
+    for a in axes:
+        z = pts @ a
+        zMin, zMax = float(z.min()), float(z.max())
+        L = zMax - zMin
+        if L <= 1e-9 * maxSpan:
+            continue
+        #orthonormal basis (u, v) perpendicular to a
+        ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = np.cross(a, ref)
+        u = u / float(np.linalg.norm(u))
+        v = np.cross(a, u)
+        ptsPerp = pts - np.outer(z, a)
+        x = ptsPerp @ u
+        y = ptsPerp @ v
+        sx, sy = float(x.max() - x.min()), float(y.max() - y.min())
+        if sx <= 1e-9 * maxSpan or sy <= 1e-9 * maxSpan:
+            continue
+        if min(sx, sy) / max(sx, sy) < 0.94:
+            continue
+        cx, cy = 0.5 * (float(x.min()) + float(x.max())), 0.5 * (float(y.min()) + float(y.max()))
+        r = np.hypot(x - cx, y - cy)
+        rMax = float(r.max())
+        if rMax <= 1e-9 * maxSpan:
+            continue
+
+        zTol = max(1e-4 * L, 1e-6 * maxSpan)
+        rTol = 0.02 * rMax
+        at0 = (z - zMin) <= zTol
+        at1 = (zMax - z) <= zTol
+        mid = (~at0) & (~at1)
+        if not np.any(at0) or not np.any(at1):
+            continue
+
+        r0Out, r1Out = float(r[at0].max()), float(r[at1].max())
+        r0In, r1In = float(r[at0].min()), float(r[at1].min())
+        isHollow = ((r0In > rTol and (r0Out - r0In) > 2.0 * rTol) or
+                    (r1In > rTol and (r1Out - r1In) > 2.0 * rTol))
+
+        t = (z - zMin) / L
+        rOut = r0Out + t * (r1Out - r0Out)
+        if isHollow:
+            rIn = r0In + t * (r1In - r0In)
+            if np.any(mid):
+                errMid = np.minimum(np.abs(r[mid] - rOut[mid]), np.abs(r[mid] - rIn[mid]))
+                if float(errMid.max()) > rTol:
+                    continue
+            capMask = at0 | at1
+            if float(np.max(r[capMask] - rOut[capMask])) > rTol or float(np.max(rIn[capMask] - r[capMask])) > rTol:
+                continue
+            outerMask = (np.abs(r - rOut) <= rTol) & (r > rTol)
+            innerMask = (np.abs(r - rIn) <= rTol) & (r > rTol)
+            if int(np.sum(outerMask)) < 8 or int(np.sum(innerMask)) < 8:
+                continue
+        else:
+            if np.any(mid) and float(np.max(np.abs(r[mid] - rOut[mid]))) > rTol:
+                continue
+            capMask = at0 | at1
+            if float(np.max(r[capMask] - rOut[capMask])) > rTol:
+                continue
+            outerMask = (np.abs(r - rOut) <= rTol) & (r > rTol)
+            if int(np.sum(outerMask)) < 8:
+                continue
+
+        #angular coverage around the axis: rejects boxes (4 corners -> 90 deg gaps) and partial arcs
+        thetas = np.sort(np.arctan2(y[outerMask] - cy, x[outerMask] - cx))
+        gaps = np.diff(np.append(thetas, thetas[0] + 2.0 * np.pi))
+        if float(np.max(gaps)) > (np.pi / 3.0 + 1e-6):
+            continue
+
+        p0 = cx * u + cy * v + zMin * a
+        p1 = cx * u + cy * v + zMax * a
+        if isHollow:
+            return {'type': 'hollowCone', 'p0': p0, 'p1': p1,
+                    'r0_in': r0In, 'r0_out': r0Out, 'r1_in': r1In, 'r1_out': r1Out}
+        return {'type': 'cone', 'p0': p0, 'p1': p1, 'r0': r0Out, 'r1': r1Out}
+
+    return None
+
+
+def _cfmeshBoxLines(geomDict, baseCell, triDir, fallbackTriDir, fullCaseSetupDict=None):
+    #objectRefinements (auto-detected sphere/hollowCone/cone or box) and surfaceMeshRefinement for POR-* and REF-*
+    fullCaseSetupDict = fullCaseSetupDict or {}
     boxLines = []
+    surfLines = []
     for geom in geomDict:
         geomName = stripExt(geom)
         if not geomName.startswith(('POR-', 'REF-')):
@@ -1161,20 +1280,102 @@ def _cfmeshBoxLines(geomDict, baseCell, triDir, fallbackTriDir):
             plainFb = os.path.join(fallbackTriDir, geom.replace('.gz', ''))
             srcPath = plainFb if os.path.isfile(plainFb) else os.path.join(fallbackTriDir, geom)
         scale = float(geomDict[geom]['scale'])
-        bb = np.array(geometryIO.surfaceBoundingBox(srcPath)) * scale
-        cx, cy, cz = 0.5 * (bb[0] + bb[3]), 0.5 * (bb[1] + bb[4]), 0.5 * (bb[2] + bb[5])
-        lx, ly, lz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
         cellSize = baseCell / (2 ** int(geomDict[geom]['refinement']))
-        boxLines.append(
-            '    %s\n    {\n'
-            '        type box;\n'
-            '        cellSize %.9g;\n'
-            '        centre (%.9g %.9g %.9g);\n'
-            '        lengthX %.9g;\n'
-            '        lengthY %.9g;\n'
-            '        lengthZ %.9g;\n'
-            '    }' % (geomName, cellSize, cx, cy, cz, lx, ly, lz))
-    return boxLines
+
+        sec = fullCaseSetupDict.get(geomName, {})
+        mode = sec.get('MODE', ['auto'])[0].strip().lower() if geomName.startswith('REF-') else 'auto'
+        if mode not in ('auto', 'box', 'surface'):
+            sys.exit('ERROR! [%s] MODE must be auto, box, or surface (got %r)!' % (geomName, mode))
+
+        if mode == 'surface':
+            trisDict = geometryIO.readSurfaceTriangles(srcPath)
+            if abs(scale - 1.0) > 1e-12 or geom.endswith('.gz'):
+                outName = _cfmeshZoneSurfaceName(geom, scale)
+                outPath = os.path.join(triDir, outName)
+                os.makedirs(triDir, exist_ok=True)
+                if os.path.islink(outPath) or os.path.isfile(outPath):
+                    os.remove(outPath)
+                motionUtilities.writeStlTriangles(outPath, dict((pid, t * scale) for pid, t in trisDict.items()))
+            else:
+                outName = geom.replace('.gz', '')
+            thickRaw = ''.join(sec.get('THICKNESS', [''])).strip()
+            thickStr = ''
+            if thickRaw:
+                try:
+                    thickVal = float(thickRaw)
+                    if thickVal <= 0:
+                        raise ValueError
+                except ValueError:
+                    sys.exit('ERROR! [%s] THICKNESS must be a positive number in m (got %r)!' % (geomName, thickRaw))
+                thickStr = '\n        refinementThickness %.9g;' % (thickVal)
+            surfLines.append(
+                '    %s\n    {\n'
+                '        surfaceFile "constant/triSurface/%s";\n'
+                '        cellSize %.9g;%s\n'
+                '    }' % (geomName, outName, cellSize, thickStr))
+            print('\t\tcfMesh surfaceMeshRefinement: %s (cellSize %.4g m)' % (geomName, cellSize))
+            continue
+
+        shape = None
+        if mode == 'auto':
+            trisDict = geometryIO.readSurfaceTriangles(srcPath)
+            arrays = [t * scale for t in trisDict.values() if len(t) > 0]
+            allTris = np.concatenate(arrays, axis=0) if arrays else None
+            shape = _detectCfMeshShape(allTris)
+
+        if shape and shape['type'] == 'sphere':
+            c = shape['centre']
+            boxLines.append(
+                '    %s\n    {\n'
+                '        type sphere;\n'
+                '        cellSize %.9g;\n'
+                '        centre (%.9g %.9g %.9g);\n'
+                '        radius %.9g;\n'
+                '    }' % (geomName, cellSize, c[0], c[1], c[2], shape['radius']))
+            print('\t\tcfMesh objectRefinements: %s -> sphere (r=%.4g m)' % (geomName, shape['radius']))
+        elif shape and shape['type'] == 'hollowCone':
+            p0, p1 = shape['p0'], shape['p1']
+            boxLines.append(
+                '    %s\n    {\n'
+                '        type hollowCone;\n'
+                '        cellSize %.9g;\n'
+                '        p0 (%.9g %.9g %.9g);\n'
+                '        p1 (%.9g %.9g %.9g);\n'
+                '        radius0_Inner %.9g;\n'
+                '        radius0_Outer %.9g;\n'
+                '        radius1_Inner %.9g;\n'
+                '        radius1_Outer %.9g;\n'
+                '    }' % (geomName, cellSize, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2],
+                           shape['r0_in'], shape['r0_out'], shape['r1_in'], shape['r1_out']))
+            print('\t\tcfMesh objectRefinements: %s -> hollowCone (rIn=%.4g/%.4g, rOut=%.4g/%.4g m)'
+                  % (geomName, shape['r0_in'], shape['r1_in'], shape['r0_out'], shape['r1_out']))
+        elif shape and shape['type'] == 'cone':
+            p0, p1 = shape['p0'], shape['p1']
+            boxLines.append(
+                '    %s\n    {\n'
+                '        type cone;\n'
+                '        cellSize %.9g;\n'
+                '        p0 (%.9g %.9g %.9g);\n'
+                '        p1 (%.9g %.9g %.9g);\n'
+                '        radius0 %.9g;\n'
+                '        radius1 %.9g;\n'
+                '    }' % (geomName, cellSize, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2],
+                           shape['r0'], shape['r1']))
+            print('\t\tcfMesh objectRefinements: %s -> cone (r=%.4g/%.4g m)' % (geomName, shape['r0'], shape['r1']))
+        else:
+            bb = np.array(geometryIO.surfaceBoundingBox(srcPath)) * scale
+            cx, cy, cz = 0.5 * (bb[0] + bb[3]), 0.5 * (bb[1] + bb[4]), 0.5 * (bb[2] + bb[5])
+            lx, ly, lz = bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]
+            boxLines.append(
+                '    %s\n    {\n'
+                '        type box;\n'
+                '        cellSize %.9g;\n'
+                '        centre (%.9g %.9g %.9g);\n'
+                '        lengthX %.9g;\n'
+                '        lengthY %.9g;\n'
+                '        lengthZ %.9g;\n'
+                '    }' % (geomName, cellSize, cx, cy, cz, lx, ly, lz))
+    return boxLines, surfLines
 
 
 def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=None, meshGroups=None, caseDir='.'):
@@ -1299,7 +1500,7 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
     segs = segmentNames(motionInfo['segments']) if (motionInfo and motionInfo.get('segments')) else ['seg01']
     for seg in segs:
         triDir = baseTriDir if seg == 'seg01' else os.path.join(caseDir, 'meshes', seg, 'constant', 'triSurface')
-        boxLines = _cfmeshBoxLines(geomDict, baseCell, triDir, baseTriDir)
+        boxLines, surfLines = _cfmeshBoxLines(geomDict, baseCell, triDir, baseTriDir, fullCaseSetupDict)
         parts = [
             'FoamFile\n{\n    version     2.0;\n    format      ascii;\n'
             '    class       dictionary;\n    location    "system";\n    object      meshDict;\n}\n',
@@ -1308,6 +1509,8 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
             'localRefinement\n{\n%s\n}\n' % ('\n'.join(localLines)),
             'objectRefinements\n{\n%s\n}\n' % ('\n'.join(boxLines)),
         ]
+        if surfLines:
+            parts.append('surfaceMeshRefinement\n{\n%s\n}\n' % ('\n'.join(surfLines)))
         if edgeLines:
             parts.append('edgeMeshRefinement\n{\n%s\n}\n' % ('\n'.join(edgeLines)))
         if layerLines:

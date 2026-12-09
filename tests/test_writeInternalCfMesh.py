@@ -381,3 +381,118 @@ def test_cfmesh_edge_level_geometry_and_meshdict(tmp_path, monkeypatch):
     runText = (tmp_path / 'runScript').read_text()
     assert 'surfaceFeatureExtract > log.surfaceFeatureExtract 2>&1' in runText
     assert runText.index('surfaceFeatureEdges') < runText.index('surfaceFeatureExtract') < runText.index('cartesianMesh')
+
+
+def _makeCylinderTris(r0, r1, z0, z1, n=24, cx=0.0, cy=0.0):
+    th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    tris = []
+    for i in range(n):
+        j = (i + 1) % n
+        a0 = [cx + r0 * np.cos(th[i]), cy + r0 * np.sin(th[i]), z0]
+        b0 = [cx + r0 * np.cos(th[j]), cy + r0 * np.sin(th[j]), z0]
+        a1 = [cx + r1 * np.cos(th[i]), cy + r1 * np.sin(th[i]), z1]
+        b1 = [cx + r1 * np.cos(th[j]), cy + r1 * np.sin(th[j]), z1]
+        tris.append([a0, b0, b1])
+        tris.append([a0, b1, a1])
+    return tris
+
+
+def _makeAnnulusTris(r0In, r0Out, r1In, r1Out, z0, z1, n=24, cx=0.0, cy=0.0):
+    tris = _makeCylinderTris(r0Out, r1Out, z0, z1, n=n, cx=cx, cy=cy)
+    tris += _makeCylinderTris(r0In, r1In, z0, z1, n=n, cx=cx, cy=cy)
+    return tris
+
+
+def _makeSphereTris(radius, center=(0.0, 0.0, 0.0), nPhi=12, nTheta=24):
+    cx, cy, cz = center
+    tris = []
+    phis = np.linspace(0.0, np.pi, nPhi + 1)
+    thetas = np.linspace(0.0, 2.0 * np.pi, nTheta, endpoint=False)
+    def pt(phi, th):
+        return [cx + radius * np.sin(phi) * np.cos(th),
+                cy + radius * np.sin(phi) * np.sin(th),
+                cz + radius * np.cos(phi)]
+    for i in range(nPhi):
+        for j in range(nTheta):
+            jn = (j + 1) % nTheta
+            p00, p01 = pt(phis[i], thetas[j]), pt(phis[i], thetas[jn])
+            p10, p11 = pt(phis[i + 1], thetas[j]), pt(phis[i + 1], thetas[jn])
+            tris.append([p00, p10, p11])
+            tris.append([p00, p11, p01])
+    return tris
+
+
+def _makeBoxTris(x0, x1, y0, y1, z0, z1):
+    v = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+         [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
+    faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+             [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+             [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+    return [[v[i] for i in f] for f in faces]
+
+
+def test_cfmesh_ref_shape_autodetect_and_surface_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    triDir = tmp_path / 'constant' / 'triSurface'
+    _writeSimpleStl(str(triDir / 'WALL-ch.stl'), {'wall': _makeBoxTris(-1, 1, -1, 1, -1, 1)})
+    #scaled mm -> m annulus (hollowCone)
+    _writeSimpleStl(str(triDir / 'REF-annulus.stl'),
+                    {'ann': _makeAnnulusTris(100.0, 200.0, 120.0, 250.0, 0.0, 500.0)})
+    #solid cone
+    _writeSimpleStl(str(triDir / 'REF-cone.stl'),
+                    {'cone': _makeCylinderTris(0.2, 0.1, 0.0, 0.5)})
+    #sphere
+    _writeSimpleStl(str(triDir / 'REF-sphere.stl'),
+                    {'sph': _makeSphereTris(0.15, center=(0.1, -0.2, 0.3))})
+    #box must remain box (not misclassified as cone)
+    _writeSimpleStl(str(triDir / 'REF-cube.stl'),
+                    {'cube': _makeBoxTris(0.0, 0.2, 0.0, 0.2, 0.0, 0.4)})
+    #cylinder forced to box via MODE = box
+    _writeSimpleStl(str(triDir / 'REF-forcebox.stl'),
+                    {'cyl': _makeCylinderTris(0.1, 0.1, 0.0, 0.3)})
+    #arbitrary surface with MODE = surface and scale = 0.001
+    _writeSimpleStl(str(triDir / 'REF-sleeve.stl'),
+                    {'slv': _makeCylinderTris(100.0, 100.0, 0.0, 300.0)})
+
+    geomDict = {
+        'WALL-ch.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-annulus.stl': {'scale': '0.001', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-cone.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-sphere.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-cube.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-forcebox.stl': {'scale': '1', 'refinement': '2', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+        'REF-sleeve.stl': {'scale': '0.001', 'refinement': '3', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
+    }
+    full = _baseSetup(mesher='cfmesh')
+    full['REF-forcebox'] = {'MOVES_WITH': ['none'], 'MODE': ['box']}
+    full['REF-sleeve'] = {'MOVES_WITH': ['none'], 'MODE': ['surface'], 'THICKNESS': ['0.015']}
+
+    writeInternal.writeMeshDict(TEMPLATE_LOC, geomDict, full, {'WALL-ch': ['wall']})
+    text = (tmp_path / 'system' / 'meshDict').read_text()
+
+    #hollowCone
+    assert 'REF-annulus' in text and 'type hollowCone;' in text
+    annBlock = text[text.index('REF-annulus'):text.index('REF-cone')]
+    assert float(re.search(r'radius0_Inner ([0-9.e+-]+);', annBlock).group(1)) == pytest.approx(0.1, rel=1e-5)
+    assert float(re.search(r'radius0_Outer ([0-9.e+-]+);', annBlock).group(1)) == pytest.approx(0.2, rel=1e-5)
+    assert float(re.search(r'radius1_Inner ([0-9.e+-]+);', annBlock).group(1)) == pytest.approx(0.12, rel=1e-5)
+    assert float(re.search(r'radius1_Outer ([0-9.e+-]+);', annBlock).group(1)) == pytest.approx(0.25, rel=1e-5)
+    #cone
+    assert 'REF-cone' in text and 'type cone;' in text
+    coneBlock = text[text.index('REF-cone'):text.index('REF-sphere')]
+    assert float(re.search(r'radius0 ([0-9.e+-]+);', coneBlock).group(1)) == pytest.approx(0.2, rel=1e-5)
+    assert float(re.search(r'radius1 ([0-9.e+-]+);', coneBlock).group(1)) == pytest.approx(0.1, rel=1e-5)
+    #sphere
+    assert 'REF-sphere' in text and 'type sphere;' in text
+    sphBlock = text[text.index('REF-sphere'):text.index('REF-cube')]
+    assert float(re.search(r'radius ([0-9.e+-]+);', sphBlock).group(1)) == pytest.approx(0.15, rel=1e-5)
+    #box & forced box
+    cubeBlock = text[text.index('REF-cube'):text.index('REF-forcebox')]
+    assert 'type box;' in cubeBlock
+    forceBlock = text[text.index('REF-forcebox'):text.index('surfaceMeshRefinement')]
+    assert 'type box;' in forceBlock
+    #surfaceMeshRefinement with scaled STL
+    assert 'surfaceMeshRefinement' in text
+    assert 'surfaceFile "constant/triSurface/REF-sleeve_scaled.stl";' in text
+    assert 'refinementThickness 0.015;' in text
+    assert (triDir / 'REF-sleeve_scaled.stl').is_file()
