@@ -501,7 +501,8 @@ def stripEmptyPatches(caseDir='.'):
 
 
 def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4', threads=16,
-                   motionZones=(), execDir=None, hasTopoSet=True, decompose=True, improveQuality=True):
+                   motionZones=(), execDir=None, hasTopoSet=True, decompose=True, improveQuality=True,
+                   hasEdgeExtract=False):
     #ordered cfMesh meshing pipeline: no decomposePar before cartesianMesh, OMP_NUM_THREADS=1 in MPI
     steps = [{
         'name': 'surfaceFeatureEdges',
@@ -510,6 +511,13 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
         'env': {},
         'log': 'log.surfaceFeatureEdges',
     }]
+    if hasEdgeExtract:
+        steps.append({
+            'name': 'surfaceFeatureExtract',
+            'cmd': ['surfaceFeatureExtract'],
+            'env': {},
+            'log': 'log.surfaceFeatureExtract',
+        })
     if parallel:
         runner = shlex.split(mpiRun or 'mpirun -np 4')
         steps.append({
@@ -628,9 +636,10 @@ def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, paralle
             for idx in range(npCount):
                 os.makedirs(os.path.join(segDir, 'processor%d' % (idx,)), exist_ok=True)
     hasTopoSet = os.path.isfile(os.path.join(segDir, 'system', 'topoSetDict'))
+    hasEdgeExtract = os.path.isfile(os.path.join(segDir, 'system', 'surfaceFeatureExtractDict'))
     plan = cfMeshCommands(segDir, featureAngle=featureAngle, parallel=parallel, mpiRun=mpiRun,
                           threads=threads, motionZones=motionZones, execDir=execDir,
-                          hasTopoSet=hasTopoSet, decompose=decompose)
+                          hasTopoSet=hasTopoSet, decompose=decompose, hasEdgeExtract=hasEdgeExtract)
     if dryRun:
         return plan
     for step in plan:

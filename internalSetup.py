@@ -355,12 +355,15 @@ def main(argv=None):
     setupCore.linkGeomFiles(realGeomDict, caseDir, jobPath, clean=True)
     writeInternal.writePidPorousGeometry(activePidPorous, realGeomDict, mshDir)
     writeInternal.writeSampleGeometry(samples, mshDir)
+    edgeScales = ({setupCore.stripExt(g): float(geomDict[g]['scale']) for g in geomDict}
+                  if mesher == 'cfmesh' else None)
     if motionInfo:
         motionInfo['edgeRefs'] = edgeRefs
+        motionInfo['edgeScales'] = edgeScales
         writeInternal.writeMotionGeometry(motionInfo, mshDir)
         writeInternal.writeRemeshMeshes(motionInfo, mshDir)
-    elif mesher == 'snappy':
-        writeInternal.writeEdgeGeometry(edgeRefs)
+    else:
+        writeInternal.writeEdgeGeometry(edgeRefs, scales=edgeScales)
     if mesher == 'cfmesh':
         writeInternal.prepCfMeshSurface(geomDict, fullCaseSetupDict, motionInfo, mshDir)
         writeInternal.writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo, meshGroups)

@@ -331,3 +331,53 @@ def test_cfmesh_porous_static_toposet_and_scaled_stl(tmp_path, monkeypatch):
     runText = (tmp_path / 'runScript').read_text()
     assert 'topoSet > log.topoSet 2>&1' in runText
     assert 'reorderFaceZones.py' not in runText
+
+
+def test_cfmesh_edge_level_geometry_and_meshdict(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mshDir = tmp_path / 'msh'
+    triDir = tmp_path / 'constant' / 'triSurface'
+    triTip = [[[0.0, 0.0, 100.0], [20.0, 0.0, 100.0], [0.0, 20.0, 100.0]]]
+    triWall = [[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 0.0, 100.0]]]
+    _writeSimpleStl(str(mshDir / 'WALL-ch.stl'), {'tip': triTip, 'wall': triWall})
+    _writeSimpleStl(str(triDir / 'WALL-ch.stl'), {'tip': triTip, 'wall': triWall})
+
+    geomDict = {
+        'WALL-ch.stl': {'scale': '0.001', 'refinement': '1', 'layers': '2', 'expansion': '1.2', 'wallmodel': 'low'},
+    }
+    full = _baseSetup(mesher='cfmesh')
+    full['GLOBAL_REFINEMENT']['FEAT_EDGE_ANGLE'] = ['140']
+    full['WALL-ch'] = {
+        'U_DEFAULT': ['noSlip'],
+        'T_DEFAULT': ['adiabatic'],
+        'BC_GROUPS': [''],
+        'MESH_GROUPS': ['tip_edges'],
+        'tip_edges': ['PIDS', 'tip', 'EDGE_LEVEL', '4'],
+    }
+    pidDict = {'WALL-ch': ['tip', 'wall']}
+    wallGroups = writeInternal.getWallGroups(geomDict, full, pidDict)
+    meshGroups = writeInternal.getMeshGroups(geomDict, full, pidDict, wallGroups)
+    edgeRefs = writeInternal.getEdgeRefs(meshGroups, geomDict, str(mshDir))
+    writeInternal.writeEdgeGeometry(edgeRefs, str(triDir), scales={'WALL-ch': 0.001})
+
+    #EDGE-*.stl must be scaled to metres for cfMesh
+    edgeTris = geometryIO.readSurfaceTriangles(str(triDir / 'EDGE-WALL-ch-tip_edges.stl'))
+    assert np.allclose(edgeTris['tip'][0][0], [0.0, 0.0, 0.1])
+    assert np.allclose(edgeTris['tip'][0][1], [0.02, 0.0, 0.1])
+
+    writeInternal.prepCfMeshSurface(geomDict, full)
+    writeInternal.writeMeshDict(TEMPLATE_LOC, geomDict, full, pidDict, meshGroups=meshGroups)
+
+    meshDictText = (tmp_path / 'system' / 'meshDict').read_text()
+    assert 'edgeMeshRefinement' in meshDictText
+    assert 'edgeFile "constant/triSurface/EDGE-WALL-ch-tip_edges.eMesh";' in meshDictText
+    assert 'additionalRefinementLevels 4;' in meshDictText
+
+    sfeText = (tmp_path / 'system' / 'surfaceFeatureExtractDict').read_text()
+    assert 'EDGE-WALL-ch-tip_edges.stl' in sfeText
+    assert 'includedAngle 140;' in sfeText
+
+    writeInternal.makeScriptsInternal(TEMPLATE_LOC, full, '/opt/caseSetup', motionZones=None)
+    runText = (tmp_path / 'runScript').read_text()
+    assert 'surfaceFeatureExtract > log.surfaceFeatureExtract 2>&1' in runText
+    assert runText.index('surfaceFeatureEdges') < runText.index('surfaceFeatureExtract') < runText.index('cartesianMesh')

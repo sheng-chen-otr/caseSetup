@@ -758,10 +758,11 @@ def getEdgeRefs(meshGroups, geomDict, mshDir):
     return edgeRefs
 
 
-def writeEdgeGeometry(edgeRefs, triDir=os.path.join('constant', 'triSurface'), shifts=None):
+def writeEdgeGeometry(edgeRefs, triDir=os.path.join('constant', 'triSurface'), shifts=None, scales=None):
     #EDGE-*.stl of the EDGE_LEVEL groups in triDir, PIDs of moving bodies shifted like their geometry ({geometry: {pid:
-    #(dx, dy, dz)}} in file units); old EDGE files of an earlier setup are removed. returns the files written
+    #(dx, dy, dz)}} in file units); scales ({geometry: float}) scales triangles to metres (cfMesh). returns files written
     shifts = shifts or {}
+    scales = scales or {}
     os.makedirs(triDir, exist_ok=True)
     current = [edgeRef['file'] for edgeRef in edgeRefs]
     for name in os.listdir(triDir):
@@ -769,11 +770,14 @@ def writeEdgeGeometry(edgeRefs, triDir=os.path.join('constant', 'triSurface'), s
             os.remove(os.path.join(triDir, name))
     for edgeRef in edgeRefs:
         pidShift = shifts.get(edgeRef['geomName'], {})
+        scale = float(scales.get(edgeRef['geomName'], 1.0))
         path = os.path.join(triDir, edgeRef['file'])
         if os.path.islink(path):
             os.remove(path)
-        motionUtilities.writeStlTriangles(path, dict((pid, t + np.array(pidShift.get(pid, (0.0, 0.0, 0.0))))
-                                                     for pid, t in edgeRef['baseTris'].items()))
+        motionUtilities.writeStlTriangles(
+            path,
+            dict((pid, (t + np.array(pidShift.get(pid, (0.0, 0.0, 0.0)))) * scale)
+                 for pid, t in edgeRef['baseTris'].items()))
     return current
 
 
@@ -1265,6 +1269,32 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
                 '        "%s" { nLayers %d; thicknessRatio %.9g;%s allowDiscontinuity %d; }'
                 % (patch, nLayers, ratio, firstStr, cfg['allowDiscontinuity']))
 
+    edgeLines = []
+    extractArray = []
+    featAngle = fullCaseSetupDict.get('GLOBAL_REFINEMENT', {}).get('FEAT_EDGE_ANGLE', ['150'])[0]
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if not geomName.startswith(('WALL-', 'MOVE-')):
+            continue
+        for grp in meshGroups.get(geomName, []):
+            if grp.get('edgeFile') and grp.get('edgeLevel') is not None:
+                edgeName = '%s_%s' % (geomName, grp['name'])
+                edgeLines.append(
+                    '    "%s"\n    {\n        edgeFile "constant/triSurface/%s.eMesh";\n'
+                    '        additionalRefinementLevels %d;\n    }'
+                    % (edgeName, stripExt(grp['edgeFile']), grp['edgeLevel']))
+                extractArray.append(
+                    '%s { extractionMethod extractFromSurface; includedAngle %s; '
+                    'subsetFeatures { nonManifoldEdges no; openEdges yes; } writeObj no; }'
+                    % (grp['edgeFile'], featAngle))
+
+    sfePath = os.path.join(caseDir, 'system', 'surfaceFeatureExtractDict')
+    if extractArray:
+        copyTemplate(templateLoc, 'system/surfaceFeatureExtractDict', sfePath,
+                     {'SURFACE_FEAT_EXTRACT': '\n'.join(extractArray)})
+    elif os.path.isfile(sfePath):
+        os.remove(sfePath)
+
     baseTriDir = os.path.join(caseDir, 'constant', 'triSurface')
     segs = segmentNames(motionInfo['segments']) if (motionInfo and motionInfo.get('segments')) else ['seg01']
     for seg in segs:
@@ -1278,6 +1308,8 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
             'localRefinement\n{\n%s\n}\n' % ('\n'.join(localLines)),
             'objectRefinements\n{\n%s\n}\n' % ('\n'.join(boxLines)),
         ]
+        if edgeLines:
+            parts.append('edgeMeshRefinement\n{\n%s\n}\n' % ('\n'.join(edgeLines)))
         if layerLines:
             parts.append(
                 'boundaryLayers\n{\n'
@@ -4398,7 +4430,8 @@ def writeMotionGeometry(motionInfo, mshDir, angle=None, triDir=os.path.join('con
                                           dict((pid, t + dz) for pid, t in gapRef['baseTris'].items()))
         written.append(gapRef['file'])
     #edge refinement STLs (MESH_GROUPS EDGE_LEVEL) with the moving PIDs at this angle
-    written += writeEdgeGeometry(motionInfo.get('edgeRefs', []), triDir, motionShifts(motionInfo, angle))
+    written += writeEdgeGeometry(motionInfo.get('edgeRefs', []), triDir, motionShifts(motionInfo, angle),
+                                 scales=motionInfo.get('edgeScales'))
     return written
 
 
@@ -4657,7 +4690,8 @@ def writeMeshSignature(mesher='snappy'):
     #system/meshSignature: md5 of everything the mesh is made from (meshing dicts, topoSetDict motion zones, the
     #geometry as meshed); the run scripts keep an existing mesh only while it matches the copy in .meshDone
     if mesher == 'cfmesh':
-        files = [os.path.join('system', name) for name in ['meshDict', 'topoSetDict', 'remeshSegments']]
+        files = [os.path.join('system', name) for name in ['meshDict', 'surfaceFeatureExtractDict',
+                                                           'topoSetDict', 'remeshSegments']]
         files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'system', 'meshDict')))
         skipExts = ('.eMesh', '.fms')
     else:
@@ -4706,6 +4740,11 @@ def _cfmeshRunSteps(cfg, skipSteps, runDict):
         "constant/triSurface/combined.fms > log.surfaceFeatureEdges 2>&1; "
         "if [ $? != 0 ]; then echo 'surfaceFeatureEdges failed'; exit 1; fi;" % (cfg['featureAngle']),
     ]
+    if os.path.isfile(os.path.join('system', 'surfaceFeatureExtractDict')):
+        steps.append(
+            "echo 'running surfaceFeatureExtract (edge refinement)...'; "
+            "surfaceFeatureExtract > log.surfaceFeatureExtract 2>&1; "
+            "if [ $? != 0 ]; then echo 'surfaceFeatureExtract failed'; exit 1; fi;")
     if cfg['parallel']:
         steps += [
             "echo 'running cartesianMesh (parallel)...'; "
