@@ -1144,6 +1144,71 @@ def test_buoyant_pimple_foam_iddes(tmp_path, monkeypatch, repo_root):
     assert 'p_rgh' in fos and 'residuals' not in fos
 
 
+def test_buoyant_pimple_steady_init_step(tmp_path, monkeypatch, repo_root):
+    #INIT_STEADY_ITER: writes buoyantSimpleFoam *.steadyInit dicts (RAS kOmegaSST for IDDES) and runScript init step
+    geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
+    templateLoc, full = _fullDefaults(repo_root, 'buoyantPimpleFoam')
+    full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['kosstiddes']
+    full['GLOBAL_CONTROL']['END_TIME'] = ['5.0']
+    full['GLOBAL_CONTROL']['INIT_STEADY_ITER'] = ['500']
+
+    info = writeInternal.writeSteadyInitInternal(templateLoc, full, pressureBC=True)
+    assert info == {'solver': 'buoyantSimpleFoam', 'nIter': 500}
+
+    ctrl = (tmp_path / 'system/controlDict.steadyInit').read_text()
+    assert 'application     buoyantSimpleFoam;' in ctrl
+    assert 'endTime         500;' in ctrl and 'writeInterval   500;' in ctrl
+    assert 'functions' not in ctrl
+
+    schemes = (tmp_path / 'system/fvSchemes.steadyInit').read_text()
+    assert 'default steadyState;' in schemes and 'div(phi,U)      bounded Gauss upwind;' in schemes
+
+    sol = (tmp_path / 'system/fvSolution.steadyInit').read_text()
+    assert 'SIMPLE' in sol and 'PIMPLE' not in sol and 'p_rgh           0.3;' in sol
+
+    turb = (tmp_path / 'constant/turbulenceProperties.steadyInit').read_text()
+    assert 'simulationType  RAS;' in turb and 'RASModel kOmegaSST;' in turb
+
+    writeInternal.makeScriptsInternal(templateLoc, full, str(repo_root))
+    runText = (tmp_path / 'runScript').read_text()
+    assert 'running steady initialization (buoyantSimpleFoam, up to 500 iterations)...' in runText
+    assert '$RUN buoyantSimpleFoam -parallel > log.buoyantSimpleFoam.init 2>&1' in runText
+    assert 'touch .steadyInitDone;' in runText
+    assert runText.index('buoyantSimpleFoam -parallel') < runText.index('buoyantPimpleFoam -parallel')
+
+    #turning INIT_STEADY_ITER off removes stale *.steadyInit files
+    full['GLOBAL_CONTROL']['INIT_STEADY_ITER'] = ['0']
+    assert writeInternal.writeSteadyInitInternal(templateLoc, full, pressureBC=True) is None
+    assert not (tmp_path / 'system/controlDict.steadyInit').exists()
+
+    #steady solver with INIT_STEADY_ITER > 0 is an error
+    fullSteady = _fullDefaults(repo_root, 'buoyantSimpleFoam')[1]
+    fullSteady['GLOBAL_CONTROL']['INIT_STEADY_ITER'] = ['200']
+    with pytest.raises(SystemExit):
+        writeInternal.getSteadyInit(fullSteady)
+
+
+def test_buoyant_atmosphere_bc(tmp_path, monkeypatch, repo_root):
+    #P atmosphere <Pa>: hydrostatic open-air BC (returnFlow atmosphere, sets p_rgh uniform <Pa> for buoyant solvers)
+    geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
+    wallGroups['WALL-pipe'] = [
+        {'name': 'stackIn', 'pids': ['inlet'], 'U': None, 'T': ['fixed', 1123.15],
+         'flow': writeInternal.parseFlowSpec([], ['atmosphere', '101325'], 'test'), 'moving': []},
+        {'name': 'atmOut', 'pids': ['outlet'], 'U': None, 'T': ['fixed', 300.0],
+         'flow': writeInternal.parseFlowSpec([], ['atm', '101325'], 'test'), 'moving': []},
+        {'name': 'wall', 'pids': ['wall'], 'U': 'noSlip', 'T': ['adiabatic'], 'flow': None, 'moving': []},
+    ]
+    assert writeInternal.hasPressureBC(wallGroups)
+    templateLoc, full = _fullDefaults(repo_root, 'buoyantPimpleFoam')
+    full['GLOBAL_MATERIAL']['CHARGE_PRESSURE'] = ['101325']
+    writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, full, wallGroups)
+    text = (tmp_path / 'system/caseProperties').read_text()
+    inletLine = [l for l in text.splitlines() if l.strip().startswith('stackIn ')][0]
+    outletLine = [l for l in text.splitlines() if l.strip().startswith('atmOut ')][0]
+    assert 'returnFlow atmosphere;' in inletLine and 'p_rgh uniform 101325;' in inletLine and 'T uniform 1123.15;' in inletLine
+    assert 'returnFlow atmosphere;' in outletLine and 'p_rgh uniform 101325;' in outletLine and 'T uniform 300;' in outletLine
+
+
 def test_flow_function_objects(tmp_path, monkeypatch, repo_root):
     geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
     templateLoc, full = _fullDefaults(repo_root, 'rhoSimpleFoam')

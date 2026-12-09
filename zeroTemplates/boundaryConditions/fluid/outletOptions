@@ -121,6 +121,12 @@ returnFlow
             inletValue  ${:VALUE.omega};
             value       ${:VALUE.omega};
         }
+        nuTilda
+        {
+            type        inletOutlet;
+            inletValue  ${:VALUE.nuTilda};
+            value       ${:VALUE.nuTilda};
+        }
     }
     
     inletOutlet

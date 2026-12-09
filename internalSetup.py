@@ -379,7 +379,9 @@ def main(argv=None):
     warmStart = writeInternal.getWarmStart(fullCaseSetupDict, porous)
     writeInternal.writeTurbulenceInternal(templateLoc, fullCaseSetupDict)
     writeInternal.writeControlDictInternal(templateLoc, fullCaseSetupDict)
-    writeInternal.writeNumericsInternal(templateLoc, fullCaseSetupDict, writeInternal.hasPressureBC(wallGroups))
+    pressureBC = writeInternal.hasPressureBC(wallGroups)
+    writeInternal.writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC)
+    writeInternal.writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC)
     writeInternal.writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo, porous, samples,
                                                probes, lines)
     if motionInfo:

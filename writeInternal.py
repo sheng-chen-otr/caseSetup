@@ -244,7 +244,9 @@ def parseFlowSpec(uTokens, pTokens, where):
             return {'kind': 'inlet', 'type': 'totalPressure', 'value': values[0]}
         if len(values) == 1 and pTokens[0] in ('fixed', 'static'):
             return {'kind': 'outlet', 'type': 'staticPressure', 'value': values[0]}
-        sys.exit('ERROR! %s: P must be total <Pa> (inlet) or fixed <Pa> (outlet)!' % (where))
+        if len(values) == 1 and pTokens[0] in ('atmosphere', 'atm'):
+            return {'kind': 'outlet', 'type': 'atmosphere', 'value': values[0]}
+        sys.exit('ERROR! %s: P must be total <Pa> (inlet), fixed <Pa> (outlet) or atmosphere <Pa> (open hydrostatic)!' % (where))
     return None
 
 
@@ -1612,6 +1614,12 @@ def flowEntry(geom, geomDict, group, fullCaseSetupDict, turbModel):
     elif flow['type'] == 'velocityVector':
         speed = float(np.linalg.norm(flow['value']))
         option, values = 'fixedVelocity', values + ['U uniform (%s);' % (' '.join('%.9g' % v for v in flow['value']))]
+    elif flow['type'] == 'atmosphere':
+        option = 'atmosphere'
+        pVal = pressure(flow['value'])
+        values = values + ['p uniform %.9g;' % (pVal)]
+        if isBuoyant(fullCaseSetupDict):
+            values.append('p_rgh uniform %.9g;' % (pVal))
     else:
         option = 'fixedTotalPressure' if flow['type'] == 'totalPressure' else 'staticPressure'
         values = values + ['p uniform %.9g;' % (pressure(flow['value']))]
@@ -3860,6 +3868,150 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
                  {'NUM_PROCS': nProcs, 'DECOMP_METHOD': method, 'DECOMP_COEFFS': coeffs})
 
 
+#steady counterpart used by GLOBAL_CONTROL INIT_STEADY_ITER
+steadyInitSolvers = {
+    'buoyantPimpleFoam': 'buoyantSimpleFoam',
+    'rhoPimpleFoam': 'rhoSimpleFoam',
+    'pimpleFoam': 'simpleFoam',
+}
+
+
+def getSteadyInit(fullCaseSetupDict):
+    #optional steady initialization before a transient solve: GLOBAL_CONTROL INIT_STEADY_ITER = <nIter> (0 or blank = off)
+    raw = ''.join(fullCaseSetupDict.get('GLOBAL_CONTROL', {}).get('INIT_STEADY_ITER', [''])).strip()
+    if raw == '' or raw == '0':
+        return None
+    try:
+        nIter = int(raw)
+    except ValueError:
+        sys.exit('ERROR! GLOBAL_CONTROL INIT_STEADY_ITER must be a non-negative integer (got "%s")!' % (raw,))
+    if nIter < 0:
+        sys.exit('ERROR! GLOBAL_CONTROL INIT_STEADY_ITER must be >= 0 (got %d)!' % (nIter,))
+    if nIter == 0:
+        return None
+    solver = getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')
+    if isSteady(fullCaseSetupDict):
+        sys.exit('ERROR! GLOBAL_CONTROL INIT_STEADY_ITER is for transient solvers, not steady %s!' % (solver,))
+    steadySolver = steadyInitSolvers.get(solver)
+    if not steadySolver:
+        sys.exit('ERROR! No steady initialization solver defined for %s!' % (solver,))
+    return {'solver': steadySolver, 'nIter': nIter}
+
+
+def writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
+    #writes *.steadyInit dicts for automated steady initialization before a transient solve, or removes stale ones
+    steadyFiles = [
+        'system/controlDict.steadyInit',
+        'system/fvSchemes.steadyInit',
+        'system/fvSolution.steadyInit',
+        'constant/turbulenceProperties.steadyInit',
+    ]
+    steadyInit = getSteadyInit(fullCaseSetupDict)
+    if not steadyInit:
+        for path in steadyFiles:
+            if os.path.isfile(path):
+                os.remove(path)
+        return None
+
+    steadySolver = steadyInit['solver']
+    nIter = steadyInit['nIter']
+    turbModel = getTurbulence(fullCaseSetupDict)
+    initTurb = 'kOmegaSST' if turbModel.endswith('IDDES') else turbModel
+    print('\n\tWriting steady initialization dicts (%s, %d iterations, %s)...' % (steadySolver, nIter, initTurb))
+
+    #controlDict.steadyInit (no functionObjects so postProcessing stays clean for the transient solve)
+    replaceCtrl = {
+        'SOLVER': steadySolver, 'STARTFROM': 'startTime', 'ENDTIME': nIter, 'INIT_DT': 1,
+        'WRITE_INTERVAL': nIter, 'MAX_CO': '1e6', 'MAX_DT': 1, 'ADJUST_DT': 'no',
+    }
+    copyTemplate(templateLoc, 'system/controlDict', 'system/controlDict.steadyInit', replaceCtrl)
+    with open('system/controlDict.steadyInit') as f:
+        ctrlText = f.read()
+    idx = ctrlText.find('\nfunctions\n')
+    if idx != -1:
+        ctrlText = ctrlText[:idx] + '\n// ************************************************************************* //\n'
+    with open('system/controlDict.steadyInit', 'w') as f:
+        f.write(ctrlText)
+
+    #build a temporary steady copy of fullCaseSetupDict for fvSchemes, fvSolution, and turbulenceProperties
+    steadyCfg = dict(fullCaseSetupDict)
+    steadySim = dict(fullCaseSetupDict['GLOBAL_SIM_CONTROL'])
+    steadySim['SOLVER'] = [steadySolver]
+    steadySim['TURB_MODEL'] = ['kosst' if initTurb == 'kOmegaSST' else fullCaseSetupDict['GLOBAL_SIM_CONTROL']['TURB_MODEL'][0]]
+    steadySim['RELAX_P'] = ['auto']
+    steadySim['RELAX_U'] = ['auto']
+    steadySim['RELAX_E'] = ['auto']
+    steadyCfg['GLOBAL_SIM_CONTROL'] = steadySim
+
+    #turbulenceProperties.steadyInit
+    if initTurb == 'laminar':
+        turbReplace = {'SIMULATION_TYPE': 'laminar', 'RAS_BLOCK': ''}
+    else:
+        turbReplace = {'SIMULATION_TYPE': 'RAS',
+                       'RAS_BLOCK': 'RAS { RASModel %s; turbulence on; printCoeffs on; }' % (initTurb)}
+    copyTemplate(templateLoc, 'constant/turbulenceProperties', 'constant/turbulenceProperties.steadyInit', turbReplace)
+
+    #fvSchemes.steadyInit
+    divTurb = ['div(phi,k)      bounded Gauss upwind;',
+               'div(phi,omega)  bounded Gauss upwind;',
+               'div(phi,epsilon) bounded Gauss upwind;']
+    pRef = ''
+    if getFlow(steadyCfg) == 'incompressible':
+        divSchemes = ['div(phi,U)      bounded Gauss linearUpwind grad(U);'] + divTurb \
+                     + ['div((nuEff*dev2(T(grad(U))))) Gauss linear;']
+        if not pressureBC:
+            locInMesh = ' '.join(v for v in steadyCfg['GLOBAL_REFINEMENT']['LOC_IN_MESH'] if v != '')
+            pRef = '    pRefPoint ( %s );\n    pRefValue 0;' % (locInMesh)
+    else:
+        divSchemes = ['div(phi,U)      bounded Gauss upwind;',
+                      'div(phi,e)      bounded Gauss upwind;',
+                      'div(phi,K)      bounded Gauss upwind;',
+                      'div(phi,Ekp)    bounded Gauss upwind;           // kinetic energy + p/rho in the steady e equation',
+                      'div(phiv,p)     Gauss linear;           // pressure work in the e equation',
+                      'div(meshPhi,p)  Gauss linear;           // pressure work from the moving mesh'] \
+                     + divTurb + ['div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;']
+    copyTemplate(templateLoc, 'system/fvSchemes', 'system/fvSchemes.steadyInit',
+                 {'DIV_SCHEMES': '\n'.join('    ' + s for s in divSchemes), 'DDT_SCHEME': 'steadyState'})
+
+    #fvSolution.steadyInit
+    relaxation = getRelaxation(steadyCfg)
+    copyTemplate(templateLoc, 'system/fvSolution', 'system/fvSolution.steadyInit',
+                 {'ALGORITHM': getAlgorithm(steadyCfg, pRef, pressureBC), 'RELAXATION': relaxation,
+                  'P_RELTOL': '0.05', 'U_RELTOL': '0.1', 'P_MAX_ITER': getPMaxIter(steadyCfg)})
+    return steadyInit
+
+
+def _steadyInitRunStep(steadyInit):
+    #shell step that runs steadySolver before the transient solver on a fresh case, promotes the last steady iteration
+    #to processor*/0, restores transient dicts even on failure, and writes .steadyInitDone
+    s = steadyInit['solver']
+    n = steadyInit['nIter']
+    return (
+        "if [ ! -f .steadyInitDone ] && [ $(ls -d processor0/[0-9]* 2>/dev/null | wc -l) = 1 ] && [ -f processor0/0/p ]; then\n"
+        "  echo 'running steady initialization (%s, up to %d iterations)...';\n"
+        "  cp system/controlDict system/controlDict.transient;\n"
+        "  cp system/fvSchemes system/fvSchemes.transient;\n"
+        "  cp system/fvSolution system/fvSolution.transient;\n"
+        "  cp constant/turbulenceProperties constant/turbulenceProperties.transient;\n"
+        "  cp system/controlDict.steadyInit system/controlDict;\n"
+        "  cp system/fvSchemes.steadyInit system/fvSchemes;\n"
+        "  cp system/fvSolution.steadyInit system/fvSolution;\n"
+        "  cp constant/turbulenceProperties.steadyInit constant/turbulenceProperties;\n"
+        "  $RUN %s -parallel > log.%s.init 2>&1; init_rc=$?;\n"
+        "  mv system/controlDict.transient system/controlDict;\n"
+        "  mv system/fvSchemes.transient system/fvSchemes;\n"
+        "  mv system/fvSolution.transient system/fvSolution;\n"
+        "  mv constant/turbulenceProperties.transient constant/turbulenceProperties;\n"
+        "  if [ $init_rc != 0 ]; then echo '%s initialization failed, see log.%s.init'; exit 1; fi;\n"
+        "  LATEST=$(ls -d processor0/[1-9]* 2>/dev/null | sed 's|processor0/||' | sort -g | tail -1);\n"
+        "  if [ -z \"$LATEST\" ]; then echo 'ERROR: %s wrote no steady iteration directory, see log.%s.init'; exit 1; fi;\n"
+        "  echo \"steady initialization done (iteration $LATEST) -> promoting to t = 0\";\n"
+        "  for d in processor*; do rm -rf \"$d/0\" && mv \"$d/$LATEST\" \"$d/0\" && rm -rf \"$d\"/[1-9]* \"$d/0/uniform\" \"$d/0/phi\"; done;\n"
+        "  touch .steadyInitDone;\n"
+        "fi;" % (s, n, s, s, s, s, s, s)
+    )
+
+
 def getDecomp(fullCaseSetupDict):
     #getting the decomposition method and the hierarchical/simple split (DECOMP = nx ny nz or auto)
     compute = fullCaseSetupDict['GLOBAL_COMPUTE_SETUP']
@@ -5130,6 +5282,8 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                                                                   int(compute['NUM_PROCS'][0])*int(cpusPerTask)))
     snappyMeshKeys = {'blockMesh', 'surfaceFeatureExtract', 'decomposePar', 'snappyHexMesh', 'layerReport',
                       'topoSet', 'reorderFaceZones', 'preDeform', 'checkMesh', 'remeshMesh'}
+    steadyInit = getSteadyInit(fullCaseSetupDict)
+    steadyInitStep = _steadyInitRunStep(steadyInit) if steadyInit else None
     for section, scriptName in scripts:
         if section == 'run' and cfg['mesher'] == 'cfmesh':
             lines = []
@@ -5140,11 +5294,20 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                         lines += _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
                         inserted = True
                 elif key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet')):
+                    if key in ('solve', 'remeshSolve') and steadyInitStep:
+                        lines.append(steadyInitStep)
                     lines.append(clusterDict[section][key])
         else:
-            lines = [clusterDict[section][key] for key in clusterDict[section]
-                     if key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet'))]
+            lines = []
+            for key in clusterDict[section]:
+                if key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet')):
+                    if section == 'run' and key in ('solve', 'remeshSolve') and steadyInitStep:
+                        lines.append(steadyInitStep)
+                    lines.append(clusterDict[section][key])
         script = '\n'.join(lines)
+        if section == 'run' and steadyInitStep:
+            script = script.replace('if [ ! -f processor0/0/p ]; then',
+                                    'if [ ! -f processor0/0/p ]; then rm -f .steadyInitDone;', 1)
         for key, val in replaceDict.items():
             script = script.replace(key, val)
         script = script.replace('module --force purge; module load ;', '').replace('module load ;', '')
@@ -5176,7 +5339,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
 
 def hasPressureBC(wallGroups):
     #an inlet or outlet that fixes the pressure level (no pressure reference needed)
-    return any(group.get('flow') and group['flow']['type'] in ('totalPressure', 'staticPressure')
+    return any(group.get('flow') and group['flow']['type'] in ('totalPressure', 'staticPressure', 'atmosphere')
                for groups in wallGroups.values() for group in groups)
 
 
