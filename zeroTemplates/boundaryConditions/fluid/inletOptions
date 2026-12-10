@@ -113,6 +113,20 @@ flowSpecification
             value       ${:VALUE.p};
         }
     }
+    totalHydrostatic
+    {
+        U
+        {
+            type        pressureInletOutletVelocity;
+            value       ${:VALUE.U};
+        }
+        p
+        {
+            type        totalPressure;
+            p0          ${:VALUE.p};
+            value       ${:VALUE.p};
+        }
+    }
 }
 
 // ************************************************************************* //

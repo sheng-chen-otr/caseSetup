@@ -1120,7 +1120,8 @@ def test_buoyant_pimple_foam_iddes(tmp_path, monkeypatch, repo_root):
     assert 'p_rgh uniform 101325;' in (tmp_path / 'system/caseProperties').read_text()
 
     writeInternal.writeThermoInternal(templateLoc, full)
-    assert 'heRhoThermo' in (tmp_path / 'constant/thermophysicalProperties').read_text()
+    thermo = (tmp_path / 'constant/thermophysicalProperties').read_text()
+    assert 'heRhoThermo' in thermo and 'sensibleEnthalpy' in thermo
     assert 'value           (0 0 -9.81);' in (tmp_path / 'constant/g').read_text()
 
     writeInternal.writeTurbulenceInternal(templateLoc, full)
@@ -1135,9 +1136,11 @@ def test_buoyant_pimple_foam_iddes(tmp_path, monkeypatch, repo_root):
     writeInternal.writeNumericsInternal(templateLoc, full, pressureBC=True)
     schemes = (tmp_path / 'system/fvSchemes').read_text()
     assert 'default Euler;' in schemes and 'bounded' not in schemes
+    assert 'div(phi,h)      Gauss limitedLinear 1;' in schemes
     solution = (tmp_path / 'system/fvSolution').read_text()
     assert 'PIMPLE' in solution and 'SIMPLE' not in solution
     assert 'p_rgh  { tolerance 0.0001; relTol 0; }' in solution
+    assert 'h      { tolerance 1e-05; relTol 0; }' in solution
 
     writeInternal.writeFunctionObjectsInternal(wallGroups, full)
     fos = (tmp_path / 'system/internalFunctionObjects').read_text()
@@ -1189,13 +1192,13 @@ def test_buoyant_pimple_steady_init_step(tmp_path, monkeypatch, repo_root):
 
 
 def test_buoyant_atmosphere_bc(tmp_path, monkeypatch, repo_root):
-    #P atmosphere <Pa>: hydrostatic open-air BC (returnFlow atmosphere, sets p_rgh uniform <Pa> for buoyant solvers)
+    #P totalAtm <Pa> (hydrostatic inlet, fixedValue T) & P atmosphere <Pa> (open hydrostatic outlet, inletOutlet T)
     geomDict, wallGroups = _pipeCase(tmp_path, monkeypatch)
     wallGroups['WALL-pipe'] = [
         {'name': 'stackIn', 'pids': ['inlet'], 'U': None, 'T': ['fixed', 1123.15],
-         'flow': writeInternal.parseFlowSpec([], ['atmosphere', '101325'], 'test'), 'moving': []},
+         'flow': writeInternal.parseFlowSpec([], ['totalAtm', '101350'], 'test'), 'moving': []},
         {'name': 'atmOut', 'pids': ['outlet'], 'U': None, 'T': ['fixed', 300.0],
-         'flow': writeInternal.parseFlowSpec([], ['atm', '101325'], 'test'), 'moving': []},
+         'flow': writeInternal.parseFlowSpec([], ['atmosphere', '101325'], 'test'), 'moving': []},
         {'name': 'wall', 'pids': ['wall'], 'U': 'noSlip', 'T': ['adiabatic'], 'flow': None, 'moving': []},
     ]
     assert writeInternal.hasPressureBC(wallGroups)
@@ -1205,8 +1208,10 @@ def test_buoyant_atmosphere_bc(tmp_path, monkeypatch, repo_root):
     text = (tmp_path / 'system/caseProperties').read_text()
     inletLine = [l for l in text.splitlines() if l.strip().startswith('stackIn ')][0]
     outletLine = [l for l in text.splitlines() if l.strip().startswith('atmOut ')][0]
-    assert 'returnFlow atmosphere;' in inletLine and 'p_rgh uniform 101325;' in inletLine and 'T uniform 1123.15;' in inletLine
-    assert 'returnFlow atmosphere;' in outletLine and 'p_rgh uniform 101325;' in outletLine and 'T uniform 300;' in outletLine
+    assert 'category inlet;' in inletLine and 'flowSpecification totalHydrostatic;' in inletLine
+    assert 'p_rgh uniform 101350;' in inletLine and 'T uniform 1123.15;' in inletLine
+    assert 'category outlet;' in outletLine and 'returnFlow atmosphere;' in outletLine
+    assert 'p_rgh uniform 101325;' in outletLine and 'T uniform 300;' in outletLine
 
 
 def test_flow_function_objects(tmp_path, monkeypatch, repo_root):

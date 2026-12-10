@@ -99,6 +99,25 @@ flowSpecification
             value       ${:VALUE.p_rgh};
         }
     }
+    totalHydrostatic
+    {
+        p
+        {
+            type        calculated;
+            value       ${:VALUE.p};
+        }
+        p_rgh
+        {
+            type        totalPressure;
+            U           U;
+            phi         phi;
+            rho         rho;
+            psi         none;
+            gamma       1;
+            p0          ${:VALUE.p_rgh};
+            value       ${:VALUE.p_rgh};
+        }
+    }
 }
 
 

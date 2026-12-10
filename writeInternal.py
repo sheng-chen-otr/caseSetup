@@ -242,11 +242,14 @@ def parseFlowSpec(uTokens, pTokens, where):
         values = parseNumbers(pTokens[1:], where, 'P %s' % (pTokens[0]))
         if len(values) == 1 and pTokens[0] == 'total':
             return {'kind': 'inlet', 'type': 'totalPressure', 'value': values[0]}
+        if len(values) == 1 and pTokens[0] in ('totalAtm', 'hydrostatic'):
+            return {'kind': 'inlet', 'type': 'totalHydrostatic', 'value': values[0]}
         if len(values) == 1 and pTokens[0] in ('fixed', 'static'):
             return {'kind': 'outlet', 'type': 'staticPressure', 'value': values[0]}
         if len(values) == 1 and pTokens[0] in ('atmosphere', 'atm'):
             return {'kind': 'outlet', 'type': 'atmosphere', 'value': values[0]}
-        sys.exit('ERROR! %s: P must be total <Pa> (inlet), fixed <Pa> (outlet) or atmosphere <Pa> (open hydrostatic)!' % (where))
+        sys.exit('ERROR! %s: P must be total <Pa> (inlet), totalAtm <Pa> (hydrostatic inlet), '
+                 'fixed <Pa> (outlet) or atmosphere <Pa> (open hydrostatic)!' % (where))
     return None
 
 
@@ -1614,8 +1617,8 @@ def flowEntry(geom, geomDict, group, fullCaseSetupDict, turbModel):
     elif flow['type'] == 'velocityVector':
         speed = float(np.linalg.norm(flow['value']))
         option, values = 'fixedVelocity', values + ['U uniform (%s);' % (' '.join('%.9g' % v for v in flow['value']))]
-    elif flow['type'] == 'atmosphere':
-        option = 'atmosphere'
+    elif flow['type'] in ('atmosphere', 'totalHydrostatic'):
+        option = flow['type']
         pVal = pressure(flow['value'])
         values = values + ['p uniform %.9g;' % (pVal)]
         if isBuoyant(fullCaseSetupDict):
@@ -1883,11 +1886,11 @@ def writeThermoInternal(templateLoc, fullCaseSetupDict):
         with open('constant/thermophysicalProperties') as f:
             text = f.read()
         with open('constant/thermophysicalProperties', 'w') as f:
-            f.write(text.replace('hePsiThermo', 'heRhoThermo'))
+            f.write(text.replace('hePsiThermo', 'heRhoThermo').replace('sensibleInternalEnergy', 'sensibleEnthalpy'))
         gravity = [v for v in fullCaseSetupDict['GLOBAL_SIM_CONTROL'].get('GRAVITY', ['0', '0', '-9.81']) if v != '']
         if len(gravity) != 3:
             sys.exit('ERROR! GLOBAL_SIM_CONTROL GRAVITY must be three numbers gx gy gz!')
-        print('\t\tbuoyant: heRhoThermo, gravity (%s) m/s2' % (' '.join(gravity)))
+        print('\t\tbuoyant: heRhoThermo (sensibleEnthalpy), gravity (%s) m/s2' % (' '.join(gravity)))
         with open(gPath, 'w') as f:
             f.write('FoamFile { version 2.0; format ascii; class uniformDimensionedVectorField; object g; }\n\n'
                     'dimensions      [0 1 -2 0 0 0 0];\nvalue           (%s);\n' % (' '.join(gravity)))
@@ -3748,18 +3751,19 @@ def getRelaxation(fullCaseSetupDict):
                   'and the gas energy change (compression, heating) is off by about (1 - RELAX_P)^(N_OUTER_CORR - 1) '
                   '= %.1f %%; use RELAX_P auto (= 1), or more outer correctors' % (100*(1 - relax['RELAX_P'])**(nOuter - 1)))
     pName = 'p_rgh' if isBuoyant(fullCaseSetupDict) else 'p'
+    eName = 'h' if isBuoyant(fullCaseSetupDict) else 'e'
     equations = ['        "(U|k|omega|epsilon)" %g;' % (relax['RELAX_U'])]
     if compressible:
-        equations.append('        e               %g;' % (relax['RELAX_E']))
+        equations.append('        %-15s %g;' % (eName, relax['RELAX_E']))
     fields = ['        %-15s %g;' % (pName, relax['RELAX_P']), '        %-15s 1;' % ('%sFinal' % (pName))]
     if compressible:
         fields.append('        rho             1;')
     if steady:
         print('\t\tsteady under-relaxation %s %g, U %g%s' % (pName, relax['RELAX_P'], relax['RELAX_U'],
-                                                            ', e %g' % (relax['RELAX_E']) if compressible else ''))
+                                                            ', %s %g' % (eName, relax['RELAX_E']) if compressible else ''))
     else:
-        print('\t\t%d outer correctors, under-relaxation p %g, U %g%s (none on the last outer iteration)'
-              % (nOuter, relax['RELAX_P'], relax['RELAX_U'], ', e %g' % (relax['RELAX_E']) if compressible else ''))
+        print('\t\t%d outer correctors, under-relaxation %s %g, U %g%s (none on the last outer iteration)'
+              % (nOuter, pName, relax['RELAX_P'], relax['RELAX_U'], ', %s %g' % (eName, relax['RELAX_E']) if compressible else ''))
     return ('relaxationFactors\n{\n    fields\n    {\n%s\n    }\n    equations\n    {\n%s\n        ".*Final"       1;\n    }\n}\n'
             % ('\n'.join(fields), '\n'.join(equations)))
 
@@ -3775,7 +3779,7 @@ def getAlgorithm(fullCaseSetupDict, pRef, pressureBC):
         if pRef:
             lines.append(pRef)
         lines += ['    residualControl', '    {', '        "(p|p_rgh)"     1e-4;', '        U               1e-5;',
-                  '        e               1e-5;', '        "(k|omega|epsilon)" 1e-5;', '    }', '}']
+                  '        "(e|h)"         1e-5;', '        "(k|omega|epsilon)" 1e-5;', '    }', '}']
         return '\n'.join(lines)
     lines = ['PIMPLE', '{', '    momentumPredictor yes;', '    nOuterCorrectors %s;' % (simControl['N_OUTER_CORR'][0]),
              '    nCorrectors %s;' % (simControl['N_CORR'][0]),
@@ -3801,7 +3805,7 @@ def outerResidualControl(fullCaseSetupDict):
     if tol:
         entries.append(('U', float(tol)))
         if getFlow(fullCaseSetupDict) != 'incompressible':
-            entries.append(('e', float(tol)))
+            entries.append(('h' if isBuoyant(fullCaseSetupDict) else 'e', float(tol)))
     if not entries:
         return []
     return (['    residualControl', '    {'] +
@@ -3830,6 +3834,11 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
         if not pressureBC:
             locInMesh = ' '.join(v for v in fullCaseSetupDict['GLOBAL_REFINEMENT']['LOC_IN_MESH'] if v != '')
             pRef = '    pRefPoint ( %s );\n    pRefValue 0;' % (locInMesh)
+    elif isBuoyant(fullCaseSetupDict):
+        divSchemes = ['div(phi,U)      %sGauss linearUpwind grad(U);' % (bounded),
+                      'div(phi,h)      %sGauss limitedLinear 1;' % (bounded),
+                      'div(phi,K)      %sGauss linear;' % (bounded)] \
+                     + divTurb + ['div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;']
     else:
         divSchemes = ['div(phi,U)      %sGauss linearUpwind grad(U);' % (bounded),
                       'div(phi,e)      %sGauss linearUpwind grad(e);' % (bounded),
@@ -3962,6 +3971,11 @@ def writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
         if not pressureBC:
             locInMesh = ' '.join(v for v in steadyCfg['GLOBAL_REFINEMENT']['LOC_IN_MESH'] if v != '')
             pRef = '    pRefPoint ( %s );\n    pRefValue 0;' % (locInMesh)
+    elif isBuoyant(steadyCfg):
+        divSchemes = ['div(phi,U)      bounded Gauss upwind;',
+                      'div(phi,h)      bounded Gauss upwind;',
+                      'div(phi,K)      bounded Gauss upwind;'] \
+                     + divTurb + ['div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;']
     else:
         divSchemes = ['div(phi,U)      bounded Gauss upwind;',
                       'div(phi,e)      bounded Gauss upwind;',
@@ -4122,7 +4136,8 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                                                                        ('fields', '(%s);' % (' '.join(fields)))]))
     #steady: initial residuals per iteration for the convergence plot
     if isSteady(fullCaseSetupDict):
-        fields = ['U', 'p_rgh' if isBuoyant(fullCaseSetupDict) else 'p'] + ([] if incompressible else ['e'])
+        eField = 'h' if isBuoyant(fullCaseSetupDict) else 'e'
+        fields = ['U', 'p_rgh' if isBuoyant(fullCaseSetupDict) else 'p'] + ([] if incompressible else [eField])
         if getTurbulence(fullCaseSetupDict) != 'laminar':
             fields += ['k', 'omega']
         fos.append(functionObject('residuals', [('type', 'solverInfo;'), ('libs', '(utilityFunctionObjects);'),
@@ -5339,7 +5354,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
 
 def hasPressureBC(wallGroups):
     #an inlet or outlet that fixes the pressure level (no pressure reference needed)
-    return any(group.get('flow') and group['flow']['type'] in ('totalPressure', 'staticPressure', 'atmosphere')
+    return any(group.get('flow') and group['flow']['type'] in ('totalPressure', 'totalHydrostatic', 'staticPressure', 'atmosphere')
                for groups in wallGroups.values() for group in groups)
 
 
