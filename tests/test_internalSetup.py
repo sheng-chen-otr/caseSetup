@@ -1137,10 +1137,15 @@ def test_buoyant_pimple_foam_iddes(tmp_path, monkeypatch, repo_root):
     schemes = (tmp_path / 'system/fvSchemes').read_text()
     assert 'default Euler;' in schemes and 'bounded' not in schemes
     assert 'div(phi,h)      Gauss limitedLinear 1;' in schemes
+    assert 'div(phi,K)      Gauss upwind;' in schemes
     solution = (tmp_path / 'system/fvSolution').read_text()
     assert 'PIMPLE' in solution and 'SIMPLE' not in solution
     assert 'p_rgh  { tolerance 0.0001; relTol 0; }' in solution
     assert 'h      { tolerance 1e-05; relTol 0; }' in solution
+
+    writeInternal.writeFvOptionsInternal([], full)
+    fvOpt = (tmp_path / 'constant/fvOptions').read_text()
+    assert 'type            limitTemperature;' in fvOpt and 'selectionMode   all;' in fvOpt
 
     writeInternal.writeFunctionObjectsInternal(wallGroups, full)
     fos = (tmp_path / 'system/internalFunctionObjects').read_text()

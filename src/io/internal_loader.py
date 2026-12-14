@@ -487,7 +487,7 @@ class InternalSetupLoader(BaseDataLoader):
             for entry in post.iterdir():
                 if entry.is_dir() and (
                     entry.name == "probes"
-                    or entry.name.startswith(("smp_", "SMP_", "por_", "HEAT_POR-", "probes_"))
+                    or entry.name.startswith(("smp_", "SMP_", "por_", "HEAT_POR-", "probes_", "chamber_"))
                 ):
                     return True
 
@@ -899,6 +899,19 @@ class InternalSetupLoader(BaseDataLoader):
                                 raw_header=col,
                                 source_file=f"postProcessing/{fname}",
                                 group="porous",
+                            )
+                elif fname.startswith("chamber_"):
+                    c_names, c_arr = _read_tabular_dat(fo_dir, ("volFieldValue*.dat", "*.dat"))
+                    if c_arr is not None and c_names is not None:
+                        for idx, col in enumerate(c_names[1:], start=1):
+                            clean_col = _strip_unit_suffix(col)
+                            _add_channel(
+                                f"{fname}/{clean_col}",
+                                c_arr[:, 0],
+                                c_arr[:, idx],
+                                raw_header=col,
+                                source_file=f"postProcessing/{fname}",
+                                group="chambers",
                             )
 
         # 10. Ingest samples (both SMP_* and smp_*) and point probes (probes, probes_*)

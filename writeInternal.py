@@ -1885,12 +1885,15 @@ def writeThermoInternal(templateLoc, fullCaseSetupDict):
     if isBuoyant(fullCaseSetupDict):
         with open('constant/thermophysicalProperties') as f:
             text = f.read()
+        text = text.replace('hePsiThermo', 'heRhoThermo').replace('sensibleInternalEnergy', 'sensibleEnthalpy')
+        if 'dpdt' not in text:
+            text = text.replace('\nmixture\n', '\ndpdt            no;\n\nmixture\n', 1)
         with open('constant/thermophysicalProperties', 'w') as f:
-            f.write(text.replace('hePsiThermo', 'heRhoThermo').replace('sensibleInternalEnergy', 'sensibleEnthalpy'))
+            f.write(text)
         gravity = [v for v in fullCaseSetupDict['GLOBAL_SIM_CONTROL'].get('GRAVITY', ['0', '0', '-9.81']) if v != '']
         if len(gravity) != 3:
             sys.exit('ERROR! GLOBAL_SIM_CONTROL GRAVITY must be three numbers gx gy gz!')
-        print('\t\tbuoyant: heRhoThermo (sensibleEnthalpy), gravity (%s) m/s2' % (' '.join(gravity)))
+        print('\t\tbuoyant: heRhoThermo (sensibleEnthalpy, dpdt no), gravity (%s) m/s2' % (' '.join(gravity)))
         with open(gPath, 'w') as f:
             f.write('FoamFile { version 2.0; format ascii; class uniformDimensionedVectorField; object g; }\n\n'
                     'dimensions      [0 1 -2 0 0 0 0];\nvalue           (%s);\n' % (' '.join(gravity)))
@@ -3500,10 +3503,12 @@ def getWarmStart(fullCaseSetupDict, porous):
 
 def writeFvOptionsInternal(porous, fullCaseSetupDict, porOwners=None):
     #constant/fvOptions: per POR zone explicitPorositySource (static) or the coded relative-velocity drag (moving with a
-    #body), the heat source when HEAT is fixed or solved, the drag work (DISSIPATION); viscous dissipation for the gas
+    #body), the heat source when HEAT is fixed or solved, the drag work (DISSIPATION); viscous dissipation for the gas;
+    #limitTemperature safety floor/ceiling for buoyant runs (prevents sqrt(T<0) SIGFPE in sutherlandTransport)
     path = os.path.join('constant', 'fvOptions')
     dissipation = getDissipation(fullCaseSetupDict)
-    if not porous and not dissipation:
+    buoyant = isBuoyant(fullCaseSetupDict)
+    if not porous and not dissipation and not buoyant:
         if os.path.isfile(path):
             os.remove(path)
         return
@@ -3559,6 +3564,19 @@ def writeFvOptionsInternal(porous, fullCaseSetupDict, porOwners=None):
         #ESI fvOption: -devRhoReff && grad(U) into the energy equation (he from the thermo), effective viscosity
         entries.append('viscousDissipation\n{\n    type            viscousDissipation;\n    enabled         true;\n}')
         print('\t\tviscous dissipation%s into the gas energy (DISSIPATION yes)' % (' and porous drag work' if porous else ''))
+    if buoyant:
+        tInit = float(fullCaseSetupDict['GLOBAL_MATERIAL']['INIT_T'][0])
+        tMin = min(200.0, 0.5 * tInit)
+        tMax = max(2500.0, 2.0 * tInit)
+        entries.append(
+            'limitT\n{\n'
+            '    type            limitTemperature;\n'
+            '    active          yes;\n'
+            '    selectionMode   all;\n'
+            '    min             %.6g;\n'
+            '    max             %.6g;\n'
+            '}' % (tMin, tMax))
+        print('\t\tbuoyant temperature limiter: [%.6g, %.6g] K (constant/fvOptions)' % (tMin, tMax))
     with open(path, 'w') as f:
         f.write('FoamFile { version 2.0; format ascii; class dictionary; object fvOptions; }\n\n')
         f.write('//written by internalSetup\n\n%s\n' % ('\n\n'.join(entries)))
@@ -3837,7 +3855,7 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
     elif isBuoyant(fullCaseSetupDict):
         divSchemes = ['div(phi,U)      %sGauss linearUpwind grad(U);' % (bounded),
                       'div(phi,h)      %sGauss limitedLinear 1;' % (bounded),
-                      'div(phi,K)      %sGauss linear;' % (bounded)] \
+                      'div(phi,K)      %sGauss upwind;' % (bounded)] \
                      + divTurb + ['div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;']
     else:
         divSchemes = ['div(phi,U)      %sGauss linearUpwind grad(U);' % (bounded),
@@ -3850,6 +3868,12 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
     copyTemplate(templateLoc, 'system/fvSchemes', 'system/fvSchemes',
                  {'DIV_SCHEMES': '\n'.join('    ' + s for s in divSchemes),
                   'DDT_SCHEME': 'steadyState' if steady else 'Euler'})
+    if isBuoyant(fullCaseSetupDict):
+        with open('system/fvSchemes') as f:
+            sText = f.read()
+        with open('system/fvSchemes', 'w') as f:
+            f.write(sText.replace('gradSchemes     { default Gauss linear; }',
+                                  'gradSchemes     { default cellLimited Gauss linear 1; }'))
     relaxation = getRelaxation(fullCaseSetupDict)
     #older custom template sets have no <RELAXATION> / <ALGORITHM> slots
     with open('%s/defaultDicts/system/fvSolution' % (templateLoc)) as f:
@@ -3862,6 +3886,12 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
                  {'ALGORITHM': getAlgorithm(fullCaseSetupDict, pRef, pressureBC), 'RELAXATION': relaxation,
                   'P_RELTOL': '0.05' if steady else '0.01', 'U_RELTOL': '0.1' if steady else '0',
                   'P_MAX_ITER': getPMaxIter(fullCaseSetupDict)})
+    if isBuoyant(fullCaseSetupDict):
+        with open('system/fvSolution') as f:
+            solText = f.read()
+        with open('system/fvSolution', 'w') as f:
+            f.write(solText.replace('solver smoothSolver; smoother symGaussSeidel;',
+                                    'solver PBiCGStab; preconditioner DILU;'))
     method, decomp = getDecomp(fullCaseSetupDict)
     nProcs, coeffs = compute['NUM_PROCS'][0], ''
     if decomp:
@@ -3947,9 +3977,9 @@ def writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
     steadySim = dict(fullCaseSetupDict['GLOBAL_SIM_CONTROL'])
     steadySim['SOLVER'] = [steadySolver]
     steadySim['TURB_MODEL'] = ['kosst' if initTurb == 'kOmegaSST' else fullCaseSetupDict['GLOBAL_SIM_CONTROL']['TURB_MODEL'][0]]
-    steadySim['RELAX_P'] = ['auto']
-    steadySim['RELAX_U'] = ['auto']
-    steadySim['RELAX_E'] = ['auto']
+    steadySim['RELAX_P'] = ['0.3'] if isBuoyant(fullCaseSetupDict) else ['auto']
+    steadySim['RELAX_U'] = ['0.5'] if isBuoyant(fullCaseSetupDict) else ['auto']
+    steadySim['RELAX_E'] = ['0.5'] if isBuoyant(fullCaseSetupDict) else ['auto']
     steadyCfg['GLOBAL_SIM_CONTROL'] = steadySim
 
     #turbulenceProperties.steadyInit
@@ -3986,12 +4016,24 @@ def writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
                      + divTurb + ['div(((rho*nuEff)*dev2(T(grad(U))))) Gauss linear;']
     copyTemplate(templateLoc, 'system/fvSchemes', 'system/fvSchemes.steadyInit',
                  {'DIV_SCHEMES': '\n'.join('    ' + s for s in divSchemes), 'DDT_SCHEME': 'steadyState'})
+    if isBuoyant(steadyCfg):
+        with open('system/fvSchemes.steadyInit') as f:
+            sText = f.read()
+        with open('system/fvSchemes.steadyInit', 'w') as f:
+            f.write(sText.replace('gradSchemes     { default Gauss linear; }',
+                                  'gradSchemes     { default cellLimited Gauss linear 1; }'))
 
     #fvSolution.steadyInit
     relaxation = getRelaxation(steadyCfg)
     copyTemplate(templateLoc, 'system/fvSolution', 'system/fvSolution.steadyInit',
                  {'ALGORITHM': getAlgorithm(steadyCfg, pRef, pressureBC), 'RELAXATION': relaxation,
                   'P_RELTOL': '0.05', 'U_RELTOL': '0.1', 'P_MAX_ITER': getPMaxIter(steadyCfg)})
+    if isBuoyant(steadyCfg):
+        with open('system/fvSolution.steadyInit') as f:
+            solText = f.read()
+        with open('system/fvSolution.steadyInit', 'w') as f:
+            f.write(solText.replace('solver smoothSolver; smoother symGaussSeidel;',
+                                    'solver PBiCGStab; preconditioner DILU;'))
     return steadyInit
 
 
@@ -4169,6 +4211,16 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                                                               ('regionType', 'patch;'), ('name', '%s;' % (zone.patch)),
                                                               ('operation', 'areaAverage;'), ('fields', '(p);'),
                                                               ('writeFields', 'false;')]))
+        for ch in motionInfo.get('chambers') or []:
+            fos.append(functionObject(ch['foName'], [
+                ('type', 'volFieldValue;'),
+                ('libs', '(fieldFunctionObjects);'),
+                ('regionType', 'cellZone;'),
+                ('name', '%s;' % (ch['name'])),
+                ('operation', 'volAverage;'),
+                ('fields', '(p);' if incompressible else '(p T rho);'),
+                ('writeFields', 'false;'),
+            ]))
     for s in (samples or []):
         if s['writeFields'] and s['writeControl'] == 'timeStep':
             print('\t\tNOTE: [%s] WRITE_FIELDS yes with WRITE_CONTROL timeStep writes %s fields every %d step(s)'
@@ -4852,7 +4904,194 @@ def writeRemeshMeshes(motionInfo, mshDir):
         print('\t\tmeshes/%s: geometry at %.1f deg' % (name, np.mod(mAngle, 360.0)))
 
 
-def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy'):
+def _zonePidPart(zone):
+    #PID portion of zone.patch (e.g. 'WALL-engine_hot' -> 'hot', 'MOVE-displacer_bottom' -> 'bottom')
+    patch = zone.patch
+    if zone.body is not None and patch.startswith(zone.body.source + '_'):
+        return patch[len(zone.body.source) + 1:]
+    if '_' in patch:
+        return patch.split('_', 1)[1]
+    return patch
+
+
+def _matchMotionZone(keyword, zones, where):
+    #match a single motion zone by exact patch/name/PID (case-insensitive), then substring on patch
+    kw = keyword.lower()
+    exact = [z for z in zones if kw in (z.patch.lower(), z.name.lower(), _zonePidPart(z).lower())]
+    hits = exact or [z for z in zones if kw in z.patch.lower()]
+    if len(hits) == 0:
+        sys.exit('ERROR! %s: %r matches no motion zone (available: %s)'
+                 % (where, keyword, ', '.join(z.patch for z in zones)))
+    if len(hits) > 1:
+        sys.exit('ERROR! %s: %r matches multiple motion zones (%s): use a more specific name'
+                 % (where, keyword, ', '.join(z.patch for z in hits)))
+    return hits[0]
+
+
+def _zoneWallThermal(zone, wallGroups):
+    #thermal BC ('fixed'|'heatFlux'|'heat', value) of a motion zone from wallGroups, or None if adiabatic/unknown
+    if not wallGroups:
+        return None
+    matches = [g for g in wallGroups if zone.patch.startswith(g + '_')]
+    if not matches:
+        return None
+    geomName = max(matches, key=len)
+    pid = zone.patch[len(geomName) + 1:]
+    for group in wallGroups.get(geomName, []):
+        if pid in group['pids'] and group.get('T'):
+            kind = group['T'][0]
+            if kind in ('fixed', 'heatFlux', 'heat') and len(group['T']) >= 2 and not isThermalTable(group['T']):
+                try:
+                    return (kind, float(group['T'][1]))
+                except (ValueError, TypeError):
+                    return None
+    return None
+
+
+def _autoChamberPairs(order, wallGroups, initT):
+    #auto-detect (hotPair, coldPair) from z-ordered motion zones and wall thermal BCs
+    #if a body has >=2 zones (displacer), split into everything below its lowest zone and everything above its highest
+    #(covers both beta engines and gamma engines where the cold side includes the power piston bore)
+    if len(order) < 2:
+        return {'hot': None, 'cold': None}
+    bodyIndices = {}
+    for idx, zn in enumerate(order):
+        if zn.body is not None:
+            bodyIndices.setdefault(zn.body.name, []).append(idx)
+    multiBodies = [(name, idxs) for name, idxs in bodyIndices.items() if len(idxs) >= 2]
+    if multiBodies:
+        #prefer a body named *displacer*, else one that has zones on both sides of it
+        disp = [item for item in multiBodies if 'displacer' in item[0].lower()]
+        if not disp:
+            disp = [item for item in multiBodies if min(item[1]) > 0 and max(item[1]) < len(order) - 1]
+        _, idxs = (disp or multiBodies)[0]
+        iLo, iHi = min(idxs), max(idxs)
+        lowerZones = order[:iLo + 1] if iLo > 0 else []
+        upperZones = order[iHi:] if iHi < len(order) - 1 else []
+        lowerPair = (order[0], order[iLo]) if iLo > 0 else None
+        upperPair = (order[iHi], order[-1]) if iHi < len(order) - 1 else None
+    elif len(order) >= 3:
+        lowerZones, upperZones = order[:2], order[-2:]
+        lowerPair, upperPair = (order[0], order[1]), (order[-2], order[-1])
+    else:
+        return {'hot': None, 'cold': None}
+
+    def fixedTemps(zlist):
+        vals = []
+        for zn in zlist:
+            th = _zoneWallThermal(zn, wallGroups)
+            if th and th[0] == 'fixed':
+                vals.append(th[1])
+        return vals
+
+    def heatSigns(zlist):
+        vals = []
+        for zn in zlist:
+            th = _zoneWallThermal(zn, wallGroups)
+            if th and th[0] in ('heatFlux', 'heat') and abs(th[1]) > 0:
+                vals.append(th[1])
+        return vals
+
+    loT, hiT = fixedTemps(lowerZones), fixedTemps(upperZones)
+    hot, cold = None, None
+    if loT and hiT:
+        tLo, tHi = max(loT), max(hiT)
+        if abs(tLo - tHi) > 1e-6:
+            hot, cold = (lowerPair, upperPair) if tLo > tHi else (upperPair, lowerPair)
+    elif loT:
+        if max(loT) > initT + 1e-6:
+            hot, cold = lowerPair, upperPair
+        elif min(loT) < initT - 1e-6:
+            cold, hot = lowerPair, upperPair
+    elif hiT:
+        if max(hiT) > initT + 1e-6:
+            hot, cold = upperPair, lowerPair
+        elif min(hiT) < initT - 1e-6:
+            cold, hot = upperPair, lowerPair
+
+    if hot is None and cold is None:
+        loQ, hiQ = heatSigns(lowerZones), heatSigns(upperZones)
+        if loQ or hiQ:
+            qLo = sum(loQ) if loQ else 0.0
+            qHi = sum(hiQ) if hiQ else 0.0
+            if abs(qLo - qHi) > 1e-12:
+                hot, cold = (lowerPair, upperPair) if qLo > qHi else (upperPair, lowerPair)
+
+    if hot is None and cold is None:
+        loHot = any('hot' in zn.patch.lower() for zn in lowerZones)
+        hiHot = any('hot' in zn.patch.lower() for zn in upperZones)
+        loCold = any('cold' in zn.patch.lower() for zn in lowerZones)
+        hiCold = any('cold' in zn.patch.lower() for zn in upperZones)
+        if (loHot or hiCold) and not (hiHot or loCold):
+            hot, cold = lowerPair, upperPair
+        elif (hiHot or loCold) and not (loHot or hiCold):
+            hot, cold = upperPair, lowerPair
+
+    return {'hot': hot, 'cold': cold}
+
+
+def getChamberZones(motionInfo, wallGroups, fullCaseSetupDict):
+    #hot and cold chamber cellZones bounded by flat motion zone PIDs along z
+    #configured by [MESH_MOTION] HOT_CHAMBER_ZONES / COLD_CHAMBER_ZONES (auto | none | <zone1> <zone2>)
+    if not motionInfo:
+        return []
+    zones = motionInfo['zones']
+    step = motionInfo['step']
+    order = motionUtilities.sortedZones(zones, step)
+    if len(order) < 2:
+        return []
+    indexOf = {zn.name: idx for idx, zn in enumerate(order)}
+    initT = float(getVal(fullCaseSetupDict, 'GLOBAL_MATERIAL', 'INIT_T'))
+    autoPairs = _autoChamberPairs(order, wallGroups, initT)
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    chambers = []
+    autoMissing = []
+    for label, cellZoneName, foName, key in (
+        ('hot', 'hotChamber', 'chamber_hot', 'HOT_CHAMBER_ZONES'),
+        ('cold', 'coldChamber', 'chamber_cold', 'COLD_CHAMBER_ZONES'),
+    ):
+        tokens = [t for t in meshMotion.get(key, ['auto']) if t != '']
+        if not tokens or (len(tokens) == 1 and tokens[0].lower() == 'auto'):
+            pair = autoPairs.get(label)
+            if pair is None:
+                autoMissing.append(label)
+                continue
+            zLo, zHi = pair
+        elif len(tokens) == 1 and tokens[0].lower() in ('none', 'off'):
+            continue
+        elif len(tokens) == 2:
+            z1 = _matchMotionZone(tokens[0], zones, '[MESH_MOTION] %s' % (key))
+            z2 = _matchMotionZone(tokens[1], zones, '[MESH_MOTION] %s' % (key))
+            if z1 is z2:
+                sys.exit('ERROR! [MESH_MOTION] %s: both entries match the same zone %s' % (key, z1.patch))
+            zLo, zHi = (z1, z2) if indexOf[z1.name] < indexOf[z2.name] else (z2, z1)
+        else:
+            sys.exit('ERROR! [MESH_MOTION] %s must be auto, none, or two zone PIDs (got: %s)'
+                     % (key, ' '.join(tokens)))
+        chambers.append({
+            'label': label,
+            'name': cellZoneName,
+            'foName': foName,
+            'lower': zLo,
+            'upper': zHi,
+            'isBottomDomain': indexOf[zLo.name] == 0,
+            'isTopDomain': indexOf[zHi.name] == len(order) - 1,
+        })
+    if chambers:
+        startAngle = motionInfo['startAngle']
+        parts = []
+        for ch in chambers:
+            z0 = float(motionUtilities.zoneZ(ch['lower'], startAngle))
+            z1 = float(motionUtilities.zoneZ(ch['upper'], startAngle))
+            parts.append('%s (%s .. %s, z %.6g .. %.6g m)' % (ch['name'], ch['lower'].patch, ch['upper'].patch, z0, z1))
+        print('\t\tchamber cellZones: %s' % (', '.join(parts)))
+    elif autoMissing:
+        print('\t\tNOTE: could not auto-detect hot/cold chambers from motion zones; set HOT_CHAMBER_ZONES / '
+              'COLD_CHAMBER_ZONES in [MESH_MOTION] if needed')
+    return chambers
+
+
+def _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, angle, porNames):
     actions = []
     if motionInfo:
         for zone in motionInfo['zones']:
@@ -4882,15 +5121,56 @@ def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy'):
             elif geomName.startswith('FAN-'):
                 actions.append('    { name %s; type faceZoneSet; action new; source searchableSurfaceToFaceZone; '
                                'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (geomName, surfFile))
+    if chambers and angle is not None:
+        pad = 1e-3
+        for ch in chambers:
+            zLo = float(motionUtilities.zoneZ(ch['lower'], angle))
+            zHi = float(motionUtilities.zoneZ(ch['upper'], angle))
+            if zLo > zHi:
+                zLo, zHi = zHi, zLo
+            if ch.get('isBottomDomain'):
+                zLo -= pad
+            if ch.get('isTopDomain'):
+                zHi += pad
+            actions.append('    { name %sSet; type cellSet; action new; source boxToCell; '
+                           'box (-1e3 -1e3 %.9g) (1e3 1e3 %.9g); }' % (ch['name'], zLo, zHi))
+            for porName in porNames:
+                actions.append('    { name %sSet; type cellSet; action subtract; source zoneToCell; zone %s; }'
+                               % (ch['name'], porName))
+            actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
+                           % (ch['name'], ch['name']))
+    return actions
+
+
+def _writeTopoSetFile(path, actions):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    with open(path, 'w') as f:
+        f.write('FoamFile { version 2.0; format ascii; class dictionary; object topoSetDict; }\n\n')
+        f.write('//motion, chamber and sample zones (written by internalSetup)\nactions\n(\n%s\n);\n'
+                % ('\n'.join(actions)))
+
+
+def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy', chambers=None):
+    if chambers is None and motionInfo:
+        chambers = motionInfo.get('chambers')
+    porNames = [stripExt(g) for g in (geomDict or {}) if stripExt(g).startswith('POR-')]
+    startAngle = motionInfo['startAngle'] if motionInfo else None
+    meshAngles = motionInfo.get('meshAngles') if motionInfo else None
+    firstAngle = meshAngles[0] if meshAngles else startAngle
+    actions = _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, firstAngle, porNames)
     path = os.path.join('system', 'topoSetDict')
     if actions:
-        os.makedirs('system', exist_ok=True)
-        with open(path, 'w') as f:
-            f.write('FoamFile { version 2.0; format ascii; class dictionary; object topoSetDict; }\n\n')
-            f.write('//motion and sample zones (written by internalSetup)\nactions\n(\n%s\n);\n'
-                    % ('\n'.join(actions)))
+        _writeTopoSetFile(path, actions)
     elif os.path.isfile(path):
         os.remove(path)
+    #remeshing segments: each segment mesh is built at its own crank angle, so chamber z bounds differ per segment
+    if motionInfo and motionInfo.get('segments') and chambers:
+        names = segmentNames(motionInfo['segments'])
+        segAngles = meshAngles if meshAngles else [a0 for a0, a1 in motionInfo['segments']]
+        for name, mAngle in zip(names[1:], segAngles[1:]):
+            segActions = _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, mAngle, porNames)
+            if segActions:
+                _writeTopoSetFile(os.path.join('meshes', name, 'topoSetDict'), segActions)
 
 
 def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None, geomDict=None, mesher='snappy'):
@@ -5063,11 +5343,13 @@ def writeMeshSignature(mesher='snappy'):
         files = [os.path.join('system', name) for name in ['meshDict', 'surfaceFeatureExtractDict',
                                                            'topoSetDict', 'remeshSegments']]
         files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'system', 'meshDict')))
+        files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'topoSetDict')))
         skipExts = ('.eMesh', '.fms')
     else:
         files = [os.path.join('system', name) for name in ['blockMeshDict', 'snappyHexMeshDict', 'snappyRefinementDict',
                                                            'surfaceFeatureExtractDict', 'topoSetDict', 'remeshSegments']]
         files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'snappyHexMeshDict')))
+        files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'topoSetDict')))
         skipExts = '.eMesh'
     surfDir = os.path.join('constant', 'triSurface')
     if os.path.isdir(surfDir):
@@ -5375,6 +5657,11 @@ def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None, p
         if motionInfo.get('segments'):
             fullCaseSetupDict['SETUP_INFO']['REMESH_ANGLES'] = ['%.6g' % (np.mod(a0, 360.0))
                                                                for a0, a1 in motionInfo['segments']]
+        if motionInfo.get('chambers'):
+            fullCaseSetupDict['CHAMBERS_RESOLVED'] = {
+                ch['name']: [ch['foName'], ch['lower'].patch, ch['upper'].patch]
+                for ch in motionInfo['chambers']
+            }
     groupDict, kindDict = {}, {}
     for geomName in wallGroups:
         for group in wallGroups[geomName]:

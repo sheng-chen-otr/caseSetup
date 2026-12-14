@@ -569,6 +569,22 @@ def porousSummary(post, t0, t1):
     return results
 
 
+def chamberSummary(post, t0, t1):
+    #hot/cold chamber cellZone averages over t0..t1: T_MEAN_HOT_CHAMBER, P_MEAN_HOT_CHAMBER, etc.
+    results = {}
+    for foDir in sorted(glob.glob(os.path.join(post, 'chamber_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        label = os.path.basename(foDir)[len('chamber_'):].upper()
+        names, rows = readDat(foDir, 'volFieldValue')
+        if rows is None:
+            continue
+        for k, name in enumerate(names[1:], start=1):
+            field = re.sub(r'^volAverage\((.*)\)$', r'\1', name).upper()
+            results['%s_MEAN_%s_CHAMBER' % (field, label)] = timeMean(rows[:, 0], rows[:, k], t0, t1)
+    return results
+
+
 def readSampleDat(foDir):
     #surfaceFieldValue*.dat or volFieldValue*.dat in <foDir>/<startTime>/, keeping vector (x y z) components aligned
     files = []
@@ -752,6 +768,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
             summary['%s_MEAN' % (field)] = timeMean(gasAvg[:, 0], gasAvg[:, k], t0, t1)
         summary.update(flowSummary(caseDir, config, t0, t1, compressible))
         summary.update(porousSummary(post, t0, t1))
+        summary.update(chamberSummary(post, t0, t1))
         if compressible:
             summary.update(heatSummary(config, post, t0, t1))
             mNames, mass = readDat(os.path.join(post, 'gasMass'), 'volFieldValue')
@@ -901,6 +918,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     #inlets and outlets of a through-flow case, porous zones, sample parts
     summary.update(flowSummary(caseDir, config, t0, t1, compressible))
     summary.update(porousSummary(post, t0, t1))
+    summary.update(chamberSummary(post, t0, t1))
     summary.update(sampleSummary(post, t0, t1))
     summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
     return summary

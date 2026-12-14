@@ -346,6 +346,8 @@ def main(argv=None):
                  % (fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SOLVER'][0]))
     movingPids = motionInfo['movingPids'] if motionInfo else {}
     wallGroups = writeInternal.getWallGroups(geomDict, fullCaseSetupDict, pidDict, movingPids)
+    if motionInfo:
+        motionInfo['chambers'] = writeInternal.getChamberZones(motionInfo, wallGroups, fullCaseSetupDict)
     meshGroups = writeInternal.getMeshGroups(geomDict, fullCaseSetupDict, pidDict, wallGroups, motionInfo)
     edgeRefs = writeInternal.getEdgeRefs(meshGroups, geomDict, mshDir)
     samples = writeInternal.getSamples(geomDict, fullCaseSetupDict)
@@ -385,17 +387,11 @@ def main(argv=None):
     writeInternal.writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo, porous, samples,
                                                probes, lines)
     if motionInfo:
-        if mesher == 'cfmesh':
-            motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples,
-                                                         geomDict=geomDict, mesher=mesher)
-        else:
-            motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples)
+        motionZones = writeInternal.writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples,
+                                                     geomDict=geomDict, mesher=mesher)
     else:
         motionZones = None
-        if mesher == 'cfmesh':
-            writeInternal.writeTopoSetDict(None, samples, geomDict=geomDict, mesher=mesher)
-        else:
-            writeInternal.writeTopoSetDict(None, samples)
+        writeInternal.writeTopoSetDict(None, samples, geomDict=geomDict, mesher=mesher)
     writeInternal.makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones, fanNames, motionInfo,
                                       warmStart, samples)
 

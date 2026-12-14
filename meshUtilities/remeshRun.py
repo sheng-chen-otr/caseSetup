@@ -585,11 +585,12 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
 
 
 def syncSegmentSystem(caseDir, segDir):
-    #sync caseDir/system into segDir/system while preserving segDir/system/meshDict
+    #sync caseDir/system into segDir/system while preserving segDir/system/meshDict and per-segment topoSetDict
     srcSystem = os.path.join(caseDir, 'system')
     dstSystem = os.path.join(segDir, 'system')
     dstMeshDict = os.path.join(dstSystem, 'meshDict')
     segMeshDict = os.path.join(segDir, 'meshDict')
+    segTopoSetDict = os.path.join(segDir, 'topoSetDict')
     if os.path.isdir(srcSystem):
         os.makedirs(dstSystem, exist_ok=True)
         for entry in os.listdir(srcSystem):
@@ -604,6 +605,9 @@ def syncSegmentSystem(caseDir, segDir):
     if not os.path.isfile(dstMeshDict) and os.path.isfile(segMeshDict):
         os.makedirs(dstSystem, exist_ok=True)
         shutil.copy2(segMeshDict, dstMeshDict)
+    if os.path.isfile(segTopoSetDict):
+        os.makedirs(dstSystem, exist_ok=True)
+        shutil.copy2(segTopoSetDict, os.path.join(dstSystem, 'topoSetDict'))
 
 
 def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, parallel=None,
