@@ -164,14 +164,20 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 ._*
+.DS_Store
 
 # Latex
 *.aux
+*.bbl
+*.dvi
+*.fdb_latexmk
+*.fls
 *.nav
 *.out
 *.snm
+*.synctex.gz
 *.toc
-*.dvi
+*.xdv
 credentials.json
 
 # clause

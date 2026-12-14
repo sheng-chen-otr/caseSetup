@@ -1,7 +1,7 @@
 \section{Internal Flow (internalSetup)}
 \codeword{internalSetup} sets up closed internal-flow cases, mainly Stirling engines. To start, create a case directory and edit its \codeword{internalSetup} file. The tool merges that file with the template defaults, reads the geometry prefixes and writes the OpenFOAM dictionaries and run scripts.
 
-The internal templates target ESI OpenFOAM v2412. The moving-mesh, porous-region and crank features have been checked with v2412. Start with one of the supplied demo cases before setting up a production case.
+The internal templates target ESI OpenFOAM v2412 and v2606. The moving-mesh, porous-region and crank features have been checked with v2412 and v2606. Start with one of the supplied demo cases before setting up a production case.
 
 \subsection{Overview}
 \begin{itemize}
@@ -37,7 +37,7 @@ On the first run with a new geometry or module, the tool adds missing keys to \c
 A new \codeword{internalSetup} file looks like this:
 \begin{lstlisting}
     [DEFAULTS]
-    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultGlobalMaterial defaultGlobalDecomposition defaultMeshMotion
+    DEFAULT_MODULES = defaultGlobalControl defaultGlobalSimControl defaultGlobalMaterial defaultGlobalDecomposition defaultClusterEnvironment defaultMeshMotion defaultMesh
     ADDON_MODULES =
 
     [TITLES]
@@ -185,7 +185,7 @@ Remove \codeword{defaultMesh} from \codeword{DEFAULT_MODULES} to expose \codewor
 \end{lstlisting}
 \begin{itemize}
     \item \codeword{MESHER = cfmesh} skips \codeword{blockMeshDict} and \codeword{snappyHexMeshDict}. Instead, the setup merges all linked surfaces into \codeword{constant/triSurface/combined.stl} (preserving \codeword{<file>_<pid>} solid names), runs \codeword{surfaceFeatureEdges -angle <FEATURE_ANGLE>} to build \codeword{combined.fms}, and writes \codeword{system/meshDict}.
-    \item \codeword{system/meshDict} reuses \codeword{BASE_CELL} as \codeword{maxCellSize}, maps \codeword{WALL-*} / \codeword{FAN-*} / \codeword{MOVE-*} / \codeword{*-fine} / \codeword{*-extrafine} / \codeword{MESH_GROUPS} to \codeword{localRefinement}, emits \codeword{objectRefinements} boxes for \codeword{POR-*} zones, and writes \codeword{patchBoundaryLayers} with \codeword{allowDiscontinuity <ALLOW_DISCONTINUITY>}.
+    \item \codeword{system/meshDict} reuses \codeword{BASE_CELL} as \codeword{maxCellSize}, maps \codeword{WALL-*} / \codeword{FAN-*} / \codeword{MOVE-*} / \codeword{*-fine} / \codeword{*-extrafine} / \codeword{MESH_GROUPS} to \codeword{localRefinement}, writes \codeword{edgeMeshRefinement} entries from \codeword{EDGE_LEVEL} groups (via \codeword{surfaceFeatureExtract} on \codeword{EDGE-*.stl} scaled to metres), emits \codeword{objectRefinements} (\codeword{box}, \codeword{sphere}, \codeword{cone}, \codeword{hollowCone}, or \codeword{surfaceMeshRefinement} via \codeword{MODE = surface} and \codeword{THICKNESS}) for \codeword{POR-*} and \codeword{REF-*} zones, and writes \codeword{patchBoundaryLayers} with \codeword{allowDiscontinuity <ALLOW_DISCONTINUITY>}. Empty (0-face) patches are stripped automatically during remeshing.
     \item When \codeword{CFMESH_PARALLEL = on}, \codeword{runScript} sets \codeword{OMP_NUM_THREADS=1} and runs \codeword{cartesianMesh -parallel} directly (without \codeword{decomposePar}, as cfMesh partitions the octree internally), followed by \codeword{reconstructParMesh -constant -mergeTol 1e-6} before \codeword{checkMesh}, \codeword{topoSet}, \codeword{reorderFaceZones.py} and \codeword{renumberMesh -overwrite}. When \codeword{off}, it sets \codeword{OMP_NUM_THREADS=<CFMESH_THREADS>} and runs serial \codeword{cartesianMesh}.
     \item Use \codeword{python3 meshUtilities/abMorphBenchmark.py --baseCase <path>} to run an automated A/B mesh and \codeword{moveDynamicMesh} quality benchmark comparing \codeword{snappy} and \codeword{cfmesh} across all segments without running the flow solver.
 \end{itemize}
@@ -200,6 +200,7 @@ Remove \codeword{defaultMesh} from \codeword{DEFAULT_MODULES} to expose \codewor
     MAX_DT = 1e-4
     INIT_DT = 1e-6
     WRITE_PER_CYCLE = 20
+    INIT_STEADY_ITER = 0
 \end{lstlisting}
 \begin{itemize}
     \item \codeword{FREQ} [\codeword{float,Hz}] - engine speed. With the crank drive it is the start speed.
@@ -211,6 +212,7 @@ Remove \codeword{defaultMesh} from \codeword{DEFAULT_MODULES} to expose \codewor
     \item \codeword{MAX_DT} [\codeword{float,s}] - largest time step (adjustable), or the time step (fixed).
     \item \codeword{INIT_DT} [\codeword{float,s}] - first time step of an adjustable run, not used with a fixed step.
     \item \codeword{STARTFROM} [\codeword{str}] - \codeword{latestTime} so a resubmitted run continues.
+    \item \codeword{INIT_STEADY_ITER} [\codeword{int}] - optional steady initialization before a transient solve (\codeword{buoyantSimpleFoam} for \codeword{buoyantPimpleFoam}, \codeword{rhoSimpleFoam} for \codeword{rhoPimpleFoam}, \codeword{simpleFoam} for \codeword{pimpleFoam}). Set $> 0$ to run that many steady iterations first (writes \codeword{*.steadyInit} dicts); \codeword{0} or blank disables it. Error on steady solvers.
 \end{itemize}
 After changing these values, \codeword{internalSetup.py -d} rewrites the controlDict only.
 
@@ -323,6 +325,8 @@ Both bodies are driven by one CSV file with the shared crank angle, so the phase
     ZONE_FLAT_TOL = 1e-4
     MOTION_FRAMES = 24
     DRIVE = prescribed
+    HOT_CHAMBER_ZONES = auto
+    COLD_CHAMBER_ZONES = auto
 \end{lstlisting}
 \begin{itemize}
     \item \codeword{START_ANGLE} [\codeword{float,deg}] - crank angle of the mesh and of the start of the run. \codeword{auto} picks the angle that gives the smallest worst squash/stretch of the gaps over the cycle.
@@ -335,6 +339,7 @@ Both bodies are driven by one CSV file with the shared crank angle, so the phase
     \item \codeword{REMESH_DT} [\codeword{float,s}] - time step of the first step after each map (default $10^{-6}$), then the adjustable time step ramps up again.
     \item \codeword{ZONE_FLAT_TOL} [\codeword{float,m}] - how flat a zone face must be.
     \item \codeword{DRIVE} - \codeword{prescribed} (the crank turns at \codeword{FREQ}) or \codeword{crank} (Section \ref{sec:crankDrive}).
+    \item \codeword{HOT_CHAMBER_ZONES}, \codeword{COLD_CHAMBER_ZONES} - \codeword{auto} (default), \codeword{none}, or two motion zone PIDs bounding the hot and cold chamber \codeword{cellZone}s along z (\codeword{hotChamber}, \codeword{coldChamber}). Used by the \codeword{chamber_hot} / \codeword{chamber_cold} \codeword{volFieldValue} function objects and reported by \codeword{postInternal.py}.
 \end{itemize}
 
 \subsubsection{Static Walls in a Moving Mesh}
@@ -432,7 +437,7 @@ Not supported yet with remeshing: \codeword{FAN} baffles.
     POST_TIME = 0-03:00
 
     [CLUSTER_ENVIRONMENT]
-    ACCOUNT = def-xxxx
+    ACCOUNT = my-account
     MODULES = StdEnv/2023 gcc/12.3 openmpi/4.1.5 openfoam/v2412
     MPI_RUN = srun
     PARTITION =
@@ -488,7 +493,9 @@ For pipes, ducts and exhaust stacks the gas enters and leaves the domain. Inlets
     \item \codeword{U massFlow <kg/s>} - mass flow inlet (into the domain).
     \item \codeword{U velocity <m/s>} - velocity normal to the patch, into the domain. \codeword{U velocity <ux> <uy> <uz>} - fixed velocity vector.
     \item \codeword{P total <Pa>} - total pressure inlet, the flow follows from the pressure drop.
+    \item \codeword{P totalAtm <Pa>} (or \codeword{hydrostatic <Pa>}) - hydrostatic total-pressure inlet (\codeword{totalHydrostatic}; sets \codeword{p_rgh} \codeword{totalPressure} for buoyant solvers).
     \item \codeword{P fixed <Pa>} - static pressure outlet, backflow allowed.
+    \item \codeword{P atmosphere <Pa>} (or \codeword{atm <Pa>}) - open hydrostatic atmosphere outlet (\codeword{returnFlow atmosphere}; sets \codeword{p_rgh uniform <Pa>} for buoyant solvers).
     \item \codeword{T fixed <K>} - inlet temperature, or the temperature of backflow at an outlet. Default \codeword{INIT_T}.
 \end{itemize}
 Pressures are absolute in Pa. For incompressible runs the setup converts them to kinematic gauge pressure: (p $-$ \codeword{CHARGE_PRESSURE})/$\rho$. The inlet turbulence (k, $\omega$) comes from \codeword{TURB_INTENSITY} (default 0.05) and \codeword{TURB_LENGTH} (\codeword{auto} = 0.07 $\times$ the hydraulic diameter of a round inlet of the same area) at the mean inlet velocity. The setup prints each inlet's area and mean velocity.
@@ -498,7 +505,7 @@ Solvers (\codeword{SOLVER} in \codeword{[GLOBAL_SIM_CONTROL]}):
     \item \codeword{rhoSimpleFoam} - steady compressible.
     \item \codeword{buoyantSimpleFoam} - steady compressible with gravity, \codeword{GRAVITY = 0 0 -9.81} (natural draft, hot stacks). Uses \codeword{heRhoThermo} and writes \codeword{constant/g}. The outlet pressure is set with \codeword{prghPressure}, so \codeword{P fixed} is the static pressure at the outlet.
     \item \codeword{simpleFoam} - steady incompressible.
-    \item \codeword{rhoPimpleFoam}, \codeword{pimpleFoam} - transient, as for the Stirling cases.
+    \item \codeword{rhoPimpleFoam}, \codeword{buoyantPimpleFoam}, \codeword{pimpleFoam} - transient, as for the Stirling cases (\codeword{buoyantPimpleFoam} adds gravity \codeword{GRAVITY = 0 0 -9.81} with \codeword{heRhoThermo} and \codeword{constant/g}).
 \end{itemize}
 Steady runs use \codeword{N_ITER} and \codeword{WRITE_ITER} in \codeword{[GLOBAL_CONTROL]} instead of the cycle keys, under-relax with \codeword{RELAX_P}, \codeword{RELAX_U}, \codeword{RELAX_E}, and stop early once the residuals drop below $10^{-4}$ (p) and $10^{-5}$ (U, e, k, $\omega$). Mesh motion needs a transient solver.
 
@@ -536,7 +543,7 @@ A closed \codeword{POR-<name>.stl} marks a porous region: the cells inside it be
 \end{lstlisting}
 \begin{itemize}
     \item \codeword{RESISTANCE} - \codeword{coeffs}: \codeword{D} (1/m$^2$) and \codeword{F} (1/m) along the directions \codeword{E1}, \codeword{E2} and their cross product. \codeword{wireMesh}: woven screens (Gedeon--Wood), from \codeword{POROSITY} and \codeword{WIRE_DIA}. \codeword{COEFFS = local} (default): the Reynolds-number dependent parts (the inertial drag and, with \codeword{HA = auto}, the heat transfer) are worked out in every cell and time step from the local gas velocity relative to the matrix; \codeword{REF_VELOCITY} (superficial, m/s) then only sets the values the setup prints. \codeword{COEFFS = ref}: constants taken at \codeword{REF_VELOCITY} for the whole run. \codeword{fit}: least-squares fit of \codeword{DP_DATA} (pairs of superficial velocity in m/s and pressure drop in Pa) measured over \codeword{DP_LENGTH} (m). The setup prints the resulting D and F.
-    \item \codeword{HEAT} - \codeword{none}; \codeword{fixed}: the matrix stays at \codeword{SOLID_T} (heater, cooler, heat exchanger core); \codeword{solved}: the matrix temperature changes with its heat capacity (1$-\varepsilon$)$\rho_s c_s$ (\codeword{POROSITY}, \codeword{SOLID_RHO}, \codeword{SOLID_CP}), starting at \codeword{SOLID_T} (regenerator, transient solvers only). \codeword{SOLID_T} takes one value (uniform) or two: the matrix then starts linear from the first value at the $-z$ end of the zone to the second at the $+z$ end (e.g. \codeword{SOLID_T = 600 300} with the hot end at $-z$). A linear start shortens the many cycles a regenerator matrix needs to warm up from a uniform temperature. It is used only when the run has no saved matrix temperature, so restarts keep the current one. The gas receives $h a (T_s - T)$ per unit volume, with \codeword{HA} in W/m$^3$K or \codeword{auto} from the wire-mesh correlation. The term is linearised in the energy, so large values stay stable, and the matrix temperature is updated once per time step with the exact solution of $C_s\,dT_s/dt = h a (T - T_s)$. It is written as the field \codeword{Ts_<zone>} and restarts from it. Compressible runs only.
+    \item \codeword{HEAT} - \codeword{none}; \codeword{fixed}: the matrix stays at \codeword{SOLID_T} (heater, cooler, heat exchanger core); \codeword{solved}: the matrix temperature changes with its heat capacity (1$-\varepsilon$)$\rho_s c_s$ (\codeword{POROSITY}, \codeword{SOLID_RHO}, \codeword{SOLID_CP}), starting at \codeword{SOLID_T} (regenerator, transient solvers only). For non-\codeword{randomFiber} zones with \codeword{HEAT = solved}, \codeword{CONDUCTION = yes} (default \codeword{no}) adds anisotropic solid-matrix conduction with \codeword{OUT_OF_PLANE_DIR} (\codeword{auto} = \codeword{E1} $\times$ \codeword{E2}, or a 3-vector), \codeword{IN_PLANE_K} (\codeword{auto} = $\frac{1}{2}(1-\varepsilon)$\codeword{SOLID_K}, or W/m\,K), \codeword{OUT_OF_PLANE_K} (default 0\,W/m\,K), and optional \codeword{WALL_CONTACT_PIDS} / \codeword{WALL_CONTACT}. \codeword{SOLID_T} takes one value (uniform) or two: the matrix then starts linear from the first value at the $-z$ end of the zone to the second at the $+z$ end (e.g. \codeword{SOLID_T = 600 300} with the hot end at $-z$). A linear start shortens the many cycles a regenerator matrix needs to warm up from a uniform temperature. It is used only when the run has no saved matrix temperature, so restarts keep the current one. The gas receives $h a (T_s - T)$ per unit volume, with \codeword{HA} in W/m$^3$K or \codeword{auto} from the wire-mesh correlation. The term is linearised in the energy, so large values stay stable, and the matrix temperature is updated once per time step with the exact solution of $C_s\,dT_s/dt = h a (T - T_s)$. It is written as the field \codeword{Ts_<zone>} and restarts from it. Compressible runs only.
     \item \codeword{MOVES_WITH} - name of a MOVE body: the porous solid is moved to the start angle with that body before meshing, and its cells then move with the mesh (regenerator in the displacer). The drag then acts on the gas velocity relative to the matrix (below), and the drag force is part of the force on the body.
 \end{itemize}
 \paragraph{Drag on a moving matrix.} \codeword{explicitPorositySource} works with the absolute velocity, which is right for a fixed matrix only: a matrix moving with the displacer would drag on gas that simply moves along with it. For a zone with \codeword{MOVES_WITH} the setup writes a \codeword{vectorCodedSource} on U instead, with the same Darcy--Forchheimer law on the relative velocity,
@@ -742,6 +749,7 @@ Written to \codeword{system/internalFunctionObjects}, every time step:
     \item \codeword{force_<body>} - force on the moving faces of each body.
     \item \codeword{p_<patch>} - area-averaged pressure on each moving zone face.
     \item \codeword{por_<zone>} - volume averages over each porous zone (p, T, matrix temperature).
+    \item \codeword{chamber_hot}, \codeword{chamber_cold} - volume averages over \codeword{hotChamber} / \codeword{coldChamber} when \codeword{HOT_CHAMBER_ZONES} / \codeword{COLD_CHAMBER_ZONES} are active.
     \item \codeword{porHeatToGas_<zone>} - heat from the matrix into the gas (W, \codeword{HEAT} fixed or solved).
     \item \codeword{porDragHeat_<zone>} - drag work added to the gas (W, only with \codeword{DISSIPATION = yes}).
     \item \codeword{porDrag_<zone>} - force of the gas on a porous zone moving with a body (N, vector).
@@ -767,8 +775,8 @@ Logs: \codeword{log.postInternal}, \codeword{log.gsheetInternal}, \codeword{log.
 \end{lstlisting}
 \begin{itemize}
     \item Run information: job, name, description, CPU model (\codeword{CPU_INFO}), run and completion dates, cell count, mesh, decompose, topoSet, checkMesh, mapping, solve and post times (hours), plus per-segment statistics (\codeword{*_AVG}, \codeword{*_STD}, \codeword{*_MEDIAN}) when remeshing, the main setup values and the BC groups.
-    \item Status: end time, cycles done (allowing up to 2 steps or 0.1\,\% of a cycle when OpenFOAM's \codeword{Time::end()} stops slightly before \codeword{endTime}), finished.
-    \item Results, averaged over the last \codeword{N} complete cycles: work per body per cycle, \codeword{AVG_ENERGY} (J/cycle, positive = work out of the gas; a displacer alone gives a negative value, the work needed to drive it), \codeword{AVG_POWER}, mean/max/min gas pressure, mean T and $\rho$, pressure mean and amplitude on each moving face, force amplitude per body.
+    \item Status: \codeword{STATUS} (\codeword{Done} / \codeword{Incomplete}; stage updates such as \codeword{Meshing}, \codeword{Solving}, \codeword{Post-processing} can also be pushed via \codeword{gsheetInternal.py --status}), end time, cycles done (allowing up to 2 steps or 0.1\,\% of a cycle when OpenFOAM's \codeword{Time::end()} stops slightly before \codeword{endTime}), finished.
+    \item Results, averaged over the last \codeword{N} complete cycles: work per body per cycle, \codeword{AVG_ENERGY} (J/cycle, positive = work out of the gas; a displacer alone gives a negative value, the work needed to drive it), \codeword{AVG_POWER}, mean/max/min gas pressure, mean T and $\rho$, chamber averages (\codeword{T_MEAN_HOT_CHAMBER}, \codeword{P_MEAN_HOT_CHAMBER}, etc.), pressure mean and amplitude on each moving face, force amplitude per body.
     \item Compressible: gas mass drift, p--V work, gas volume range, heat per BC group (W, positive into the gas).
     \item Crank drive: work from $\oint T\,d\theta$, cycles counted by crank angle, mean/min/max speed, speed change over the last cycle (convergence), mean gas torque, load power and electrical power.
 \end{itemize}
