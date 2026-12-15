@@ -3669,24 +3669,49 @@ def getSteadyIterations(fullCaseSetupDict):
     return nIter, writeIter
 
 
+def getPurgeWrite(fullCaseSetupDict, steady=False, cyclic=False, writePerCycle=None):
+    #PURGE_WRITE in GLOBAL_CONTROL: 0 or blank = keep all, N > 0 = keep latest N writes,
+    #auto (or cycle) = 2 for steady/non-cyclic runs, ceil(WRITE_PER_CYCLE) + 1 for cyclic runs (keeps 1 full cycle)
+    raw = ''.join(fullCaseSetupDict['GLOBAL_CONTROL'].get('PURGE_WRITE', [''])).strip()
+    if raw == '':
+        return 0
+    if raw.lower() in ('auto', 'cycle'):
+        if steady or not cyclic:
+            return 2
+        return int(math.ceil(writePerCycle)) + 1
+    try:
+        val = int(raw)
+    except ValueError:
+        sys.exit('ERROR! GLOBAL_CONTROL PURGE_WRITE must be a non-negative integer, "auto", or blank (got "%s")!' % (raw,))
+    if val < 0:
+        sys.exit('ERROR! GLOBAL_CONTROL PURGE_WRITE must be >= 0 (got %d)!' % (val,))
+    return val
+
+
 def writeControlDictInternal(templateLoc, fullCaseSetupDict):
     print('\n\tWriting controlDict...')
     control = fullCaseSetupDict['GLOBAL_CONTROL']
     if isSteady(fullCaseSetupDict):
         nIter, writeIter = getSteadyIterations(fullCaseSetupDict)
-        print('\t\tsteady: %d iterations, write every %d' % (nIter, writeIter))
+        purgeWrite = getPurgeWrite(fullCaseSetupDict, steady=True)
+        print('\t\tsteady: %d iterations, write every %d%s'
+              % (nIter, writeIter, ', purgeWrite %d' % (purgeWrite,) if purgeWrite else ''))
         replaceDict = {'SOLVER': getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER'),
                        'STARTFROM': control['STARTFROM'][0], 'ENDTIME': nIter, 'INIT_DT': 1,
-                       'WRITE_INTERVAL': writeIter, 'MAX_CO': '1e6', 'MAX_DT': 1, 'ADJUST_DT': 'no'}
+                       'WRITE_INTERVAL': writeIter, 'PURGE_WRITE': purgeWrite,
+                       'MAX_CO': '1e6', 'MAX_DT': 1, 'ADJUST_DT': 'no'}
         copyTemplate(templateLoc, 'system/controlDict', 'system/controlDict', replaceDict)
         return
     endTime, writeInterval = getRunTimes(fullCaseSetupDict)
     cyclic = getEndTime(fullCaseSetupDict) is None
+    writePerCycle = float(control['WRITE_PER_CYCLE'][0]) if cyclic else None
+    purgeWrite = getPurgeWrite(fullCaseSetupDict, steady=False, cyclic=cyclic, writePerCycle=writePerCycle)
+    purgeNote = ', purgeWrite %d' % (purgeWrite,) if purgeWrite else ''
     if cyclic:
-        print('\t\t%s cycles at %s Hz: endTime %.6g s, write every %.6g s'
-              % (control['N_CYCLES'][0], control['FREQ'][0], endTime, writeInterval))
+        print('\t\t%s cycles at %s Hz: endTime %.6g s, write every %.6g s%s'
+              % (control['N_CYCLES'][0], control['FREQ'][0], endTime, writeInterval, purgeNote))
     else:
-        print('\t\tnot cyclic (END_TIME): endTime %.6g s, write every %.6g s' % (endTime, writeInterval))
+        print('\t\tnot cyclic (END_TIME): endTime %.6g s, write every %.6g s%s' % (endTime, writeInterval, purgeNote))
     initDt, maxCo, maxDt, adjustDt = getTimeStep(fullCaseSetupDict)
     if adjustDt == 'yes':
         print('\t\tadjustable time step: maxCo %s, maxDeltaT %s' % (maxCo, maxDt))
@@ -3710,6 +3735,7 @@ def writeControlDictInternal(templateLoc, fullCaseSetupDict):
     replaceDict = {'SOLVER': getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER'),
                    'STARTFROM': control['STARTFROM'][0], 'ENDTIME': '%.9g' % endTime,
                    'INIT_DT': initDt, 'WRITE_INTERVAL': '%.9g' % writeInterval,
+                   'PURGE_WRITE': purgeWrite,
                    'MAX_CO': maxCo, 'MAX_DT': maxDt, 'ADJUST_DT': adjustDt}
     copyTemplate(templateLoc, 'system/controlDict', 'system/controlDict', replaceDict)
     #moving mesh: static walls use slidingWallVelocity (foamLibs/stirlingMotion, compiled by the run scripts)
@@ -3961,7 +3987,7 @@ def writeSteadyInitInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
     #controlDict.steadyInit (no functionObjects so postProcessing stays clean for the transient solve)
     replaceCtrl = {
         'SOLVER': steadySolver, 'STARTFROM': 'startTime', 'ENDTIME': nIter, 'INIT_DT': 1,
-        'WRITE_INTERVAL': nIter, 'MAX_CO': '1e6', 'MAX_DT': 1, 'ADJUST_DT': 'no',
+        'WRITE_INTERVAL': nIter, 'PURGE_WRITE': 0, 'MAX_CO': '1e6', 'MAX_DT': 1, 'ADJUST_DT': 'no',
     }
     copyTemplate(templateLoc, 'system/controlDict', 'system/controlDict.steadyInit', replaceCtrl)
     with open('system/controlDict.steadyInit') as f:
@@ -5268,6 +5294,7 @@ def writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, dest, sto
     replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime',
                    '<ENDTIME>': '%.9g' % (endTime),
                    '<INIT_DT>': '%.9g' % (1.0/(steps*freq)), '<WRITE_INTERVAL>': '%.9g' % (1.0/(frames*freq)),
+                   '<PURGE_WRITE>': '0',
                    '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
                    '#include "internalFunctionObjects"': ''}
     for key, val in replaceDict.items():
@@ -5282,6 +5309,7 @@ def writePreDeformControlDict(templateLoc, dest):
         text = f.read()
     replaceDict = {'<SOLVER>': 'moveDynamicMesh', '<STARTFROM>': 'startTime',
                    '<ENDTIME>': '1e-12', '<INIT_DT>': '1e-12', '<WRITE_INTERVAL>': '1e-12',
+                   '<PURGE_WRITE>': '0',
                    '<MAX_CO>': '1e6', '<MAX_DT>': '1', '<ADJUST_DT>': 'no',
                    '#include "internalFunctionObjects"': ''}
     for key, val in replaceDict.items():

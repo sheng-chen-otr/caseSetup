@@ -2582,3 +2582,53 @@ def test_internal_setup_main_ref_moves_with(tmp_path, monkeypatch, repo_root):
     #at 90 deg, sin(90)=1 -> shift is +0.008 m
     assert np.allclose(verts[:, 2].min(), 0.014 + 0.008)
     assert np.allclose(verts[:, 2].max(), 0.016 + 0.008)
+
+
+def test_purge_write_control_dict(tmp_path, monkeypatch, repo_root):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'system').mkdir()
+    (tmp_path / 'constant').mkdir()
+
+    #default PURGE_WRITE = auto on cyclic transient: ceil(WRITE_PER_CYCLE) + 1
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    full['GLOBAL_CONTROL']['WRITE_PER_CYCLE'] = ['30']
+    writeInternal.writeControlDictInternal(templateLoc, full)
+    ctrl = (tmp_path / 'system/controlDict').read_text()
+    assert 'purgeWrite      31;' in ctrl and '<PURGE_WRITE>' not in ctrl
+
+    #explicit integer overrides auto
+    full['GLOBAL_CONTROL']['PURGE_WRITE'] = ['5']
+    writeInternal.writeControlDictInternal(templateLoc, full)
+    assert 'purgeWrite      5;' in (tmp_path / 'system/controlDict').read_text()
+
+    #0 and blank disable purgeWrite
+    for raw in ['0', '']:
+        full['GLOBAL_CONTROL']['PURGE_WRITE'] = [raw]
+        writeInternal.writeControlDictInternal(templateLoc, full)
+        assert 'purgeWrite      0;' in (tmp_path / 'system/controlDict').read_text()
+
+    #auto on non-cyclic END_TIME transient -> 2
+    full['GLOBAL_CONTROL']['PURGE_WRITE'] = ['auto']
+    full['GLOBAL_CONTROL']['END_TIME'] = ['1.0']
+    writeInternal.writeControlDictInternal(templateLoc, full)
+    assert 'purgeWrite      2;' in (tmp_path / 'system/controlDict').read_text()
+
+    #auto on steady solver -> 2
+    _, fullSteady = _fullDefaults(repo_root, 'simpleFoam')
+    writeInternal.writeControlDictInternal(templateLoc, fullSteady)
+    assert 'purgeWrite      2;' in (tmp_path / 'system/controlDict').read_text()
+
+    #invalid values fail cleanly
+    for bad in ['-1', 'abc']:
+        full['GLOBAL_CONTROL']['PURGE_WRITE'] = [bad]
+        with pytest.raises(SystemExit):
+            writeInternal.writeControlDictInternal(templateLoc, full)
+
+    #motion and preDeform controlDicts resolve <PURGE_WRITE> to 0
+    writeInternal.writeMotionControlDict(templateLoc, full, 10.0, 360.0, 'system/controlDictMotion', False)
+    motionCtrl = (tmp_path / 'system/controlDictMotion').read_text()
+    assert 'purgeWrite      0;' in motionCtrl and '<PURGE_WRITE>' not in motionCtrl
+
+    writeInternal.writePreDeformControlDict(templateLoc, 'system/controlDictPreDeform')
+    preCtrl = (tmp_path / 'system/controlDictPreDeform').read_text()
+    assert 'purgeWrite      0;' in preCtrl and '<PURGE_WRITE>' not in preCtrl
