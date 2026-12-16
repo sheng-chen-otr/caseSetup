@@ -327,7 +327,7 @@ def barLabels(lo, hi, n=5):
 
 #----- paraview
 
-def meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, every=None):
+def meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, every=None, config=None):
     #mesh motion dry run: the moved meshes in EnSightMotion (exported by motionCheckScript) as grey
     #surface-with-edges slices ([SLICE] NAMES / NORMALS / ORIGINS / FOLLOW) and body surfaces ([SURFACE] PATCHES / VIEWS),
     #one image per written crank angle in postProcessing/meshImages/<panel>/<case>_<panel>_NNNNN.png
@@ -345,8 +345,8 @@ def meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, every=Non
     print('\t\t%d meshes from %.6g to %.6g s' % (len(times), times[0], times[-1]))
     reader.UpdatePipeline(times[0])
     blocks = getBlocks(reader)
-    zones = zoneBlocks(blocks)
-    volume = gasVolume(pvs, reader, zones, points=False)
+    fluidZones = fluidZoneBlocks(blocks, caseDir=caseDir, config=config)
+    volume = gasVolume(pvs, reader, fluidZones, points=False, blocks=blocks)
     volume.UpdatePipeline(times[0])
     bounds = volume.GetDataInformation().GetBounds()
 
@@ -364,8 +364,7 @@ def meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, every=Non
         panels.append({'name': s['name'], 'source': cut, 'camera': sliceCamera(s['normal'], origin, bounds, size, 0.0),
                        'follow': s['follow'], 'origin': origin, 'label': s['name']})
     keywords = setup['SURFACE']['PATCHES'].split()
-    selectors = ['/Root/%s' % (b) for b in blocks
-                 if b != 'internalMesh' and b not in zones and any(k.replace('-', '').lower() in b.lower() for k in keywords)]
+    selectors = patchSelectors(blocks, fluidZones, keywords)
     if selectors:
         surface = pvs.ExtractBlock(Input=reader)
         surface.Selectors = selectors
@@ -464,7 +463,7 @@ def main(argv=None):
     import paraview.simple as pvs
     pvs._DisableFirstRenderCameraReset()
     if args.mesh:
-        meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, args.every)
+        meshImages(pvs, caseDir, caseName, setup, motion, locInMesh, size, args.every, config=config)
         return
 
     #loading the data
@@ -484,14 +483,18 @@ def main(argv=None):
     reader.UpdatePipeline(times[0])
     blocks = getBlocks(reader)
     print('\t\tblocks: %s' % (' '.join(blocks)))
-    zones = zoneBlocks(blocks)
-    if zones:
-        print('\t\tporous zones in the gas: %s' % (' '.join(zones)))
-    volume = gasVolume(pvs, reader, zones)
+    porousZones = zoneBlocks(blocks)
+    fluidZones = fluidZoneBlocks(blocks, caseDir=caseDir, config=config)
+    if porousZones:
+        print('\t\tporous zones in the gas: %s' % (' '.join(porousZones)))
+    extraZones = [z for z in fluidZones if z not in porousZones]
+    if extraZones:
+        print('\t\tcellZones in the gas: %s' % (' '.join(extraZones)))
+    volume = gasVolume(pvs, reader, fluidZones, blocks=blocks)
     volume.UpdatePipeline(times[0])
-    #zone outlines on the slices (SLICE ZONE_OUTLINE, default True)
+    #zone outlines on the slices (SLICE ZONE_OUTLINE, default True): porous zones only
     outlineZones = setup['SLICE'].get('ZONE_OUTLINE', 'True').strip().lower() == 'true'
-    zoneSurf = zoneSurface(pvs, reader, zones) if outlineZones else None
+    zoneSurf = zoneSurface(pvs, reader, porousZones) if outlineZones else None
     bounds = volume.GetDataInformation().GetBounds()
     print('\t\tmesh box: %s' % (' '.join('%.4g' % b for b in bounds)))
 
@@ -528,8 +531,7 @@ def main(argv=None):
                                'follow': s['follow'], 'origin': origin, 'label': s['name'], 'outline': outline})
     if 'surface' in kinds:
         keywords = setup['SURFACE']['PATCHES'].split()
-        selectors = ['/Root/%s' % (b) for b in blocks
-                     if b != 'internalMesh' and b not in zones and any(k.replace('-', '').lower() in b.lower() for k in keywords)]
+        selectors = patchSelectors(blocks, fluidZones, keywords)
         if not selectors:
             print('\t\tno patches match SURFACE PATCHES %s, no surface images' % (keywords))
         else:
@@ -552,8 +554,7 @@ def main(argv=None):
     context = None
     if 'volume' in kinds:
         keywords = setup['VOLUME'].get('CONTEXT_PATCHES', '').split()
-        selectors = ['/Root/%s' % (b) for b in blocks
-                     if b != 'internalMesh' and b not in zones and any(k.replace('-', '').lower() in b.lower() for k in keywords)]
+        selectors = patchSelectors(blocks, fluidZones, keywords)
         if selectors:
             context = pvs.ExtractBlock(Input=reader)
             context.Selectors = selectors
@@ -782,9 +783,89 @@ def volumeOpacity(pvs, display, panel, volumeSetup, bounds):
     return pwf
 
 
-#porous cellZones (POR-<name>, REGN-<name>): foamToEnsight writes each cellZone as its own part and leaves only the
-#unzoned cells in internalMesh, so the gas is internalMesh plus these
+#porous cellZones (POR-<name>, REGN-<name>): outlined on slices when ZONE_OUTLINE = True
 ZONE_PREFIXES = ('POR', 'REGN')
+#all cellZone prefixes whose EnSight parts belong to the fluid volume (never boundary patches)
+FLUID_ZONE_PREFIXES = ('POR', 'REGN', 'SMP')
+#default measurement cellZone names written by internalSetup (chamber averages)
+KNOWN_FLUID_ZONES = ('hotChamber', 'coldChamber')
+
+
+def _normBlock(name):
+    return re.sub(r'[^a-z0-9_]', '', name.lower())
+
+
+def _stripFoamComments(text):
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
+    return re.sub(r'//[^\n]*', '', text)
+
+
+def _topoSetCellZones(path):
+    #names of cellZoneSet targets in an OpenFOAM topoSetDict
+    if not os.path.isfile(path):
+        return set()
+    try:
+        with open(path, errors='replace') as f:
+            text = _stripFoamComments(f.read())
+    except OSError:
+        return set()
+    zones = set()
+    depth = 0
+    start = None
+    for idx, ch in enumerate(text):
+        if ch == '{':
+            if depth == 0:
+                start = idx + 1
+            depth += 1
+        elif ch == '}' and depth > 0:
+            depth -= 1
+            if depth == 0 and start is not None:
+                block = text[start:idx]
+                if re.search(r'\btype\s+cellZoneSet\s*;', block):
+                    m = re.search(r'\bname\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;]+))\s*;', block)
+                    if m:
+                        zones.add(next(g for g in m.groups() if g is not None))
+                start = None
+    return zones
+
+
+def _polyMeshCellZones(path):
+    #names of cellZones in an ASCII OpenFOAM polyMesh/cellZones file (skips binary or very large files)
+    if not os.path.isfile(path):
+        return set()
+    try:
+        if os.path.getsize(path) > 5 * 1024 * 1024:
+            return set()
+        with open(path, 'rb') as f:
+            head = f.read(512)
+        if b'format' in head and b'binary' in head:
+            return set()
+        with open(path, errors='replace') as f:
+            text = _stripFoamComments(f.read())
+    except OSError:
+        return set()
+    return set(m.strip('"\'') for m in re.findall(r'([^\s{}();]+)\s*\{\s*type\s+cellZone\s*;', text))
+
+
+def cellZoneNames(caseDir=None, config=None):
+    #normalized names of all cellZones known from defaults, fullCaseSetupDict, topoSetDict or polyMesh/cellZones
+    names = {_normBlock(z) for z in KNOWN_FLUID_ZONES}
+    if config is not None:
+        if config.has_section('CHAMBERS_RESOLVED'):
+            for key in config['CHAMBERS_RESOLVED']:
+                names.add(_normBlock(key))
+        for section in config.sections():
+            if section.upper().startswith('POR'):
+                names.add(_normBlock(section))
+            elif section.upper().startswith('SMP'):
+                if config[section].get('TYPE', '').strip().lower() == 'volume':
+                    names.add(_normBlock(section))
+    if caseDir:
+        names |= {_normBlock(z) for z in _topoSetCellZones(os.path.join(caseDir, 'system', 'topoSetDict'))}
+        for rel in (os.path.join('constant', 'polyMesh', 'cellZones'),
+                    os.path.join('processor0', 'constant', 'polyMesh', 'cellZones')):
+            names |= {_normBlock(z) for z in _polyMeshCellZones(os.path.join(caseDir, rel))}
+    return names
 
 
 def zoneBlocks(blocks):
@@ -792,11 +873,41 @@ def zoneBlocks(blocks):
     return [b for b in blocks if b != 'internalMesh' and b.upper().startswith(ZONE_PREFIXES)]
 
 
-def gasVolume(pvs, reader, zones, points=True):
-    #the whole gas as one dataset: internalMesh and the porous zones merged (shared points joined, so point values
-    #blend across the zone edges), cell data to point data for the colours
+def fluidZoneBlocks(blocks, caseDir=None, config=None):
+    #block names of all fluid cellZones in EnSight (porous, chamber averages, volume samples, custom):
+    #foamToEnsight writes each cellZone as its own part and leaves only unzoned cells in internalMesh,
+    #so the gas volume is internalMesh (when present) plus all of these
+    known = cellZoneNames(caseDir=caseDir, config=config)
+    return [b for b in blocks if b != 'internalMesh'
+            and (b.upper().startswith(FLUID_ZONE_PREFIXES) or _normBlock(b) in known)]
+
+
+def fluidSelectors(blocks, zones):
+    #ExtractBlock selectors for the whole fluid volume: internalMesh (when present) plus all fluid cellZones
+    selectors = []
+    if blocks is None or 'internalMesh' in blocks:
+        selectors.append('/Root/internalMesh')
+    for z in zones:
+        if z != 'internalMesh':
+            selectors.append('/Root/%s' % (z))
+    return selectors
+
+
+def patchSelectors(blocks, fluidZones, keywords):
+    #ExtractBlock selectors for boundary patches matching keywords, excluding internalMesh and all fluid cellZones
+    excluded = {'internalMesh'} | set(fluidZones)
+    return ['/Root/%s' % (b) for b in blocks
+            if b not in excluded and any(k.replace('-', '').lower() in b.lower() for k in keywords)]
+
+
+def gasVolume(pvs, reader, zones, points=True, blocks=None):
+    #the whole gas as one dataset: internalMesh (if present) and all fluid cellZones merged (shared points joined,
+    #so point values blend across the zone edges), cell data to point data for the colours
+    selectors = fluidSelectors(blocks, zones)
+    if not selectors:
+        sys.exit('ERROR! no fluid volume blocks found in EnSight data (blocks: %s)' % (' '.join(blocks or [])))
     cells = pvs.ExtractBlock(Input=reader)
-    cells.Selectors = ['/Root/internalMesh'] + ['/Root/%s' % (z) for z in zones]
+    cells.Selectors = selectors
     merged = pvs.MergeBlocks(Input=cells)
     return pvs.CellDatatoPointData(Input=merged) if points else merged
 
