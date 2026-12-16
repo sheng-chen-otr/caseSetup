@@ -140,6 +140,12 @@ def test_render_pcluster_yaml_single_az_and_no_placeholders():
     assert 'Efa:' not in yamlStd
     assert 'PlacementGroup:' not in yamlStd
 
+    cfgSplit = _sampleCfg(computeSubnetId='subnet-11111111111111111')
+    parsedSplit = yaml.safe_load(awsConfig.renderPclusterYaml(cfgSplit))
+    assert parsedSplit['HeadNode']['Networking']['SubnetId'] == cfg['subnetId']
+    for q in parsedSplit['Scheduling']['SlurmQueues']:
+        assert q['Networking']['SubnetIds'] == ['subnet-11111111111111111']
+
 
 def test_ssh_base_cmd_auto_detects_key(tmp_path, monkeypatch):
     sshDir = tmp_path / '.ssh'
@@ -426,6 +432,7 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     msh.mkdir(parents=True)
     case.mkdir(parents=True)
     (msh / 'WALL-ch.stl').write_text('solid\nendsolid\n')
+    (job / '02_reference' / 'engineMotion.csv').write_text('theta,d\n0,0\n')
     (case / 'internalSetup').write_text(
         '[GLOBAL_CONTROL]\nFREQ = 4.167\nN_CYCLES = 1\nMAX_CO = 10\nMAX_DT = 1e-2\n'
         '[GLOBAL_COMPUTE_SETUP]\nRUN_TIME = 0-4:00\nPOST_TIME = 0-02:00\n'
@@ -451,7 +458,12 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     with pytest.raises(SystemExit, match='--maxCost'):
         awsSubmit.submitCase(cfg, caseDir=str(case), maxCost=50.0, confirm=False, runner=_failRunner)
 
-    # 3. Benchmarked cost formula check
+    # 3. Benchmarked cost formula check (default PHASE7_BENCHMARK + explicit override + unbenchmarked fallback)
+    defEst = awsSubmit.estimateCost(awsSubmit.readCaseRunConfig(str(case)))
+    assert defEst['benchmarked'] is True
+    assert defEst['estCostUsd'] > 50.0
+    rawEst = awsSubmit.estimateCost(awsSubmit.readCaseRunConfig(str(case)), benchmark={})
+    assert rawEst['benchmarked'] is False
     bench = {'meanDt': 1e-4, 'secondsPerStep': 3.0, 'meshSec': 600, 'predeformSec': 120,
              'remeshSec': 180, 'exportSec': 120, 'campaignFsxHeadHours': 3.0}
     est = awsSubmit.estimateCost(awsSubmit.readCaseRunConfig(str(case)), benchmark=bench)
@@ -465,7 +477,7 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     def _runner(cmd, **kwargs):
         if cmd[:2] == ['pcluster', 'describe-cluster']:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
-                'clusterStatus': 'CREATE_COMPLETE',
+                'clusterStatus': 'UPDATE_COMPLETE',
                 'computeFleetStatus': 'RUNNING',
                 'headNode': {'publicIpAddress': '198.51.100.10'},
             }))
@@ -481,9 +493,15 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     assert 'runs/JOB99/CASES/case01/internalSetup' in uploadedKeys
     assert 'runs/JOB99/CASES/case01/motion.csv' in uploadedKeys
     assert 'runs/JOB99/02_reference/MSH/WALL-ch.stl' in uploadedKeys
+    assert 'runs/JOB99/02_reference/engineMotion.csv' in uploadedKeys
     assert any('submit.lock' in c for c in sshCalls)
+    assert any('/02_reference /fsx/JOB99/02_reference' in c for c in sshCalls)
     assert any('internalSetup.py -s internal-aws' in c and './submitScript' in c for c in sshCalls)
     assert sshCalls[-1].startswith('rm -f /run/caseSetup/submit.lock')
+
+    st = awsSubmit.submitCase(cfg, caseDir=str(case), statusOnly=True, runner=_runner)
+    assert st['status'] == 'ok'
+    assert any('meshUtilities/runStatus.py' in c for c in sshCalls)
 
 
 def test_aws_submit_show_queue():

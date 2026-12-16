@@ -39,6 +39,7 @@ DEFAULTS = {
     'sshKeyFile': '',
     'sshUser': 'ubuntu',
     'solveEfa': 'auto',
+    'computeSubnetId': '',
     'nodePolicyArn': '',
     'budgetName': '',
 }
@@ -152,6 +153,7 @@ def renderPclusterYaml(cfg, templatePath=None):
         text = f.read()
 
     nodePolicy = cfg.get('nodePolicyArn', '').strip()
+    computeSubnet = str(cfg.get('computeSubnetId', '')).strip() or str(cfg['subnetId'])
     efaOn = isEfaEnabled(cfg)
     efaBlock = '          Efa:\n            Enabled: true\n            GdrSupport: false' if efaOn else ''
     placeBlock = '        PlacementGroup:\n          Enabled: true' if efaOn else ''
@@ -161,6 +163,7 @@ def renderPclusterYaml(cfg, templatePath=None):
         '<REGION>': str(cfg['region']),
         '<AZ>': str(cfg['az']),
         '<SUBNET_ID>': str(cfg['subnetId']),
+        '<COMPUTE_SUBNET_ID>': computeSubnet,
         '<SSH_KEY>': str(cfg.get('sshKey', '')),
         '<HEAD_INSTANCE>': str(cfg['headInstance']),
         '<SOLVE_INSTANCE>': str(cfg['solveInstance']),
@@ -198,3 +201,100 @@ def renderPclusterYaml(cfg, templatePath=None):
     if leftover:
         raise ValueError('Unreplaced placeholder(s) in rendered pcluster YAML: %s' % (', '.join(sorted(set(leftover))),))
     return rendered
+
+
+def _findPrivateRouteTable(ec2, computeSubnet):
+    resp = ec2.describe_route_tables(Filters=[{'Name': 'association.subnet-id', 'Values': [computeSubnet]}])
+    rtbs = resp.get('RouteTables', [])
+    return rtbs[0]['RouteTableId'] if rtbs else None
+
+
+def _matchesManagedNat(nat, cfg):
+    tags = {t['Key']: t['Value'] for t in nat.get('Tags', [])}
+    return tags.get('Name') == ('casesetup-nat-%s' % (cfg['az'],)) or tags.get('casesetup:cluster') == cfg['cluster']
+
+
+def ensurePrivateNatGateway(cfg, clients=None):
+    #ensure an available NAT Gateway and 0.0.0.0/0 route exist when computeSubnetId != subnetId
+    computeSubnet = str(cfg.get('computeSubnetId', '')).strip()
+    if not computeSubnet or computeSubnet == str(cfg['subnetId']):
+        return None
+    ec2 = clients['ec2'] if (clients and 'ec2' in clients) else makeClient('ec2', region=cfg['region'])
+
+    resp = ec2.describe_nat_gateways(Filters=[
+        {'Name': 'subnet-id', 'Values': [cfg['subnetId']]},
+        {'Name': 'state', 'Values': ['available', 'pending']},
+    ])
+    natId = None
+    for nat in resp.get('NatGateways', []):
+        if _matchesManagedNat(nat, cfg):
+            natId = nat['NatGatewayId']
+            if nat.get('State') == 'pending':
+                ec2.get_waiter('nat_gateway_available').wait(NatGatewayIds=[natId])
+            break
+
+    if not natId:
+        eipName = 'casesetup-nat-eip-%s' % (cfg['az'],)
+        natName = 'casesetup-nat-%s' % (cfg['az'],)
+        eip = ec2.allocate_address(
+            Domain='vpc',
+            TagSpecifications=[{'ResourceType': 'elastic-ip', 'Tags': [
+                {'Key': 'Name', 'Value': eipName},
+                {'Key': 'casesetup:cluster', 'Value': cfg['cluster']},
+            ]}],
+        )
+        allocId = eip['AllocationId']
+        print('\tCreating NAT Gateway in %s for private compute subnet %s...' % (cfg['subnetId'], computeSubnet))
+        nat = ec2.create_nat_gateway(
+            SubnetId=cfg['subnetId'],
+            AllocationId=allocId,
+            TagSpecifications=[{'ResourceType': 'natgateway', 'Tags': [
+                {'Key': 'Name', 'Value': natName},
+                {'Key': 'casesetup:cluster', 'Value': cfg['cluster']},
+            ]}],
+        )
+        natId = nat['NatGateway']['NatGatewayId']
+        ec2.get_waiter('nat_gateway_available').wait(NatGatewayIds=[natId])
+
+    rtbId = _findPrivateRouteTable(ec2, computeSubnet)
+    if rtbId:
+        try:
+            ec2.replace_route(RouteTableId=rtbId, DestinationCidrBlock='0.0.0.0/0', NatGatewayId=natId)
+        except Exception:
+            ec2.create_route(RouteTableId=rtbId, DestinationCidrBlock='0.0.0.0/0', NatGatewayId=natId)
+    return natId
+
+
+def cleanupPrivateNatGateway(cfg, clients=None):
+    #delete managed NAT Gateway, 0.0.0.0/0 route, and release its Elastic IP ($0.00/hr)
+    computeSubnet = str(cfg.get('computeSubnetId', '')).strip()
+    if not computeSubnet or computeSubnet == str(cfg['subnetId']):
+        return []
+    ec2 = clients['ec2'] if (clients and 'ec2' in clients) else makeClient('ec2', region=cfg['region'])
+
+    resp = ec2.describe_nat_gateways(Filters=[
+        {'Name': 'subnet-id', 'Values': [cfg['subnetId']]},
+        {'Name': 'state', 'Values': ['available', 'pending']},
+    ])
+    targets = [nat for nat in resp.get('NatGateways', []) if _matchesManagedNat(nat, cfg)]
+    if not targets:
+        return []
+
+    rtbId = _findPrivateRouteTable(ec2, computeSubnet)
+    if rtbId:
+        try:
+            ec2.delete_route(RouteTableId=rtbId, DestinationCidrBlock='0.0.0.0/0')
+        except Exception:
+            pass
+
+    deleted = []
+    for nat in targets:
+        natId = nat['NatGatewayId']
+        allocIds = [addr['AllocationId'] for addr in nat.get('NatGatewayAddresses', []) if addr.get('AllocationId')]
+        print('\tDeleting NAT Gateway %s...' % (natId,))
+        ec2.delete_nat_gateway(NatGatewayId=natId)
+        ec2.get_waiter('nat_gateway_deleted').wait(NatGatewayIds=[natId])
+        for allocId in allocIds:
+            ec2.release_address(AllocationId=allocId)
+        deleted.append(natId)
+    return deleted

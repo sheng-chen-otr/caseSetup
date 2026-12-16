@@ -58,7 +58,7 @@ Scheduling:
       CapacityType: ONDEMAND
       Networking:
         SubnetIds:
-          - <SUBNET_ID>
+          - <COMPUTE_SUBNET_ID>
 <SOLVE_PLACEMENT_BLOCK>
       ComputeResources:
         - Name: hpc8a
@@ -83,7 +83,7 @@ Scheduling:
       CapacityType: SPOT
       Networking:
         SubnetIds:
-          - <SUBNET_ID>
+          - <COMPUTE_SUBNET_ID>
       ComputeResources:
         - Name: r8a
           InstanceType: <POST_INSTANCE>

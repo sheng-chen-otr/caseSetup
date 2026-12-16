@@ -36,6 +36,16 @@ HEAD_FSX_RATE_USD_HR = 0.57
 SIGUSR1_BUFFER_MIN = 10
 SUBMIT_LOCK_PATH = '/run/caseSetup/submit.lock'
 SUBMIT_LOCK_TTL = 1800
+#Phase 7 measured timings (6.79M-cell finned/regenerator case, 384 ranks + GAMG 1000, 1-node OpenMP meshing)
+PHASE7_BENCHMARK = {
+    'meshSec': 3300.0,
+    'meshSingleNode': True,
+    'predeformSec': 220.0,
+    'meanDt': 1.1e-5,
+    'secondsPerStep': 1.262,
+    'remeshSec': 3300.0,
+    'exportSec': 600.0,
+}
 
 
 def parseSlurmTimeHours(text):
@@ -104,28 +114,32 @@ def readCaseRunConfig(caseDir):
 
 
 def estimateCost(caseCfg, benchmark=None):
-    #estimate total USD cost; until Phase 7 benchmark is supplied, price at requested Slurm --time limit
-    bench = benchmark or {}
+    #estimate total USD cost; defaults to PHASE7_BENCHMARK when benchmark is None (pass {} for --time fallback)
+    bench = PHASE7_BENCHMARK if benchmark is None else benchmark
     postHours = parseSlurmTimeHours(caseCfg['postTime'])
     if bench.get('meanDt') and bench.get('secondsPerStep'):
         stepsPerCycle = (1.0 / caseCfg['freq']) / float(bench['meanDt'])
-        totalSec = (
-            float(bench.get('meshSec', 0.0))
-            + float(bench.get('predeformSec', 0.0))
+        meshHours = float(bench.get('meshSec', 0.0)) / 3600.0
+        meshRate = SOLVE_RATE_USD_HR / 2.0 if bench.get('meshSingleNode', True) else SOLVE_RATE_USD_HR
+        solveOnlySec = (
+            float(bench.get('predeformSec', 0.0))
             + stepsPerCycle * caseCfg['nCycles'] * float(bench['secondsPerStep'])
             + float(bench.get('remeshSec', 0.0))
             + float(bench.get('exportSec', 0.0))
         )
-        solveHours = totalSec / 3600.0
+        solveOnlyHours = solveOnlySec / 3600.0
+        solveHours = meshHours + solveOnlyHours
+        solveCostUsd = meshHours * meshRate + solveOnlyHours * SOLVE_RATE_USD_HR
         benchmarked = True
     else:
         stepsPerCycle = None
         solveHours = parseSlurmTimeHours(caseCfg['runTime'])
+        solveCostUsd = solveHours * SOLVE_RATE_USD_HR
         benchmarked = False
 
     campaignHours = float(bench.get('campaignFsxHeadHours', solveHours + postHours))
     estCostUsd = (
-        solveHours * SOLVE_RATE_USD_HR
+        solveCostUsd
         + postHours * POST_RATE_USD_HR
         + campaignHours * HEAD_FSX_RATE_USD_HR
     )
@@ -162,7 +176,7 @@ def inferJobAndCase(caseDir):
 
 
 def collectStageFiles(caseDir, jobDir):
-    #collect case files, motion tables, and 02_reference/MSH files, resolving symlinks
+    #collect case files, motion tables, and 02_reference files (including MSH/), resolving symlinks
     absCase = os.path.abspath(caseDir)
     absJob = os.path.abspath(jobDir)
     uploads = []
@@ -178,10 +192,13 @@ def collectStageFiles(caseDir, jobDir):
                 rel = os.path.relpath(os.path.join(root, fn), absJob).replace('\\', '/')
                 uploads.append((fullPath, rel))
 
-    mshDir = os.path.join(absJob, '02_reference', 'MSH')
-    if os.path.isdir(mshDir):
-        for root, _, files in os.walk(mshDir, followlinks=True):
+    refDir = os.path.join(absJob, '02_reference')
+    if os.path.isdir(refDir):
+        for root, dirs, files in os.walk(refDir, followlinks=True):
+            dirs[:] = [d for d in sorted(dirs) if not d.startswith('.')]
             for fn in sorted(files):
+                if fn.startswith('.') or fn.endswith(('.pyc', '.pyo')):
+                    continue
                 fullPath = os.path.realpath(os.path.join(root, fn))
                 if os.path.isfile(fullPath):
                     rel = os.path.relpath(os.path.join(root, fn), absJob).replace('\\', '/')
@@ -262,7 +279,7 @@ def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, stat
             sys.exit('ERROR! Cluster %s does not exist in %s' % (cfg['cluster'], cfg['region']))
         headIp = info.get('headNode', {}).get('publicIpAddress') or info.get('headNode', {}).get('privateIpAddress', '')
         res = _sshRun(headIp, cfg.get('sshUser', 'ubuntu'),
-                      'cd %s && python3 /fsx/of/caseSetup/postUtilities/runStatus.py' % (shlex.quote(remoteCaseDir),),
+                      'cd %s && python3 /fsx/of/caseSetup/meshUtilities/runStatus.py' % (shlex.quote(remoteCaseDir),),
                       runFn, cfg=cfg)
         print(res.stdout or '')
         if res.returncode != 0:
@@ -282,8 +299,8 @@ def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, stat
             sys.exit('ERROR! Cluster %s is not running in %s. Run awsClusterUp.py --confirm first (or pass --createCluster).'
                      % (cfg['cluster'], cfg['region']))
     else:
-        if info.get('clusterStatus') != 'CREATE_COMPLETE':
-            sys.exit('ERROR! Cluster %s status is %s (expected CREATE_COMPLETE)'
+        if info.get('clusterStatus') not in ('CREATE_COMPLETE', 'UPDATE_COMPLETE'):
+            sys.exit('ERROR! Cluster %s status is %s (expected CREATE_COMPLETE or UPDATE_COMPLETE)'
                      % (cfg['cluster'], info.get('clusterStatus')))
         fleet = info.get('computeFleetStatus', 'RUNNING')
         if fleet != 'RUNNING':
@@ -319,9 +336,9 @@ def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, stat
         remoteScript = (
             'set -e; '
             'export PATH="/opt/slurm/bin:$PATH"; '
-            'mkdir -p /fsx/{job}/CASES/{case} /fsx/{job}/02_reference/MSH; '
+            'mkdir -p /fsx/{job}/CASES/{case} /fsx/{job}/02_reference; '
             'aws s3 sync s3://{bucket}/{prefix}/CASES/{case} {rcase} --only-show-errors; '
-            'aws s3 sync s3://{bucket}/{prefix}/02_reference/MSH /fsx/{job}/02_reference/MSH --only-show-errors; '
+            'aws s3 sync s3://{bucket}/{prefix}/02_reference /fsx/{job}/02_reference --only-show-errors; '
             'cd {rcase}; '
             'cat > .awsRunEnv <<\'ENVEOF\'\n{env}ENVEOF\n'
             'chmod 600 .awsRunEnv; '

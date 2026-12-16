@@ -251,6 +251,8 @@ def test_internal_aws_template_defaults_and_generation(tmp_path, monkeypatch):
     assert defaults['GLOBAL_COMPUTE_SETUP']['NUM_PROCS'] == ['384']
     assert defaults['GLOBAL_COMPUTE_SETUP']['NODES'] == ['2']
     assert defaults['MESH']['MESHER'] == ['cfmesh']
+    assert defaults['MESH']['CFMESH_PARALLEL'] == ['off']
+    assert defaults['MESH']['CFMESH_THREADS'] == ['192']
     assert defaults['GLOBAL_CONTROL']['MAX_CO'] == ['10']
     assert defaults['GLOBAL_CONTROL']['MAX_DT'] == ['1e-2']
     assert defaults['GLOBAL_CONTROL']['PURGE_WRITE'] == ['auto']
@@ -269,17 +271,27 @@ def test_internal_aws_template_defaults_and_generation(tmp_path, monkeypatch):
         monkeypatch.chdir(caseDir)
         _runInternalSetup(caseDir, 'internal-aws')
         assert (caseDir / 'system' / 'meshDict').is_file()
-        scripts = ['runScript', 'postScript', 'submitScript'] + (['motionCheckScript'] if demo == 'motionDemo' else [])
+        scripts = ['meshScript', 'runScript', 'postScript', 'submitScript'] + (['motionCheckScript'] if demo == 'motionDemo' else [])
         for sname in scripts:
             txt = (caseDir / sname).read_text()
             assert 'I_MPI_' not in txt
             res = subprocess.run(['bash', '-n', str(caseDir / sname)], capture_output=True, text=True)
             assert res.returncode == 0, '%s/%s: %s' % (demo, sname, res.stderr)
+        meshTxt = (caseDir / 'meshScript').read_text()
+        assert '#SBATCH --nodes=1' in meshTxt
+        assert '#SBATCH --ntasks=192' in meshTxt
+        assert '.meshBuilt' in meshTxt
         runTxt = (caseDir / 'runScript').read_text()
         assert 'FI_PROVIDER=efa' in runTxt
         assert 'FI_EFA_USE_HUGE_PAGE=1' in runTxt
         assert '/opt/amazon/openmpi/bin/mpirun' in runTxt
         assert 'ofStageSif' in runTxt
+        assert '.meshBuilt' in runTxt
+        subTxt = (caseDir / 'submitScript').read_text()
+        assert 'sbatch --parsable meshScript' in subTxt
+        assert '--kill-on-invalid-dep=yes --dependency=afterok:$jm runScript' in subTxt
+        fvSol = (caseDir / 'system' / 'fvSolution').read_text()
+        assert 'nCellsInCoarsestLevel 1000;' in fvSol
         if demo == 'motionDemo':
             fos = (caseDir / 'system' / 'internalFunctionObjects').read_text()
             assert 'chamberMass_hot' in fos and 'chamberMass_cold' in fos
@@ -466,7 +478,7 @@ def test_shim_end_to_end_static_and_motion_mock_container(tmp_path, monkeypatch,
     assert resPost.returncode == 0, 'postScript failed:\n%s' % (resPost.stdout,)
 
     calls = callLog.read_text()
-    assert 'cartesianMesh -parallel' in calls
+    assert 'cartesianMesh' in calls
     assert 'rhoPimpleFoam -parallel' in calls
     if demoName == 'motionDemo':
         assert 'wmake libso' in calls
