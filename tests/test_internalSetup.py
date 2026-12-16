@@ -1388,6 +1388,35 @@ def test_porous_fvoptions_and_function_objects(tmp_path, monkeypatch, repo_root)
     assert 'viscousDissipation' not in text and 'DragHeat' not in text
 
 
+def test_porous_refvol_scaling(tmp_path, monkeypatch, repo_root):
+    #closed POR STL volume is recorded as refVol and porousHeatSource scales Cs and ha by refVol/vZone
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'constant' / 'triSurface').mkdir(parents=True)
+    #unit cube [0,1]^3 in mm (scale 0.01 -> 1e-6 m3)
+    v = np.array([
+        [0,0,0],[1,0,0],[1,1,0],[0,1,0],
+        [0,0,1],[1,0,1],[1,1,1],[0,1,1],
+    ], dtype=float)
+    faces = [
+        (0,2,1),(0,3,2),(4,5,6),(4,6,7),
+        (0,1,5),(0,5,4),(2,3,7),(2,7,6),
+        (1,2,6),(1,6,5),(3,0,4),(3,4,7),
+    ]
+    tris = np.array([[v[a], v[b], v[c]] for a, b, c in faces], dtype=float)
+    writeInternal.motionUtilities.writeStlTriangles(
+        str(tmp_path / 'constant' / 'triSurface' / 'POR-matrix.stl'), {'solid': tris})
+    _, full, _ = _porDefaults(repo_root, 'rhoPimpleFoam', RESISTANCE='coeffs', HEAT='solved', HA='2e4',
+                              POROSITY='0.9', SOLID_RHO='7950', SOLID_CP='500', SOLID_T='600')
+    porous = writeInternal.getPorous({'POR-matrix.stl': {'scale': '0.01'}}, full)
+    assert porous[0]['refVol'] == pytest.approx(1e-6, rel=1e-6)
+    text = writeInternal.porousHeatSource(porous[0], 718.0)
+    assert 'const scalar refVol = 1e-06;' in text
+    assert 'const scalar volScale = (refVol > 0 && vZone > 0 ? refVol/vZone : 1.0);' in text
+    assert 'const scalar Cs = 397500*volScale;' in text
+    assert 'const scalar ha = 20000*volScale;' in text
+    assert text.count('#{') == text.count('#}')
+
+
 def test_porous_moving_drag(tmp_path, monkeypatch, repo_root):
     #a zone moving with a body: coded drag on U - Umat instead of explicitPorositySource, force logged and in the crank
     monkeypatch.chdir(tmp_path)

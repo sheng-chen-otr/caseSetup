@@ -2386,17 +2386,34 @@ def fitDarcyForchheimer(velocities, pressureDrops, length, gas):
     return float(d), float(f), A.dot([d, f]) - dpl
 
 
+def _porousStlVolume(geom, info):
+    #closed STL volume in m3 (scaled by info['scale']), or None if the surface file is not present
+    scale = float(info.get('scale', 1.0)) if isinstance(info, dict) else 1.0
+    for base in (os.path.join('constant', 'triSurface'), 'constant'):
+        for cand in (geom, geom.replace('.gz', '')):
+            path = os.path.join(base, cand)
+            if os.path.isfile(path):
+                trisDict = geometryIO.readSurfaceTriangles(path)
+                arrays = [t * scale for t in trisDict.values() if len(t) > 0]
+                if not arrays:
+                    return None
+                tris = np.concatenate(arrays, axis=0)
+                vol = abs(float(np.sum(np.einsum('ij,ij->i', tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))))) / 6.0
+                return vol if vol > 0 else None
+    return None
+
+
 def getPorous(geomDict, fullCaseSetupDict):
     #one entry per POR geometry: name, d, f (3 values along e1 e2 e3), e1, e2, heat mode, ha, Cs (J/m3/K), Ts
     porous = []
-    zones = [stripExt(geom) for geom in geomDict if stripExt(geom).startswith('POR')]
-    if not zones:
+    geomItems = [(geom, stripExt(geom)) for geom in geomDict if stripExt(geom).startswith('POR')]
+    if not geomItems:
         return porous
     print('\n\tSetting up porous zones...')
     props = getGasProperties(fullCaseSetupDict)
     gas = {'RHO': getGasDensity(fullCaseSetupDict), 'MU': props['MU'], 'CP': props['CP'], 'PR': props['PR']}
     flowType = getFlow(fullCaseSetupDict)
-    for name in zones:
+    for geomFile, name in geomItems:
         setup = fullCaseSetupDict[name]
 
         def number(key, count=1):
@@ -2410,6 +2427,9 @@ def getPorous(geomDict, fullCaseSetupDict):
             return values if count > 1 else values[0]
 
         zone = {'name': name, 'e1': number('E1', 3), 'e2': number('E2', 3)}
+        refVol = _porousStlVolume(geomFile, geomDict[geomFile])
+        if refVol is not None:
+            zone['refVol'] = refVol
         resistance = setup['RESISTANCE'][0]
         if resistance == 'coeffs':
             zone['d'], zone['f'] = number('D', 3), number('F', 3)
@@ -2593,12 +2613,29 @@ def porousHeatSource(zone, cv, props=None):
     #(Gedeon-Wood screens, Nu = (1 + 0.99 (Re Pr)^0.66) eps^1.79), hEff_<zone> keeps it for the correct hook
     name = zone['name'].replace('-', '_')
     local = bool(zone.get('haLocal'))
+    refVol = zone.get('refVol')
+    volScaleLines = []
+    if refVol and refVol > 0:
+        volScaleLines = [
+            '            const scalar refVol = %.9g;' % (refVol),
+            '            scalar vZone = 0;',
+            '            {',
+            '                const scalarField& Vzone = m.V();',
+            '                forAll(zoneCells, i)',
+            '                {',
+            '                    vZone += Vzone[zoneCells[i]];',
+            '                }',
+            '                reduce(vZone, sumOp<scalar>());',
+            '            }',
+            '            const scalar volScale = (refVol > 0 && vZone > 0 ? refVol/vZone : 1.0);',
+        ]
+    scaleSuffix = '*volScale' if volScaleLines else ''
     base = ['            const fvMesh& m = mesh_;',
             '            const scalar Cv = %.9g;' % (cv),
-            '            const scalar Cs = %.9g;' % (zone['Cs']),
             '            const scalar dt = m.time().deltaTValue();',
             '            const word zoneName("%s");' % (zone['name']),
-            '            const labelList& zoneCells = this->cells();']
+            '            const labelList& zoneCells = this->cells();'] + volScaleLines + [
+            '            const scalar Cs = %.9g%s;' % (zone['Cs'], scaleSuffix)]
     fields = ['Ts', 'TsOld', 'Qs', 'eLin', 'TLin'] + (['hEff'] if local else [])
     lookups = '\n'.join(['            volScalarField& %s = const_cast<volScalarField&>(m.lookupObject<volScalarField>'
                          '("%s_" + zoneName));' % (f, f) for f in fields])
@@ -2618,7 +2655,7 @@ def porousHeatSource(zone, cv, props=None):
         cellCode = '\n'.join([
             '                const vector Ur(Ugas[c] - (Umat ? (*Umat)[c] : vector(Zero)));'] + gasCell + [wireCell[0],
             '                const scalar kC = muC*cpGas/Pr;',
-            '                const scalar haC = (1 + 0.99*pow(ReC*Pr, 0.66))*pow(epsW, 1.79)*kC/dhW*4*(1 - epsW)/dwW;',
+            '                const scalar haC = (1 + 0.99*pow(ReC*Pr, 0.66))*pow(epsW, 1.79)*kC/dhW*4*(1 - epsW)/dwW%s;' % (scaleSuffix),
             '                hEff[c] = (Cs > 0 ? haC*Cs/(Cs + haC*dt) : haC);',
             '                const scalar k = hEff[c]/Cv;']) + '\n'
         velocity = '''
@@ -2626,7 +2663,7 @@ def porousHeatSource(zone, cv, props=None):
             const volVectorField* Umat = m.findObject<volVectorField>("Umat_" + zoneName);'''
         hE = 'hEff[c]'
     else:
-        constants = '\n'.join(base + ['            const scalar ha = %.9g;' % (zone['ha']),
+        constants = '\n'.join(base + ['            const scalar ha = %.9g%s;' % (zone['ha'], scaleSuffix),
                                       '            const scalar hEff = (Cs > 0 ? ha*Cs/(Cs + ha*dt) : ha);'])
         addConstants = constants
         hEffInit = ''
@@ -5425,6 +5462,88 @@ def clusterSettings(fullCaseSetupDict):
     return settings
 
 
+def _cfmeshSingleNodeSteps(cfg, skipSteps):
+    #single-node OpenMP cfMesh meshing + quality + topoSet + decomposePar (no MPI preDeform)
+    steps = [
+        "echo 'running surfaceFeatureEdges...'; surfaceFeatureEdges -angle %.9g constant/triSurface/combined.stl "
+        "constant/triSurface/combined.fms > log.surfaceFeatureEdges 2>&1; "
+        "if [ $? != 0 ]; then echo 'surfaceFeatureEdges failed'; exit 1; fi;" % (cfg['featureAngle']),
+    ]
+    if os.path.isfile(os.path.join('system', 'surfaceFeatureExtractDict')):
+        steps.append(
+            "echo 'running surfaceFeatureExtract (edge refinement)...'; "
+            "surfaceFeatureExtract > log.surfaceFeatureExtract 2>&1; "
+            "if [ $? != 0 ]; then echo 'surfaceFeatureExtract failed'; exit 1; fi;")
+    steps.append(
+        "echo 'running cartesianMesh (serial)...'; export OMP_NUM_THREADS=%d; "
+        "cartesianMesh > log.cartesianMesh 2>&1; "
+        "if [ $? != 0 ]; then echo 'cartesianMesh failed'; exit 1; fi;" % (cfg['threads']))
+    steps.append(
+        "echo 'running improveMeshQuality...'; export OMP_NUM_THREADS=%d; "
+        "improveMeshQuality -nLoops 10 -nIterations 30 -nSurfaceIterations 5 -qualityThreshold 0.1 "
+        "> log.improveMeshQuality 2>&1; "
+        "if [ $? != 0 ]; then echo 'improveMeshQuality failed'; exit 1; fi;" % (cfg['threads']))
+    steps.append(
+        "echo 'stripping 0-face patches...'; "
+        "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' strip-empty-patches . > log.stripEmptyPatches 2>&1; "
+        "if [ $? != 0 ]; then cat log.stripEmptyPatches; exit 1; fi;")
+    steps.append(
+        "echo 'running checkMesh...'; checkMesh > log.checkMesh 2>&1; grep -E 'cells:|Failed|Mesh OK' log.checkMesh; "
+        "if grep -q 'Zero or negative cell volume' log.checkMesh; then "
+        "echo 'ERROR: negative cell volumes in the mesh, see log.checkMesh and log.cartesianMesh'; exit 1; fi;")
+    if 'topoSet' not in skipSteps:
+        steps.append(
+            "echo 'running topoSet (motion zones)...'; topoSet > log.topoSet 2>&1; "
+            "if [ $? != 0 ]; then echo 'topoSet failed'; exit 1; fi;")
+    if 'reorderFaceZones' not in skipSteps:
+        steps.append(
+            "echo 'reordering faceZones (motion zones first)...'; "
+            "python3 '<EXEC_DIR>/meshUtilities/reorderFaceZones.py' <MOTION_ZONES> > log.reorderFaceZones 2>&1; "
+            "if [ $? != 0 ]; then cat log.reorderFaceZones; exit 1; fi;")
+    steps.append(
+        "echo 'running renumberMesh...'; renumberMesh -overwrite > log.renumberMesh 2>&1; "
+        "if [ $? != 0 ]; then echo 'renumberMesh failed'; exit 1; fi;")
+    steps.append(
+        "echo 'running decomposePar...'; decomposePar -force -constant > log.decomposePar 2>&1; "
+        "if [ $? != 0 ]; then echo 'decomposePar failed'; exit 1; fi;")
+    if 'remeshMesh' not in skipSteps:
+        steps.append(
+            "echo 'making the remeshing meshes (system/remeshSegments)...'; mkdir -p meshes/seg01; "
+            "rm -rf meshes/seg01/system meshes/seg01/processor*; cp -r system meshes/seg01/system; "
+            "for d in processor*; do mkdir -p meshes/seg01/$d; cp -r $d/constant meshes/seg01/$d/; done;\n"
+            "for s in $(awk '!/^#/ && $1 != \"seg01\" {print $1}' system/remeshSegments); do "
+            "echo \"  meshing $s (cfmesh)...\"; "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh $s --run \"$RUN\" --angle %.9g "
+            "--parallel off --threads %d --zones <MOTION_ZONES>; "
+            "if [ $? != 0 ]; then echo \"meshing $s failed, see meshes/$s/log.*\"; exit 1; fi; "
+            "done;" % (cfg['featureAngle'], cfg['threads']))
+    steps.append("cp system/meshSignature .meshBuilt;")
+    return steps
+
+
+def _cfmeshPreDeformOnlySteps(skipSteps, runDict):
+    #2-node MPI pre-deformation steps when single-node meshing (.meshBuilt) already completed
+    steps = []
+    if 'preDeform' not in skipSteps:
+        steps.append(runDict['preDeform'])
+    if 'remeshMesh' not in skipSteps:
+        steps.append(
+            "if [ -f system/controlDictPreDeform ]; then "
+            "for s in $(awk '!/^#/ && $1 != \"seg01\" {print $1}' system/remeshSegments); do "
+            "echo \"  pre-deforming $s...\"; "
+            "(cd meshes/$s && python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-prep . && "
+            "cp ../../system/controlDictPreDeform system/controlDict && "
+            "cp ../../constant/dynamicMeshDict.$s constant/dynamicMeshDict && "
+            "ln -sfn ../../../constant/tables constant/tables && "
+            "$RUN moveDynamicMesh -parallel > log.preDeform 2>&1 && "
+            "cp ../../system/controlDict system/controlDict && "
+            "rm -rf constant/dynamicMeshDict constant/tables && "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-apply .); "
+            "if [ $? != 0 ]; then echo \"pre-deforming $s failed, see meshes/$s/log.preDeform\"; exit 1; fi; "
+            "done; fi;")
+    return steps
+
+
 def _cfmeshRunSteps(cfg, skipSteps, runDict):
     #cfMesh meshing block replacing blockMesh..remeshMesh in runScript
     steps = [
@@ -5740,6 +5859,8 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                       'topoSet', 'reorderFaceZones', 'preDeform', 'checkMesh', 'remeshMesh'}
     steadyInit = getSteadyInit(fullCaseSetupDict)
     steadyInitStep = _steadyInitRunStep(steadyInit) if steadyInit else None
+    splitMesh = bool(postPartition and cfg['mesher'] == 'cfmesh' and not cfg['parallel']
+                     and int(compute['NODES'][0]) > 1)
     for section, scriptName in scripts:
         if section == 'run' and cfg['mesher'] == 'cfmesh':
             lines = []
@@ -5747,7 +5868,17 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
             for key in clusterDict[section]:
                 if key in snappyMeshKeys:
                     if not inserted:
-                        lines += _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
+                        if splitMesh:
+                            lines += (
+                                ["if [ -f .meshBuilt ] && [ -s .meshBuilt ] && cmp -s system/meshSignature .meshBuilt; then",
+                                 "echo 'mesh built (.meshBuilt), running 2-node preDeform only...';"]
+                                + _cfmeshPreDeformOnlySteps(skipSteps, clusterDict[section])
+                                + ["else"]
+                                + _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
+                                + ["fi;"]
+                            )
+                        else:
+                            lines += _cfmeshRunSteps(cfg, skipSteps, clusterDict[section])
                         inserted = True
                 elif key not in skipSteps and not ('gsheet' in skipSteps and key.startswith('gsheet')):
                     if key in ('solve', 'remeshSolve') and steadyInitStep:
@@ -5817,6 +5948,15 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
             script = script.replace(
                 'jid=$(sbatch --parsable --dependency=afterok:$jid postScript) || exit 1;',
                 'jid=$(sbatch --parsable --requeue --partition=<POST_PARTITION> --kill-on-invalid-dep=yes --dependency=afterok:$jid postScript) || exit 1;')
+        if splitMesh and section == 'submit':
+            script = script.replace(
+                'jid=$(sbatch --parsable --signal=B:USR1@600 runScript) || exit 1;',
+                'jm=$(sbatch --parsable meshScript) || exit 1; echo "meshScript            $jm";\n'
+                'jid=$(sbatch --parsable --signal=B:USR1@600 --kill-on-invalid-dep=yes --dependency=afterok:$jm runScript) || exit 1;')
+            script = script.replace(
+                'jid=$(sbatch --parsable runScript --meshOnly) || exit 1;',
+                'jm=$(sbatch --parsable meshScript) || exit 1; echo "meshScript            $jm";\n'
+                'jid=$(sbatch --parsable --kill-on-invalid-dep=yes --dependency=afterok:$jm runScript --meshOnly) || exit 1;')
         for key, val in replaceDict.items():
             script = script.replace(key, val)
         script = script.replace('module --force purge; module load ;', '').replace('module load ;', '')
@@ -5843,6 +5983,49 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
             f.write(script + '\n')
         os.chmod(scriptName, 0o755)
         print('\t\t%s' % (scriptName))
+    if splitMesh:
+        meshHeader = (
+            "#SBATCH --account=<ACCOUNT>\n"
+            "#SBATCH --job-name=<JOB_NAME>_mesh\n"
+            "#SBATCH --nodes=1\n"
+            "#SBATCH --ntasks=%d\n"
+            "#SBATCH --mem=0\n"
+            "#SBATCH --time=<RUN_TIME>\n"
+            "#SBATCH --output=00_%%x_%%j.out\n"
+            "#SBATCH --exclusive" % (cfg['threads'],)
+        )
+        meshLines = [
+            clusterDict['run']['shebang'],
+            meshHeader,
+            clusterDict['run']['environment'],
+            "if [ -f .meshDone ] && [ -s .meshDone ] && ! cmp -s system/meshSignature .meshDone; then "
+            "echo 'ERROR: the mesh is older than the setup: rm -r processor* .meshDone .meshBuilt and run again to remesh'; exit 1; fi;",
+            "if [ ! -f .meshDone ] && [ ! -f .meshBuilt ]; then",
+            "NP=<NUM_PROCS>;",
+            setDecomp,
+        ] + _cfmeshSingleNodeSteps(cfg, skipSteps) + [
+            "else echo 'mesh built (.meshBuilt/.meshDone), skipping single-node meshing';",
+            "fi;",
+            "echo 'meshScript done';",
+        ]
+        meshScript = '\n'.join(meshLines)
+        for key, val in replaceDict.items():
+            meshScript = meshScript.replace(key, val)
+        meshScript = meshScript.replace('module --force purge; module load ;', '').replace('module load ;', '')
+        meshScript = meshScript.replace('if [ -n "$SLURM_JOB_ID" ]; then  fi;', '').replace('if [ -n "$SLURM_JOB_ID" ]; then fi;', '')
+        meshScript = '\n'.join(line for line in meshScript.split('\n') if line.strip() not in ('#SBATCH --account=', '#SBATCH --mem='))
+        if extraHeader:
+            out, added = [], False
+            for line in meshScript.split('\n'):
+                out.append(line)
+                if not added and line.startswith('#SBATCH --job-name='):
+                    out += extraHeader
+                    added = True
+            meshScript = '\n'.join(out)
+        with open('meshScript', 'w', newline='\n') as f:
+            f.write(meshScript + '\n')
+        os.chmod('meshScript', 0o755)
+        print('\t\tmeshScript')
 
 
 #----- full dict extras for postRun

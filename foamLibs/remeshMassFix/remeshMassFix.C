@@ -25,9 +25,10 @@ and limitations.
 //   remeshMassFix -time <t> -combine       after the volume-weighted map (mapFieldsPar, cellVolumeWeight, weights
 //                                          normalised over the overlap): new cells with no overlap at all are left
 //                                          at zero (snapped walls never match exactly, T = 0 crashes the thermo).
-//                                          They are found from remeshCover (< -minCover, default 0.5) and filled
+//                                          They are found from remeshCover (< -minCover, default 0.05) and filled
 //                                          from their covered neighbours, layer by layer (across processor
-//                                          patches); processor patch values are then evaluated from the cells.
+//                                          patches); matrix fields (Ts_<zone>, solidFrac_<zone>) are only filled
+//                                          within their cellZone; processor patch values are then evaluated from the cells.
 //                                          The fill replaces a second, nearest-cell map: v2412 mapNearest crashes
 //                                          in parallel (cell walk over a disconnected piece of the old mesh)
 //   remeshMassFix -time <t> -mass <m>      scales p and rho by m/gasMass (T kept, rho ~ p for a perfect gas)
@@ -56,14 +57,16 @@ static const word coverName("remeshCover");
 
 
 // cells not set yet = average of their set neighbours, one layer per pass (across processor patches too), until
-// every cell is set or maxLayers passes are done. returns the number of cells filled
+// every cell is set or maxLayers passes are done. when allowed is non-null, only cells with (*allowed)[c] > 0.5
+// are filled. returns the number of cells filled
 template<class Type>
 label fillFromNeighbours
 (
     const fvMesh& mesh,
     Field<Type>& values,
     scalarField& isSet,
-    const label maxLayers
+    const label maxLayers,
+    const scalarField* allowed = nullptr
 )
 {
     const labelUList& own = mesh.owner();
@@ -79,8 +82,8 @@ label fillFromNeighbours
         {
             const label o = own[facei];
             const label n = nei[facei];
-            if (isSet[n] > 0.5 && isSet[o] < 0.5) { sum[o] += values[n]; count[o] += 1; }
-            if (isSet[o] > 0.5 && isSet[n] < 0.5) { sum[n] += values[o]; count[n] += 1; }
+            if (isSet[n] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5)) { sum[o] += values[n]; count[o] += 1; }
+            if (isSet[o] > 0.5 && isSet[n] < 0.5 && (!allowed || (*allowed)[n] > 0.5)) { sum[n] += values[o]; count[n] += 1; }
         }
         // neighbours on the other side of processor patches
         scalarField nbrSet(mesh.nBoundaryFaces());
@@ -97,7 +100,7 @@ label fillFromNeighbours
             {
                 const label bFacei = pp.start() + i - nInternal;
                 const label o = own[pp.start() + i];
-                if (nbrSet[bFacei] > 0.5 && isSet[o] < 0.5) { sum[o] += nbrValue[bFacei]; count[o] += 1; }
+                if (nbrSet[bFacei] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5)) { sum[o] += nbrValue[bFacei]; count[o] += 1; }
             }
         }
         label nLayer = 0;
@@ -118,6 +121,9 @@ label fillFromNeighbours
     }
     return nFilled;
 }
+
+
+word matrixZone(const word& name);
 
 
 template<class Type>
@@ -146,6 +152,21 @@ label combineFields
             mesh
         );
 
+        // matrix fields (Ts_<zone>, solidFrac_<zone>) only fill uncovered cells inside their cellZone
+        const word zone(matrixZone(name));
+        const label zoneID = zone.empty() ? -1 : mesh.cellZones().findZoneID(zone);
+        scalarField inZone;
+        const scalarField* allowed = nullptr;
+        if (zoneID != -1)
+        {
+            inZone.setSize(mesh.nCells(), 0);
+            for (const label celli : mesh.cellZones()[zoneID])
+            {
+                inZone[celli] = 1;
+            }
+            allowed = &inZone;
+        }
+
         // covered cells: volume-weighted average over the overlap, the others from their neighbours
         Field<Type>& values = fld.primitiveFieldRef();
         scalarField isSet(mesh.nCells(), 0);
@@ -155,18 +176,18 @@ label combineFields
             if (cover[celli] >= minCover)
             {
                 values[celli] /= cover[celli];
-                isSet[celli] = 1;
+                isSet[celli] = allowed ? (*allowed)[celli] : 1;
             }
-            else
+            else if (!allowed || (*allowed)[celli] > 0.5)
             {
                 ++nLocal;
             }
         }
-        fillFromNeighbours(mesh, values, isSet, 20);
+        fillFromNeighbours(mesh, values, isSet, 20, allowed);
         label nLeft = 0;
         forAll(isSet, celli)
         {
-            if (isSet[celli] < 0.5)
+            if (isSet[celli] < 0.5 && (!allowed || (*allowed)[celli] > 0.5))
             {
                 ++nLeft;
             }
@@ -265,7 +286,7 @@ int main(int argc, char *argv[])
     argList::addOption("mass", "kg", "gas mass to restore: p and rho are scaled by mass/gasMass");
     argList::addBoolOption("writeCover", "write remeshCover = 1 (old mesh, before mapping)");
     argList::addBoolOption("combine", "fill the cells the volume-weighted map left without overlap");
-    argList::addOption("minCover", "frac", "below this covered fraction a cell is filled from its neighbours (0.5)");
+    argList::addOption("minCover", "frac", "below this covered fraction a cell is filled from its neighbours (0.05)");
     argList::addOption("warmStart", "zone", "gas T along z from the cellZone's ends (-warmStartT), p for the same mass");
     argList::addOption("warmStartT", "(Tlow Thigh)", "warm start T at the -z and +z ends of the zone");
     timeSelector::addOptions(false, false);
@@ -326,7 +347,7 @@ int main(int argc, char *argv[])
 
     if (args.found("combine"))
     {
-        const scalar minCover = args.getOrDefault<scalar>("minCover", 0.5);
+        const scalar minCover = args.getOrDefault<scalar>("minCover", 0.05);
         const IOobjectList objects(mesh, runTime.timeName());
         label nFields = 0;
         label nUncovered = 0;
