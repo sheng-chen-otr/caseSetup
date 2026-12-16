@@ -709,7 +709,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     summary['MESH_COUNT'] = len(segDirs)
     cellCounts = [c for c in (cellCount(d) for d in segDirs) if isinstance(c, int)]
     summary.update(segmentStats(cellCounts, 'CELL_COUNT', convert=lambda v: round(v, 1)))
-    meshTimes = logTimesInDirs(segDirs, 'log.snappyHexMesh')
+    meshTimes = logTimesInDirs(segDirs, 'log.snappyHexMesh') or logTimesInDirs(segDirs, 'log.cartesianMesh')
     summary['MESH_TIME'] = hours(sum(meshTimes)) if meshTimes else ''
     summary.update(segmentStats(meshTimes, 'MESH_TIME'))
     for key, logName in [('DECOMPOSE_TIME', 'log.decomposePar'),
@@ -787,17 +787,37 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     summary['CYCLES_DONE'] = cyclesDone
     summary['FINISHED'] = 'yes' if summary['COMPLETION_DATE'] else 'no'
     nAvg = min(avgCycles, cyclesDone)
-    summary['AVG_CYCLES'] = nAvg
-    if nAvg == 0:
-        print('\tWARNING: no complete cycle yet (end time %.6g s at %g Hz), results left empty' % (endTime, freq))
-        summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
-        return summary
-    if crank is not None:
-        thetaEdges = theta0 + 360.0*np.array([cyclesDone - nAvg, cyclesDone])
-        t0, t1 = (float(t) for t in np.interp(thetaEdges, crank[:, 1], crank[:, 0]))
+    partial = (nAvg == 0)
+    if partial:
+        if crank is not None:
+            if len(crank) < 2 or float(crank[-1, 0]) <= float(crank[0, 0]) or float(crank[-1, 1]) <= float(crank[0, 1]):
+                print('\tWARNING: no crank output yet, results left empty')
+                summary['AVG_CYCLES'] = 0
+                summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
+                return summary
+            thetaEdges = np.array([float(crank[0, 1]), float(crank[-1, 1])])
+            t0, t1 = float(crank[0, 0]), float(crank[-1, 0])
+            nCyclesSpan = (thetaEdges[1] - thetaEdges[0])/360.0
+        else:
+            if gasAvg is None or len(gasAvg) < 2 or float(gasAvg[-1, 0]) <= float(gasAvg[0, 0]):
+                print('\tWARNING: no gasAvg output yet, results left empty')
+                summary['AVG_CYCLES'] = 0
+                summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
+                return summary
+            t0, t1 = float(gasAvg[0, 0]), endTime
+            nCyclesSpan = (t1 - t0)*freq
+        nAvg = 1
+        summary['AVG_CYCLES'] = round(nCyclesSpan, 4)
+        print('\tWARNING: no complete cycle yet (end time %.6g s at %g Hz); averaging over available data '
+              '(t = %.6g to %.6g s, %.3g cycles)' % (endTime, freq, t0, t1, nCyclesSpan))
     else:
-        t0, t1 = (cyclesDone - nAvg)/freq, cyclesDone/freq
-    print('\taveraging over cycles %d to %d (t = %.6g to %.6g s)' % (cyclesDone - nAvg + 1, cyclesDone, t0, t1))
+        summary['AVG_CYCLES'] = nAvg
+        if crank is not None:
+            thetaEdges = theta0 + 360.0*np.array([cyclesDone - nAvg, cyclesDone])
+            t0, t1 = (float(t) for t in np.interp(thetaEdges, crank[:, 1], crank[:, 0]))
+        else:
+            t0, t1 = (cyclesDone - nAvg)/freq, cyclesDone/freq
+        print('\taveraging over cycles %d to %d (t = %.6g to %.6g s)' % (cyclesDone - nAvg + 1, cyclesDone, t0, t1))
 
     #solver quality over the same cycles: Courant number (PISO is only accurate around 1) and p solves cut off at the
     #iteration cap (a stalled pressure solve looks like any other step otherwise)
@@ -846,9 +866,9 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
             summary['FORCE_Z_AMP_%s' % (body)] = float(0.5*(fz.max() - fz.min()))
             totalWork += work
         omega = overCycles(crank[:, col['omega']])
-        freqMean = nAvg/(t1 - t0)
+        freqMean = (nCyclesSpan if partial else nAvg)/(t1 - t0)
         summary['AVG_ENERGY'] = totalWork
-        summary['AVG_POWER'] = totalWork*freqMean
+        summary['AVG_POWER'] = totalWork/(t1 - t0) if partial else totalWork*freqMean
         summary['FREQ_MEAN'] = freqMean
         summary['FREQ_MIN'] = float(omega.min()/(2.0*np.pi))
         summary['FREQ_MAX'] = float(omega.max()/(2.0*np.pi))
@@ -871,6 +891,9 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
                 continue
             tTable, dz = readTable(table)
             sel = window(force[:, 0], t0, t1)
+            if not np.any(sel):
+                print('\tWARNING: no force samples in [%.6g, %.6g] for %s, its work is left out' % (t0, t1, body))
+                continue
             t = force[sel, 0]
             fz = force[sel, fNames.index('total_z')]
             #porous matrix moving with the body: the gas drag on it is part of the force on the body
@@ -883,7 +906,7 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
             summary['FORCE_Z_AMP_%s' % (body)] = float(0.5*(fz.max() - fz.min()))
             totalWork += work
         summary['AVG_ENERGY'] = totalWork
-        summary['AVG_POWER'] = totalWork*freq
+        summary['AVG_POWER'] = totalWork/(t1 - t0) if partial else totalWork*freq
 
     #pressure on the moving faces (p_<patch> function objects)
     for foDir in sorted(glob.glob(os.path.join(post, 'p_*'))):
@@ -891,6 +914,8 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
         if pFace is None:
             continue
         sel = window(pFace[:, 0], t0, t1)
+        if not np.any(sel):
+            continue
         patch = os.path.basename(foDir)[2:]
         summary['P_%s_MEAN' % (patch)] = timeMean(pFace[:, 0], pFace[:, 1], t0, t1)
         summary['P_%s_AMP' % (patch)] = float(0.5*(pFace[sel, 1].max() - pFace[sel, 1].min()))
@@ -920,8 +945,193 @@ def buildSummary(caseDir, avgCycles=1, avgIters=50, avgTime=None):
     summary.update(porousSummary(post, t0, t1))
     summary.update(chamberSummary(post, t0, t1))
     summary.update(sampleSummary(post, t0, t1))
+    summary.update(dwellSummary(caseDir, config, post, t0, t1, crank=crank, theta0=theta0))
+    summary.update(backendSummary(caseDir, config, summary))
+    summary.update(extraSummary(caseDir, config))
     summary['POST_TIME'] = hours(time.time() - start + (exportTime or 0.0))
     return summary
+
+
+def _readRawIniSection(caseDir, sectionName):
+    #fallback reader for [SUMMARY_EXTRA] / [DWELL_POST] in internalSetup if not yet in fullCaseSetupDict
+    iniPath = os.path.join(caseDir, 'internalSetup')
+    if not os.path.isfile(iniPath):
+        return {}
+    cfg = configparser.ConfigParser()
+    cfg.optionxform = str
+    cfg.read(iniPath)
+    if not cfg.has_section(sectionName):
+        return {}
+    return dict(cfg.items(sectionName))
+
+
+def backendSummary(caseDir, config, summary):
+    #BACKEND, CORES, EST_COST_USD for AWS and cluster/local tracking
+    envPath = os.path.join(caseDir, '.awsRunEnv')
+    postPart = getSetting(config, 'CLUSTER_ENVIRONMENT', 'POST_PARTITION')
+    part = getSetting(config, 'CLUSTER_ENVIRONMENT', 'PARTITION')
+    acct = getSetting(config, 'CLUSTER_ENVIRONMENT', 'ACCOUNT')
+    if os.path.isfile(envPath) or postPart == 'post-cpu':
+        backend = 'aws'
+    elif part or acct:
+        backend = 'slurm'
+    else:
+        backend = 'local'
+
+    coresRaw = getSetting(config, 'GLOBAL_COMPUTE_SETUP', 'NUM_PROCS')
+    cores = int(coresRaw) if coresRaw.isdigit() else ''
+
+    estCost = ''
+    if backend == 'aws':
+        solveH = summary.get('SOLVE_TIME')
+        meshH = summary.get('MESH_TIME')
+        if isinstance(solveH, (int, float)) or isinstance(meshH, (int, float)):
+            sHrs = float(solveH or 0.0) + float(meshH or 0.0)
+            estCost = round(sHrs * 15.84 + sHrs * 0.57, 2)
+        elif os.path.isfile(envPath):
+            with open(envPath) as f:
+                for line in f:
+                    if line.startswith('AWS_EST_COST_USD='):
+                        try:
+                            estCost = round(float(line.split('=', 1)[1].strip()), 2)
+                        except ValueError:
+                            pass
+    return {'BACKEND': backend, 'CORES': cores, 'EST_COST_USD': estCost}
+
+
+def extraSummary(caseDir, config):
+    #append private [SUMMARY_EXTRA] key-value pairs directly to summary.csv
+    if config.has_section('SUMMARY_EXTRA'):
+        return dict(config.items('SUMMARY_EXTRA'))
+    return _readRawIniSection(caseDir, 'SUMMARY_EXTRA')
+
+
+def sutherlandConductivity(T, config):
+    #Sutherland gas thermal conductivity k_g(T) = mu(T) * cp / Pr
+    gas = getSetting(config, 'GLOBAL_MATERIAL', 'GAS', 'air').lower()
+    defaults = {
+        'air': (28.96, 1005.0, 0.7, 1.45793e-6, 110.4),
+        'helium': (4.0026, 5193.0, 0.68, 1.484e-6, 79.4),
+        'nitrogen': (28.013, 1040.0, 0.71, 1.4067e-6, 111.0),
+        'hydrogen': (2.016, 14300.0, 0.69, 6.68e-7, 97.0),
+    }
+    _, cpDef, prDef, asDef, tsDef = defaults.get(gas, defaults['air'])
+
+    def _f(key, default):
+        raw = getSetting(config, 'GLOBAL_MATERIAL', key, '')
+        if not raw or raw.lower() == 'default':
+            return default
+        try:
+            return float(raw)
+        except ValueError:
+            return default
+
+    cp = _f('CP', cpDef)
+    pr = _f('PR', prDef)
+    asVal = _f('SUTHERLAND_AS', asDef)
+    tsVal = _f('SUTHERLAND_TS', tsDef)
+    mu = asVal * (T ** 1.5) / (T + tsVal)
+    return mu * cp / pr
+
+
+def dwellSummary(caseDir, config, post, t0, t1, crank=None, theta0=None):
+    #ratio-of-integrals dwell HTC and Nu_S over [t_dwell_0, t_dwell_1] inside [t0, t1]
+    if config.has_section('DWELL_POST'):
+        dwellCfg = dict(config.items('DWELL_POST'))
+    else:
+        dwellCfg = _readRawIniSection(caseDir, 'DWELL_POST')
+    if not dwellCfg:
+        return {}
+
+    heat = readWallHeatFlux(os.path.join(post, 'wallHeatFlux'))
+    if not heat:
+        return {}
+
+    freq = float(getSetting(config, 'GLOBAL_CONTROL', 'FREQ') or 0.0)
+    results = {}
+    for side in ('HOT', 'COLD'):
+        patchesRaw = dwellCfg.get('%s_PATCHES' % (side,), '').strip()
+        tbRaw = dwellCfg.get('%s_TB' % (side,), '').strip()
+        awetRaw = dwellCfg.get('%s_AWET' % (side,), '').strip()
+        sRaw = dwellCfg.get('%s_SPACING' % (side,), '').strip()
+        winRaw = dwellCfg.get('%s_DWELL_WINDOW' % (side,), '').strip()
+        if not (patchesRaw and tbRaw and awetRaw and sRaw and winRaw):
+            continue
+        patches = patchesRaw.split()
+        tb = float(tbRaw)
+        awet = float(awetRaw)
+        spacing = float(sRaw)
+        a0, a1 = [float(x) for x in winRaw.split()[:2]]
+
+        #load gas T_g(t), p(t) from chamberMass_<side> (mass-weighted) or chamber_<side>
+        foDir = os.path.join(post, 'chamberMass_%s' % (side.lower(),))
+        if not os.path.isdir(foDir):
+            foDir = os.path.join(post, 'chamber_%s' % (side.lower(),))
+        cNames, cRows = readDat(foDir, 'volFieldValue')
+        if cRows is None:
+            continue
+        tCol = next((i for i, n in enumerate(cNames) if n.endswith('(T)')), None)
+        pCol = next((i for i, n in enumerate(cNames) if n.endswith('(p)')), None)
+        if tCol is None:
+            continue
+
+        #sum wallHeatFlux across all matching patches
+        matched = [heat[p] for p in patches if p in heat]
+        if not matched:
+            continue
+        tGrid = matched[0][:, 0]
+        qTot = np.zeros_like(tGrid)
+        for arr in matched:
+            qTot += np.interp(tGrid, arr[:, 0], arr[:, 1])
+
+        #map crank-angle dwell window [a0, a1] to time [td0, td1] within [t0, t1]
+        if crank is not None and theta0 is not None:
+            thetaGrid = np.mod(np.interp(tGrid, crank[:, 0], crank[:, 1]), 360.0)
+        elif freq > 0.0:
+            thetaGrid = np.mod(tGrid * freq * 360.0, 360.0)
+        else:
+            continue
+
+        span = (a1 - a0) % 360.0 or 360.0
+        inWin = ((thetaGrid - a0) % 360.0) <= span + 1e-9
+        inCycle = (tGrid >= t0 - 1e-12) & (tGrid < t1 - 1e-12)
+        mask = inWin & inCycle
+        if np.count_nonzero(mask) < 2:
+            continue
+
+        tw = tGrid[mask]
+        qw = qTot[mask]
+        #if a wrap-around window has a gap > 2*median_dt, keep the contiguous dwell block
+        if len(tw) > 2:
+            dts = np.diff(tw)
+            medDt = float(np.median(dts))
+            jumps = np.where(dts > 5.0 * max(medDt, 1e-12))[0]
+            if len(jumps):
+                tw = tw[:jumps[0] + 1]
+                qw = qw[:jumps[0] + 1]
+        tg = np.interp(tw, cRows[:, 0], cRows[:, tCol])
+        dtTotal = float(tw[-1] - tw[0])
+        if dtTotal <= 0.0:
+            continue
+
+        qDwell = integrate(tw, qw)
+        dTInt = integrate(tw, tb - tg)
+        tgMean = integrate(tw, tg) / dtTotal
+        hCfd = (qDwell / (awet * dTInt)) if abs(dTInt) > 1e-12 else 0.0
+        tFilm = 0.5 * (tb + tgMean)
+        kGas = sutherlandConductivity(tFilm, config)
+        nuS = hCfd * spacing / kGas
+
+        results['Q_DWELL_%s' % (side,)] = qDwell
+        results['H_CFD_%s' % (side,)] = hCfd
+        results['T_FILM_%s' % (side,)] = tFilm
+        results['K_GAS_%s' % (side,)] = kGas
+        results['NU_S_%s' % (side,)] = nuS
+        results['TG_DWELL_%s' % (side,)] = tgMean
+        if pCol is not None:
+            pg = np.interp(tw, cRows[:, 0], cRows[:, pCol])
+            results['P_DWELL_%s' % (side,)] = integrate(tw, pg) / dtTotal
+    return results
 
 
 #----- plots
