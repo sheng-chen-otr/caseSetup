@@ -1,0 +1,120 @@
+# Copyright (c) 2026 Zhi Sheng Chen
+#
+# Licensed under the PolyForm Noncommercial License 1.0.0 (the "License").
+# You may not use this file except in compliance with the License. Any
+# commercial use requires a separate commercial license from the copyright
+# holder.
+#
+# You may obtain a copy of the License at:
+#     https://polyformproject.org/licenses/noncommercial/1.0.0
+#
+# Or see the LICENSE file in the root of this repository.
+#
+# This software is provided "as is", without warranty of any kind, express or
+# implied. See the License for the specific language governing permissions
+# and limitations.
+
+Bootstrap: docker
+From: ubuntu:24.04
+
+%labels
+    Author Zhi Sheng Chen
+    Version OpenFOAM-v2412-cfMesh
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+
+    #base build, MPI (Open MPI 4.1.x ABI matching /opt/amazon/openmpi), Python, ParaView and ffmpeg
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential gcc g++ gfortran cmake flex bison \
+        zlib1g-dev libboost-system-dev libboost-thread-dev libfftw3-dev \
+        libptscotch-dev libscotch-dev libmetis-dev \
+        libopenmpi-dev openmpi-bin \
+        curl wget git ca-certificates gnupg unzip \
+        python3 python3-pip python3-venv \
+        ffmpeg paraview python3-paraview xvfb \
+        libgl1 libglu1-mesa libxrender1 libxt6 libosmesa6 \
+        libxcursor1 libxinerama1 libxrandr2 libxi6 libxft2
+
+    #ESI OpenFOAM v2412 + cfMesh + wmake (linked against Ubuntu 24.04 system Open MPI 4.1.x;
+    #fallback if host EFA ABI requires it: build from source with WM_MPLIB=SYSTEMOPENMPI)
+    curl -fsSL https://dl.openfoam.com/add-debian-repo.sh | bash
+    apt-get update
+    apt-get install -y --no-install-recommends openfoam2412-dev
+
+    #Python dependencies for caseSetup post-processing and AWS / Google reporting
+    pip3 install --no-cache-dir --break-system-packages \
+        numpy scipy matplotlib gspread google-auth google-api-python-client boto3
+
+    #s5cmd for fast parallel S3 transfers on post-cpu
+    S5CMD_VER="2.2.2"
+    curl -fsSL -o /tmp/s5cmd.tar.gz \
+        "https://github.com/peak/s5cmd/releases/download/v${S5CMD_VER}/s5cmd_${S5CMD_VER}_Linux-64bit.tar.gz"
+    tar -xzf /tmp/s5cmd.tar.gz -C /usr/local/bin s5cmd
+    chmod +x /usr/local/bin/s5cmd
+    rm -f /tmp/s5cmd.tar.gz
+
+    #AWS CLI v2 for lightweight S3 and SNS calls inside jobs
+    curl -fsSL -o /tmp/awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+    unzip -q /tmp/awscliv2.zip -d /tmp
+    /tmp/aws/install
+    rm -rf /tmp/aws /tmp/awscliv2.zip
+
+    #OSU Micro-Benchmarks for Gate 4 two-node EFA bandwidth verification
+    OSU_VER="7.3"
+    curl -fsSL -o /tmp/osu.tar.gz \
+        "https://mvapich.cse.ohio-state.edu/download/mvapich/osu-micro-benchmarks-${OSU_VER}.tar.gz"
+    tar -xzf /tmp/osu.tar.gz -C /tmp
+    cd "/tmp/osu-micro-benchmarks-${OSU_VER}"
+    ./configure CC=mpicc CXX=mpicxx --prefix=/opt/osu
+    make -j"$(nproc)"
+    make install
+    ln -sf /opt/osu/libexec/osu-micro-benchmarks/mpi/pt2pt/osu_bw /usr/local/bin/osu_bw
+    ln -sf /opt/osu/libexec/osu-micro-benchmarks/mpi/pt2pt/osu_latency /usr/local/bin/osu_latency
+    cd /
+    rm -rf "/tmp/osu-micro-benchmarks-${OSU_VER}" /tmp/osu.tar.gz
+
+    #pre-bake static OpenFOAM environment so 384 ranks never source etc/bashrc at runtime
+    bash -c '
+    set +u
+    . /usr/lib/openfoam/openfoam2412/etc/bashrc
+    mkdir -p /.singularity.d/env
+    {
+        echo "#static OpenFOAM v2412 environment (generated at container build time)"
+        env | grep -E "^(WM_|FOAM_|MPI_)" | sort | while IFS="=" read -r k v; do
+            case "$k" in
+                WM_PROJECT_USER_DIR) continue ;;
+            esac
+            printf "export %s=%q\n" "$k" "$v"
+        done
+        echo "export WM_PROJECT_USER_DIR=\"\${WM_PROJECT_USER_DIR:-/fsx/of/user-v2412}\""
+        echo "USER_BIN=\"\${WM_PROJECT_USER_DIR}/platforms/linux64GccDPInt32Opt/bin\""
+        echo "USER_LIB=\"\${WM_PROJECT_USER_DIR}/platforms/linux64GccDPInt32Opt/lib\""
+        printf "export PATH=\"\${USER_BIN}:%s\"\n" "$PATH"
+        printf "export LD_LIBRARY_PATH=\"/opt/amazon/openmpi/lib:/opt/amazon/openmpi/lib64:/opt/amazon/efa/lib:/opt/amazon/efa/lib64:\${USER_LIB}:%s\"\n" "${LD_LIBRARY_PATH:-}"
+    } > /.singularity.d/env/91-openfoam.sh
+    chmod 0755 /.singularity.d/env/91-openfoam.sh
+    '
+
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    export OMPI_MCA_btl="^openib"
+    export WM_PROJECT_USER_DIR="${WM_PROJECT_USER_DIR:-/fsx/of/user-v2412}"
+
+%test
+    set -eu
+    rhoPimpleFoam -help >/dev/null
+    cartesianMesh -help >/dev/null
+    wmake -help >/dev/null
+    pvbatch --version >/dev/null
+    ffmpeg -version >/dev/null
+    s5cmd version >/dev/null
+    test -x /usr/local/bin/osu_bw && test -x /usr/local/bin/osu_latency
+    python3 -c "import paraview.simple; print('paraview ok')"
+    python3 -c "import numpy, gspread, google.oauth2, googleapiclient, boto3; print('python deps ok')"

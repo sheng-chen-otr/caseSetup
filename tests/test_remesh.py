@@ -297,3 +297,75 @@ def test_predeform_prep_apply_and_graft_preserves_points0(tmp_path, repo_root, m
         assert '(moved-to-start)' in (pm / 'points').read_text()
         assert 'points0;' in (pm / 'points0').read_text()
         assert '(moved-to-start)' not in (pm / 'points0').read_text()
+
+
+def test_prune_old_times_preserves_zero_and_mesh_anchor(tmp_path, repo_root, monkeypatch):
+    rr = _remeshRun(repo_root)
+    _fakeCase(tmp_path)
+    (tmp_path / 'system' / 'controlDict').write_text('endTime 1;\ndeltaT 1e-4;\npurgeWrite 2;\n')
+    monkeypatch.chdir(tmp_path)
+
+    #Create 0/, 0.01 (old mesh anchor), 0.02 (new mesh anchor), 0.03, 0.04, 0.05
+    for t in ('0.01', '0.02', '0.03', '0.04', '0.05'):
+        _writeTime(tmp_path, t, '90.0')
+    for k in range(2):
+        for anchor, seg in (('0.01', 'seg02'), ('0.02', 'seg01')):
+            pm = tmp_path / ('processor%d' % k) / anchor / 'polyMesh'
+            pm.mkdir(parents=True, exist_ok=True)
+            (pm / 'faces').write_text('faces')
+            (pm / 'remeshSegment').write_text(seg + '\n')
+
+    removed = rr.pruneOldTimes()
+    #Latest 2 non-zero are 0.04, 0.05; latest mesh anchor <= 0.04 is 0.02 (must be kept!); 0/ kept.
+    #So 0.01 and 0.03 are pruned.
+    assert removed == ['0.01', '0.03']
+    for k in range(2):
+        proc = tmp_path / ('processor%d' % k)
+        assert (proc / '0').is_dir()
+        assert (proc / '0.02').is_dir()
+        assert (proc / '0.04').is_dir()
+        assert (proc / '0.05').is_dir()
+        assert not (proc / '0.01').exists()
+        assert not (proc / '0.03').exists()
+
+    #purgeWrite 0 does nothing
+    (tmp_path / 'system' / 'controlDict').write_text('endTime 1;\ndeltaT 1e-4;\npurgeWrite 0;\n')
+    assert rr.pruneOldTimes() == []
+
+
+def test_end_of_run_uses_actual_step_not_max_delta_t(tmp_path, repo_root, monkeypatch):
+    #MAX_DT = 1e-2 is ~15 deg at 4.167 Hz; a segment boundary in the last 10 deg must still map, not finish
+    rr = _remeshRun(repo_root)
+    _fakeCase(tmp_path)
+    (tmp_path / 'system' / 'remeshSegments').write_text('#test\nseg01 0 350\nseg02 350 360\n')
+    (tmp_path / 'system' / 'controlDict').write_text(
+        'FoamFile {}\nendTime 0.24;\ndeltaT 1e-06;\nmaxDeltaT 1e-02;\nadjustTimeStep yes;\n')
+    monkeypatch.chdir(tmp_path)
+
+    _writeTime(tmp_path, '0.2333', '350.0')
+    for k in range(2):
+        (tmp_path / ('processor%d' % k) / '0.2333' / 'uniform' / 'time').write_text(
+            'value 0.2333;\ndeltaT 5e-05;\ndeltaT0 5e-05;\n')
+    assert rr.nextStep() == 'map seg02 0.2333'
+
+    #missing uniform/time falls back to controlDict deltaT (1e-6), never maxDeltaT (1e-2)
+    timeFile = tmp_path / 'processor0' / '0.2333' / 'uniform' / 'time'
+    savedTime = timeFile.read_text()
+    timeFile.unlink()
+    assert rr.lastTimeStep(str(tmp_path / 'processor0'), '0.2333', str(tmp_path / 'system' / 'controlDict')) == pytest.approx(1e-6)
+    assert rr.nextStep() == 'map seg02 0.2333'
+    timeFile.write_text(savedTime)
+
+    for k in range(2):
+        mapped = tmp_path / 'meshes' / 'seg02' / ('processor%d' % k) / '0.2333'
+        mapped.mkdir(parents=True)
+        for field in ['p', 'U', 'rho']:
+            (mapped / field).write_text('mapped %s\n' % field)
+    rr.graft('seg02', '0.2333', '1e-06')
+    assert rr.nextStep() == 'solve seg02 0.2333'
+
+    _writeTime(tmp_path, '0.23997', '359.95')
+    for k in range(2):
+        (tmp_path / ('processor%d' % k) / '0.23997' / 'uniform' / 'time').write_text(
+            'value 0.23997;\ndeltaT 5e-05;\ndeltaT0 5e-05;\n')
+    assert rr.nextStep() == 'done'

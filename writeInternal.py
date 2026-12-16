@@ -4237,6 +4237,7 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                                                               ('regionType', 'patch;'), ('name', '%s;' % (zone.patch)),
                                                               ('operation', 'areaAverage;'), ('fields', '(p);'),
                                                               ('writeFields', 'false;')]))
+        chamberWeight = ''.join(fullCaseSetupDict.get('MESH_MOTION', {}).get('CHAMBER_WEIGHT_FIELD', [''])).strip()
         for ch in motionInfo.get('chambers') or []:
             fos.append(functionObject(ch['foName'], [
                 ('type', 'volFieldValue;'),
@@ -4247,6 +4248,17 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                 ('fields', '(p);' if incompressible else '(p T rho);'),
                 ('writeFields', 'false;'),
             ]))
+            if chamberWeight and not incompressible:
+                fos.append(functionObject('chamberMass_%s' % (ch['label']), [
+                    ('type', 'volFieldValue;'),
+                    ('libs', '(fieldFunctionObjects);'),
+                    ('regionType', 'cellZone;'),
+                    ('name', '%s;' % (ch['name'])),
+                    ('operation', 'weightedVolAverage;'),
+                    ('weightField', '%s;' % (chamberWeight)),
+                    ('fields', '(p T);'),
+                    ('writeFields', 'false;'),
+                ]))
     for s in (samples or []):
         if s['writeFields'] and s['writeControl'] == 'timeStep':
             print('\t\tNOTE: [%s] WRITE_FIELDS yes with WRITE_CONTROL timeStep writes %s fields every %d step(s)'
@@ -5180,7 +5192,7 @@ def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy', c
     if chambers is None and motionInfo:
         chambers = motionInfo.get('chambers')
     porNames = [stripExt(g) for g in (geomDict or {}) if stripExt(g).startswith('POR-')]
-    startAngle = motionInfo['startAngle'] if motionInfo else None
+    startAngle = motionInfo.get('startAngle') if motionInfo else None
     meshAngles = motionInfo.get('meshAngles') if motionInfo else None
     firstAngle = meshAngles[0] if meshAngles else startAngle
     actions = _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, firstAngle, porNames)
@@ -5397,8 +5409,8 @@ def writeMeshSignature(mesher='snappy'):
 
 
 #settings of the cluster (environment, launcher, post job), kept out of GLOBAL_COMPUTE_SETUP (per run settings)
-CLUSTER_KEYS = ['ACCOUNT', 'MODULES', 'MPI_RUN', 'PARTITION', 'POST_MODULES', 'POST_MEM', 'POST_ENV', 'POST_CONFIG',
-                'PVBATCH', 'GSHEET', 'COPY_BACK']
+CLUSTER_KEYS = ['ACCOUNT', 'MODULES', 'MPI_RUN', 'PARTITION', 'POST_PARTITION', 'POST_MODULES', 'POST_MEM',
+                'POST_ENV', 'POST_CONFIG', 'PVBATCH', 'GSHEET', 'COPY_BACK', 'LOCAL_SCRATCH']
 
 
 def clusterSettings(fullCaseSetupDict):
@@ -5496,6 +5508,118 @@ def _cfmeshRunSteps(cfg, skipSteps, runDict):
     return steps
 
 
+def _localScratchBlock(saveRestart=True, gsheet=True):
+    #Single-node Slurm jobs stage the case into $SLURM_TMPDIR (node-local NVMe, zero Lustre file quota)
+    #and pack processor* + meshes into a single restart.tar on exit/SIGTERM. Local and multi-node runs
+    #stay in place (unpacking restart.tar if present from a prior Slurm run).
+    tarBlock = (
+        '        local tarItems="";\n'
+        '        for item in processor* meshes; do if [ -e "$item" ]; then tarItems="$tarItems $item"; fi; done;\n'
+        '        if [ -n "$tarItems" ]; then\n'
+        '            tar -cf "$ORIG_DIR/.restart.tar.tmp" $tarItems && mv -f "$ORIG_DIR/.restart.tar.tmp" "$ORIG_DIR/restart.tar" && rm -rf "$ORIG_DIR"/processor* "$ORIG_DIR/meshes";\n'
+        '        fi;\n'
+        '        for f in system/controlDict constant/dynamicMeshDict; do if [ -f "$f" ]; then cp -f "$f" "$ORIG_DIR/$f"; fi; done;\n'
+    ) if saveRestart else (
+        '        if [ -f system/controlDict.solve ]; then cp -f system/controlDict.solve system/controlDict; fi;\n'
+    )
+    localRestore = '' if saveRestart else '    elif [ -f system/controlDict.solve ]; then cp -f system/controlDict.solve system/controlDict;\n'
+    return (
+        'ORIG_DIR="$(pwd)"; STAGE_DIR="";\n'
+        'if [ -f "$ORIG_DIR/.meshDone" ] && [ -s "$ORIG_DIR/.meshDone" ] && [ -f "$ORIG_DIR/system/meshSignature" ] && ! cmp -s "$ORIG_DIR/system/meshSignature" "$ORIG_DIR/.meshDone"; then\n'
+        '    echo \'ERROR: the mesh is older than the setup (geometry, snappy dicts or motion zones changed since it was made): rm -rf processor* restart.tar .meshDone and run again to remesh\'; exit 1;\n'
+        'fi;\n'
+        + ('if [ ! -f "$ORIG_DIR/.meshDone" ] && [ -f "$ORIG_DIR/restart.tar" ]; then rm -f "$ORIG_DIR/restart.tar"; fi;\n' if saveRestart else '') +
+        '_stage_back() {\n'
+        '    local rc=$?;\n'
+        '    trap - EXIT TERM;\n'
+        '    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then\n'
+        '        echo "syncing results back to $ORIG_DIR...";\n'
+        '        cd "$STAGE_DIR" || return $rc;\n'
+        + tarBlock +
+        '        for f in .meshDone .steadyInitDone .cpuInfo .remeshState log.*; do if [ -e "$f" ]; then cp -af "$f" "$ORIG_DIR/"; fi; done;\n'
+        '        for d in postProcessing EnSight EnSightMotion; do if [ -d "$d" ]; then rm -rf "$ORIG_DIR/$d" && cp -a "$d" "$ORIG_DIR/"; fi; done;\n'
+        '        cd "$ORIG_DIR";\n'
+        + localRestore +
+        '    fi;\n'
+        + ('    if [ $rc -ne 0 ] && command -v _gsheet_status >/dev/null 2>&1; then _gsheet_status "Failed ($GSHEET_STAGE)"; fi;\n' if gsheet else '') +
+        '    return $rc;\n'
+        '}\n'
+        'trap \'_stage_back\' EXIT; trap \'exit 143\' TERM;\n'
+        'if [ -n "$SLURM_JOB_ID" ] && [ "${SLURM_NNODES:-1}" -eq 1 ] && [ -n "$SLURM_TMPDIR" ] && [ -d "$SLURM_TMPDIR" ]; then\n'
+        '    STAGE_DIR="$SLURM_TMPDIR/case_${SLURM_JOB_ID}"; mkdir -p "$STAGE_DIR";\n'
+        '    echo "staging case into $STAGE_DIR...";\n'
+        '    for item in system constant 0 fullCaseSetupDict internalSetup .meshDone .steadyInitDone .cpuInfo .remeshState postProcessing; do\n'
+        '        if [ -e "$ORIG_DIR/$item" ]; then cp -aL "$ORIG_DIR/$item" "$STAGE_DIR/"; fi;\n'
+        '    done;\n'
+        '    for f in "$ORIG_DIR"/log.*; do if [ -e "$f" ]; then cp -af "$f" "$STAGE_DIR/"; fi; done;\n'
+        '    if [ -f "$ORIG_DIR/restart.tar" ]; then\n'
+        '        echo "unpacking restart.tar into $STAGE_DIR...";\n'
+        '        tar -xf "$ORIG_DIR/restart.tar" -C "$STAGE_DIR" || exit 1;\n'
+        '    else\n'
+        '        if [ -d "$ORIG_DIR/meshes" ]; then cp -aL "$ORIG_DIR/meshes" "$STAGE_DIR/"; fi;\n'
+        '        for item in "$ORIG_DIR"/processor*; do if [ -e "$item" ]; then cp -a "$item" "$STAGE_DIR/"; fi; done;\n'
+        '    fi;\n'
+        '    cd "$STAGE_DIR" || exit 1;\n'
+        'elif [ -f "$ORIG_DIR/restart.tar" ] && [ ! -d "$ORIG_DIR/processor0" ]; then\n'
+        '    echo "unpacking restart.tar...";\n'
+        '    tar -xf "$ORIG_DIR/restart.tar" -C "$ORIG_DIR" && rm -f "$ORIG_DIR/restart.tar" || exit 1;\n'
+        'fi;'
+    )
+
+
+def _timeoutTrapBlock():
+    #pre-timeout USR1 handler: request stopAt writeNow, wait for solver exit, sync checkpoint, notify SNS, exit 124
+    return (
+        'SOLVER_PID=""; TIMED_OUT=0;\n'
+        '_set_stop_at() {\n'
+        '    if command -v foamDictionary >/dev/null 2>&1; then\n'
+        '        foamDictionary system/controlDict -entry stopAt -set "$1" > /dev/null 2>&1 && return 0;\n'
+        '    fi;\n'
+        '    sed -i \'s/^\\([[:space:]]*stopAt[[:space:]]*\\)[^;]*;/\\1\'"$1"\';/\' system/controlDict;\n'
+        '}\n'
+        'onTimeout() {\n'
+        '    TIMED_OUT=1;\n'
+        '    echo "SIGUSR1 received: requesting clean stopAt writeNow...";\n'
+        '    _set_stop_at writeNow;\n'
+        '    if [ -n "$SOLVER_PID" ] && kill -0 "$SOLVER_PID" 2>/dev/null; then\n'
+        '        echo "waiting for solver PID $SOLVER_PID to write and exit...";\n'
+        '        wait "$SOLVER_PID" || true;\n'
+        '    fi;\n'
+        '    _set_stop_at endTime;\n'
+        '    if [ -n "${AWS_S3_CASE_URI:-}" ]; then\n'
+        '        if command -v aws >/dev/null 2>&1; then\n'
+        '            for f in summary.csv system/controlDict constant/dynamicMeshDict log.*; do\n'
+        '                if [ -f "$f" ]; then aws s3 cp "$f" "${AWS_S3_CASE_URI}/$f" --only-show-errors || true; fi;\n'
+        '            done;\n'
+        '            if [ -d postProcessing ]; then aws s3 sync postProcessing "${AWS_S3_CASE_URI}/postProcessing" --only-show-errors || true; fi;\n'
+        '        fi;\n'
+        '        if [ -d processor0 ]; then\n'
+        '            local latestTime="";\n'
+        '            latestTime=$(ls -1 processor0 2>/dev/null | grep -E \'^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$\' | sort -g | tail -n 1);\n'
+        '            if [ -n "$latestTime" ]; then\n'
+        '                for d in processor*; do\n'
+        '                    if [ -d "$d/$latestTime" ]; then\n'
+        '                        if command -v s5cmd >/dev/null 2>&1; then\n'
+        '                            s5cmd cp "$d/$latestTime/*" "${AWS_S3_CASE_URI}/$d/$latestTime/" || true;\n'
+        '                        elif command -v aws >/dev/null 2>&1; then\n'
+        '                            aws s3 sync "$d/$latestTime" "${AWS_S3_CASE_URI}/$d/$latestTime" --only-show-errors || true;\n'
+        '                        fi;\n'
+        '                    fi;\n'
+        '                done;\n'
+        '            fi;\n'
+        '        fi;\n'
+        '    fi;\n'
+        '    if [ -n "${AWS_SNS_TOPIC:-}" ] && command -v aws >/dev/null 2>&1; then\n'
+        '        aws sns publish --topic-arn "$AWS_SNS_TOPIC" --subject "caseSetup budget-cap checkpoint" '
+        '--message "Job ${SLURM_JOB_ID:-local} in $(pwd) hit pre-timeout SIGUSR1, saved checkpoint and exited cleanly." > /dev/null 2>&1 || true;\n'
+        '    fi;\n'
+        '    if command -v _gsheet_status >/dev/null 2>&1; then _gsheet_status "Timed out (checkpoint)"; fi;\n'
+        '    exit 124;\n'
+        '}\n'
+        'trap onTimeout USR1;'
+    )
+
+
 def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=None, fanNames=None, motionInfo=None,
                         warmStart=None, samples=None):
     #writing runScript, postScript, motionCheckScript and submitScript from clusterDict
@@ -5548,6 +5672,9 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
         sys.exit('ERROR! CLUSTER_ENVIRONMENT COPY_BACK must be True or False!')
     if copyBack == 'false':
         skipSteps.append('copyBack')
+    localScratch = ''.join(cluster.get('LOCAL_SCRATCH', ['True'])).strip().lower() or 'true'
+    if localScratch not in ('true', 'false'):
+        sys.exit('ERROR! CLUSTER_ENVIRONMENT LOCAL_SCRATCH must be True or False!')
     if export == 'none':
         skipSteps += ['images', 'movies']
     scripts = [('run', 'runScript'), ('post', 'postScript'), ('submit', 'submitScript')]
@@ -5571,6 +5698,7 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                    '<FREQ>': ''.join(fullCaseSetupDict.get('GLOBAL_CONTROL', {}).get('FREQ', [''])),
                    '<MASS_FIX>': 'yes' if getFlow(fullCaseSetupDict) == 'compressible' else 'no',
                    '<REMESH_DT>': ''.join(fullCaseSetupDict.get('MESH_MOTION', {}).get('REMESH_DT', [''])),
+                   '<MAX_CO>': ''.join(fullCaseSetupDict.get('GLOBAL_CONTROL', {}).get('MAX_CO', ['10'])).strip() or '10',
                    '<WARM_ZONE>': warmStart['zone'] if warmStart else '',
                    '<WARM_T>': '%.9g %.9g' % tuple(warmStart['T']) if warmStart else ''}
     #slurm header from GLOBAL_COMPUTE_SETUP and CLUSTER_ENVIRONMENT, job name defaults to the case directory name
@@ -5587,6 +5715,9 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     #POST_MEM blank: no memory request for the post job (nodes without RealMemory in slurm.conf reject any --mem)
     extraHeader = ['#SBATCH --%s=%s' % (option, ' '.join(compute.get(key, ['']))) for key, option in
                    (('PARTITION', 'partition'), ('NODELIST', 'nodelist')) if ''.join(compute.get(key, [''])).strip()]
+    postPartition = ''.join(compute.get('POST_PARTITION', [''])).strip()
+    postExtraHeader = (['#SBATCH --partition=%s' % (postPartition), '#SBATCH --requeue']
+                       if postPartition else extraHeader)
     #EXCLUSIVE False: share the node (small meshes on few cores), --mem=0 (all node memory) replaced by MEM_PER_CPU
     #(blank: the cluster default per core)
     exclusive = ''.join(compute.get('EXCLUSIVE', ['True'])).strip().lower() or 'true'
@@ -5633,6 +5764,59 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
         if section == 'run' and steadyInitStep:
             script = script.replace('if [ ! -f processor0/0/p ]; then',
                                     'if [ ! -f processor0/0/p ]; then rm -f .steadyInitDone;', 1)
+        if localScratch == 'true' and section in ('run', 'motionCheck'):
+            stageBlock = _localScratchBlock(saveRestart=(section == 'run'), gsheet=(gsheet == 'true'))
+            script = script.replace('cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}" || exit 1;',
+                                    'cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}" || exit 1;\n' + stageBlock, 1)
+            if section == 'run':
+                script = script.replace(
+                    "trap 'rc=$?; if [ $rc -ne 0 ]; then _gsheet_status \"Failed ($GSHEET_STAGE)\"; fi' EXIT;",
+                    '', 1)
+                script = '\n'.join(
+                    new for line in script.split('\n') for new in
+                    ([line, '#SBATCH --signal=TERM@300'] if line.startswith('#SBATCH --time=') else [line])
+                )
+            else:
+                script = script.replace("trap 'cp system/controlDict.solve system/controlDict' EXIT TERM; ", '', 1)
+        if postPartition and section == 'run':
+            if '#SBATCH --signal=TERM@300' in script:
+                script = script.replace('#SBATCH --signal=TERM@300', '#SBATCH --signal=B:USR1@600', 1)
+            else:
+                script = '\n'.join(
+                    new for line in script.split('\n') for new in
+                    ([line, '#SBATCH --signal=B:USR1@600'] if line.startswith('#SBATCH --time=') else [line])
+                )
+            trapBlock = _timeoutTrapBlock()
+            if localScratch == 'true':
+                script = script.replace(stageBlock, stageBlock + '\n' + trapBlock, 1)
+            else:
+                script = script.replace('cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}" || exit 1;',
+                                        'cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}" || exit 1;\n' + trapBlock, 1)
+            script = script.replace(
+                'if [ $rc -ne 0 ]; then _gsheet_status "Failed ($GSHEET_STAGE)"; fi',
+                'if [ $rc -ne 0 ] && [ "${TIMED_OUT:-0}" != "1" ]; then _gsheet_status "Failed ($GSHEET_STAGE)"; fi')
+            script = script.replace(
+                'if [ $rc -ne 0 ] && command -v _gsheet_status',
+                'if [ $rc -ne 0 ] && [ "${TIMED_OUT:-0}" != "1" ] && command -v _gsheet_status')
+            script = script.replace(
+                "$RUN <SOLVER> -parallel > log.<SOLVER> 2>&1; if [ $? != 0 ]; then echo '<SOLVER> failed'; exit 1; fi;",
+                "$RUN <SOLVER> -parallel > log.<SOLVER> 2>&1 & SOLVER_PID=$!; wait \"$SOLVER_PID\"; rc=$?; SOLVER_PID=\"\"; if [ $rc != 0 ]; then echo '<SOLVER> failed'; exit 1; fi;")
+        if postPartition and section == 'submit':
+            script = script.replace(
+                'jid=$(sbatch --parsable runScript) || exit 1;',
+                'jid=$(sbatch --parsable --signal=B:USR1@600 runScript) || exit 1;')
+            script = script.replace(
+                'jid=$(sbatch --parsable --dependency=afterok:$jid motionCheckScript) || exit 1;',
+                'jid=$(sbatch --parsable --kill-on-invalid-dep=yes --dependency=afterok:$jid motionCheckScript) || exit 1;')
+            script = script.replace(
+                'jid=$(sbatch --parsable --dependency=afterok:$jid postScript --mesh) || exit 1;',
+                'jid=$(sbatch --parsable --requeue --partition=<POST_PARTITION> --kill-on-invalid-dep=yes --dependency=afterok:$jid postScript --mesh) || exit 1;')
+            script = script.replace(
+                'jid=$(sbatch --parsable postScript) || exit 1;',
+                'jid=$(sbatch --parsable --requeue --partition=<POST_PARTITION> postScript) || exit 1;')
+            script = script.replace(
+                'jid=$(sbatch --parsable --dependency=afterok:$jid postScript) || exit 1;',
+                'jid=$(sbatch --parsable --requeue --partition=<POST_PARTITION> --kill-on-invalid-dep=yes --dependency=afterok:$jid postScript) || exit 1;')
         for key, val in replaceDict.items():
             script = script.replace(key, val)
         script = script.replace('module --force purge; module load ;', '').replace('module load ;', '')
@@ -5646,12 +5830,13 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                                ([line, '#SBATCH --cpus-per-task=%s' % (cpusPerTask)] if line.startswith('#SBATCH --ntasks=') else [line]))
             script = script.replace('export UCX_VFS_ENABLE=n;', 'export UCX_VFS_ENABLE=n; export SRUN_CPUS_PER_TASK=%s OMP_NUM_THREADS=1;'
                                     % (cpusPerTask))
-        if extraHeader:
+        secExtraHeader = postExtraHeader if section == 'post' else extraHeader
+        if secExtraHeader:
             out, added = [], False
             for line in script.split('\n'):
                 out.append(line)
                 if not added and line.startswith('#SBATCH --job-name='):
-                    out += extraHeader
+                    out += secExtraHeader
                     added = True
             script = '\n'.join(out)
         with open(scriptName, 'w', newline='\n') as f:

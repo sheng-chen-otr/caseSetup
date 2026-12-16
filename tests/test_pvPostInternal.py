@@ -200,7 +200,96 @@ def test_movies_frames_and_command(tmp_path, monkeypatch):
 
 
 def test_zone_blocks():
-    #porous cellZones are separate EnSight parts ('-' removed); patches and internalMesh are not zones
-    blocks = ['internalMesh', 'PORwool', 'PORmatrix', 'REGNmatrix', 'WALLchamber_hot', 'MOVEdisplacer_top']
+    #porous cellZones are separate EnSight parts ('-' removed); patches, chambers and internalMesh are not porous zones
+    blocks = ['internalMesh', 'PORwool', 'PORmatrix', 'REGNmatrix', 'hotChamber', 'coldChamber',
+              'SMPprobe', 'WALLchamber_hot', 'MOVEdisplacer_top']
     assert pvPostInternal.zoneBlocks(blocks) == ['PORwool', 'PORmatrix', 'REGNmatrix']
     assert pvPostInternal.zoneBlocks(['internalMesh', 'WALLchamber_liner']) == []
+
+
+def test_fluid_zone_blocks_and_selectors(tmp_path):
+    #measurement cellZones (hotChamber, coldChamber, SMP volume) belong to the fluid volume, not surface patches,
+    #while porous zone outlines stay limited to POR/REGN
+    blocks = ['internalMesh', 'PORregen', 'hotChamber', 'coldChamber', 'SMPbox',
+              'WALLchamber_hot', 'WALLchamber_cold', 'MOVEdisplacer_top']
+    porous = pvPostInternal.zoneBlocks(blocks)
+    fluid = pvPostInternal.fluidZoneBlocks(blocks)
+    assert porous == ['PORregen']
+    assert fluid == ['PORregen', 'hotChamber', 'coldChamber', 'SMPbox']
+    assert pvPostInternal.fluidSelectors(blocks, fluid) == [
+        '/Root/internalMesh', '/Root/PORregen', '/Root/hotChamber', '/Root/coldChamber', '/Root/SMPbox'
+    ]
+    #keyword 'chamber' matches WALLchamber_* patches only, never the hotChamber / coldChamber cellZones
+    assert pvPostInternal.patchSelectors(blocks, fluid, ['chamber']) == [
+        '/Root/WALLchamber_hot', '/Root/WALLchamber_cold'
+    ]
+    assert pvPostInternal.patchSelectors(blocks, fluid, ['MOVE']) == ['/Root/MOVEdisplacer_top']
+
+    #when all cells are zoned, foamToEnsight may omit internalMesh: fluidSelectors must not emit a missing block
+    noInternal = ['PORregen', 'hotChamber', 'coldChamber', 'WALLchamber_hot']
+    fluidNoInt = pvPostInternal.fluidZoneBlocks(noInternal)
+    assert pvPostInternal.fluidSelectors(noInternal, fluidNoInt) == [
+        '/Root/PORregen', '/Root/hotChamber', '/Root/coldChamber'
+    ]
+
+
+def test_fluid_zone_discovery_from_config_toposet_and_polymesh(tmp_path):
+    #custom cellZones discovered from CHAMBERS_RESOLVED, system/topoSetDict (incl. nested sourceInfo), and polyMesh/cellZones
+    (tmp_path / 'system').mkdir()
+    (tmp_path / 'system' / 'topoSetDict').write_text(
+        'FoamFile { version 2.0; format ascii; class dictionary; object topoSetDict; }\n'
+        'actions\n(\n'
+        '    // { name commentedOut; type cellZoneSet; action new; }\n'
+        '    { name moveFace; type faceZoneSet; action new; source setToFaceZone; faceSet moveSet; }\n'
+        '    { name customAvg; type cellZoneSet; action new; source setToCellZone; set customAvgSet; }\n'
+        '    {\n'
+        '        type cellZoneSet;\n'
+        '        name "nested-zone";\n'
+        '        action new;\n'
+        '        sourceInfo { set nestedSet; }\n'
+        '    }\n'
+        ');\n'
+    )
+    polyDir = tmp_path / 'processor0' / 'constant' / 'polyMesh'
+    polyDir.mkdir(parents=True)
+    (polyDir / 'cellZones').write_text(
+        'FoamFile { version 2.0; format ascii; class regIOobject; object cellZones; }\n'
+        '1\n(\npolyMeshAvg\n{\n    type cellZone;\n    cellLabels List<label> 2(0 1);\n}\n)\n'
+    )
+    config = _setup('[CHAMBERS_RESOLVED]\nhotSpace = chamber_hot WALL_hot MOVE_top\n')
+    blocks = ['internalMesh', 'hotSpace', 'customAvg', 'nestedzone', 'polyMeshAvg',
+              'commentedOut', 'moveFace', 'WALLhot']
+    fluid = pvPostInternal.fluidZoneBlocks(blocks, caseDir=str(tmp_path), config=config)
+    assert fluid == ['hotSpace', 'customAvg', 'nestedzone', 'polyMeshAvg']
+    assert pvPostInternal.zoneBlocks(blocks) == []
+    assert pvPostInternal.patchSelectors(blocks, fluid, ['hot', 'custom', 'nested', 'poly']) == ['/Root/WALLhot']
+
+
+def test_gas_volume_selectors_and_empty_error():
+    created = {}
+
+    class FakeBlock:
+        def __init__(self, Input):
+            self.Input = Input
+            self.Selectors = None
+
+    class FakePVS:
+        def ExtractBlock(self, Input):
+            obj = FakeBlock(Input)
+            created['extract'] = obj
+            return obj
+
+        def MergeBlocks(self, Input):
+            created['merged'] = Input
+            return 'MERGED'
+
+        def CellDatatoPointData(self, Input):
+            return ('POINTS', Input)
+
+    out = pvPostInternal.gasVolume(FakePVS(), 'READER', ['hotChamber', 'coldChamber'],
+                                   points=True, blocks=['hotChamber', 'coldChamber', 'WALL_hot'])
+    assert out == ('POINTS', 'MERGED')
+    assert created['extract'].Selectors == ['/Root/hotChamber', '/Root/coldChamber']
+
+    with pytest.raises(SystemExit):
+        pvPostInternal.gasVolume(FakePVS(), 'READER', [], points=False, blocks=['WALL_hot'])

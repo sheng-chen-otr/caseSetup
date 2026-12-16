@@ -249,8 +249,8 @@ def test_internal_templates_load(repo_root):
     for section in ['DEFAULTS', 'TITLES', 'GEOMETRY', 'GLOBAL_CONTROL', 'GLOBAL_SIM_CONTROL',
                     'GLOBAL_MATERIAL', 'GLOBAL_REFINEMENT', 'GLOBAL_COMPUTE_SETUP']:
         assert section in defaults
-    assert defaults['GLOBAL_SIM_CONTROL']['TURB_MODEL'] == ['laminar']
-    assert defaults['GLOBAL_MATERIAL']['TRANSPORT'] == ['const']
+    assert defaults['GLOBAL_SIM_CONTROL']['TURB_MODEL'] == ['kosst']
+    assert defaults['GLOBAL_MATERIAL']['TRANSPORT'] == ['sutherland']
 
 
 def test_findFromSections_keeps_valid_from_drops_orphan():
@@ -276,7 +276,7 @@ def test_move_pids_in_wall_files_become_sections(repo_root):
     piston = w['MOVE-piston']
     assert list(piston) == [key for key, val in moveItems if key not in internalSetup.FROM_UNUSED]
     assert piston['FROM'] == ['WALL-chamber-full-system'] and piston['ZONE_PIDS'] == ['MOVE-piston']
-    assert piston['MOTION_COLUMN'] == ['piston'] and piston['TDC_CLEARANCE'] == ['0.002']
+    assert piston['MOTION_COLUMN'] == ['piston'] and piston['TDC_CLEARANCE'] == ['0.001']
     assert not internalSetup.addPidBodies(w, bodies, ['WALL-chamber-full-system'], moveItems)
     #two files with the same MOVE- PID
     with pytest.raises(SystemExit):
@@ -325,7 +325,7 @@ def test_scripts_slurm_header_and_placeholders(tmp_path, monkeypatch, repo_root)
         assert re.search(r'<[A-Z_]+>', text) is None
     run = (case / 'runScript').read_text()
     assert '#SBATCH --account=def-account' in run and '#SBATCH --ntasks=192' in run
-    assert '#SBATCH --job-name=engineRun01\n' in run and '#SBATCH --time=0-12:00' in run
+    assert '#SBATCH --job-name=engineRun01\n' in run and '#SBATCH --time=0-4:00' in run
     assert 'module load StdEnv/2023 gcc/12.3 openmpi/4.1.5 openfoam/v2412' in run
     assert 'NP=4' in run and '$RUN snappyHexMesh' in run
     assert "reorderFaceZones.py' motion_a motion_b" in run
@@ -433,15 +433,15 @@ def test_post_script_and_chaining(tmp_path, monkeypatch, repo_root):
     case = _writeScripts(tmp_path, monkeypatch, repo_root, ['motion_a'])
     post = (case / 'postScript').read_text()
     assert '#SBATCH --job-name=engineRun01_post' in post and '#SBATCH --ntasks=1' in post
-    assert '#SBATCH --cpus-per-task=8' in post and '#SBATCH --mem=32G' in post and '#SBATCH --time=0-03:00' in post
+    assert '#SBATCH --cpus-per-task=8' in post and '#SBATCH --mem=32G' in post and '#SBATCH --time=0-02:00' in post
     assert 'module load StdEnv/2023 python/3.11 scipy-stack paraview/5.13.1 ffmpeg' in post
     #summary, gsheet, images, videos in order, from the repo
     assert (post.index("/opt/caseSetup/postUtilities/postInternal.py'")
             < post.index("/opt/caseSetup/postUtilities/gsheetInternal.py') > log.gsheetInternal")
-            < post.index("pvbatch --force-offscreen-rendering '/opt/caseSetup/postUtilities/pvPostInternal.py' > log.pvPostInternal")
+            < post.index("pvbatch --force-offscreen-rendering '/opt/caseSetup/postUtilities/pvPostInternal.py') > log.pvPostInternal")
             < post.index("/opt/caseSetup/postUtilities/imagesToMovies.py' > log.imagesToMovies"))
     #motion cases: postScript --mesh makes the mesh images and videos of the dry run, submitScript --check chains it
-    assert "pvPostInternal.py' --mesh > log.pvPostMesh" in post and '--imageDir postProcessing/meshImages' in post
+    assert "pvPostInternal.py' --mesh) > log.pvPostMesh" in post and '--imageDir postProcessing/meshImages' in post
     assert post.index('"--mesh"') < post.index('log.postInternal')
     #no post environment set: nothing activated, settings from the default folder
     assert post.count('(if [ -n "" ]; then source /bin/activate; fi; export CASESETUP_CONFIG=;') == 3
@@ -450,7 +450,7 @@ def test_post_script_and_chaining(tmp_path, monkeypatch, repo_root):
     assert submit.index('motionCheckScript)') < submit.index('postScript --mesh)') < submit.index('"--post"')
     motion = (case / 'motionCheckScript').read_text()
     assert "-name EnSightMotion -fields '(none)'" in motion and motion.index('EnSightMotion') < motion.index('motion check done')
-    assert "checkMesh -parallel -time '0.0125,0.025,0.0375,0.05,0.0625,0.075,0.0875,0.1'" in motion
+    assert "checkMesh -parallel -time '0.0299976002,0.0599952004,0.0899928006,0.119990401,0.149988001,0.179985601,0.209983201,0.239980802'" in motion
     submit = (case / 'submitScript').read_text()
     #runScript then postScript after it, --post alone, --noPost without
     assert 'jid=$(sbatch --parsable --dependency=afterok:$jid postScript)' in submit
@@ -713,6 +713,10 @@ def test_relaxation_only_with_outer_correctors(tmp_path, monkeypatch, repo_root)
     monkeypatch.chdir(tmp_path)
     writeInternal.writeNumericsInternal(templateLoc, full)
     text = (tmp_path / 'system/fvSolution').read_text()
+    assert 'nOuterCorrectors 20;' in text and 'relaxationFactors' not in text and '<RELAXATION>' not in text
+    full['GLOBAL_SIM_CONTROL']['N_OUTER_CORR'] = ['1']
+    writeInternal.writeNumericsInternal(templateLoc, full)
+    text = (tmp_path / 'system/fvSolution').read_text()
     assert 'nOuterCorrectors 1;' in text and 'relaxationFactors' not in text and '<RELAXATION>' not in text
     full['GLOBAL_SIM_CONTROL']['N_OUTER_CORR'] = ['3']
     #transient, RELAX_* auto: no under-relaxation (it breaks the gas energy balance)
@@ -743,7 +747,7 @@ def test_fixed_time_step_when_max_co_blank_or_zero(tmp_path, monkeypatch, repo_r
     full['GLOBAL_CONTROL']['MAX_DT'] = ['2e-5']
     writeInternal.writeControlDictInternal(templateLoc, full)
     text = (tmp_path / 'system/controlDict').read_text()
-    assert 'adjustTimeStep  yes;' in text and 'maxCo           1;' in text
+    assert 'adjustTimeStep  yes;' in text and 'maxCo           1000;' in text
     for maxCo in (['0'], [''], ['0.0']):
         full['GLOBAL_CONTROL']['MAX_CO'] = maxCo
         writeInternal.writeControlDictInternal(templateLoc, full)
@@ -786,10 +790,12 @@ def test_motion_file_path(tmp_path, monkeypatch):
 
 def test_crank_option(repo_root):
     templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    assert writeInternal.getCrank(full)['LOAD'] == 'speed'
+    full['MESH_MOTION']['REMESH'] = ['no']
     assert writeInternal.getCrank(full) is None
     full['MESH_MOTION']['DRIVE'] = ['crank']
     crank = writeInternal.getCrank(full)
-    assert crank['LOAD'] == 'generator' and crank['OMEGA0'] == pytest.approx(2*np.pi*10)
+    assert crank['LOAD'] == 'generator' and crank['OMEGA0'] == pytest.approx(2*np.pi*4.167)
     #compressible: the bounce space is at the charge pressure
     assert crank['P_REF'] == float(full['GLOBAL_MATERIAL']['CHARGE_PRESSURE'][0]) and crank['RHO_INF'] == 1.0
     text = writeInternal.crankEntries(crank, 86.0)
@@ -1009,14 +1015,14 @@ def test_flow_entries_compressible_and_incompressible(tmp_path, monkeypatch, rep
     inlet = [l for l in text.splitlines() if l.strip().startswith('pIn ')][0]
     assert 'category inlet; type subSonic;' in inlet and 'flowSpecification flowRate;' in inlet
     assert 'massFlowRate constant 0.02;' in inlet and 'T uniform 600;' in inlet
-    #k from 5 % intensity of the mean inlet velocity mdot/(rho A), rho of air at 1 bar 600 K
-    rho = 1e5*28.96/(8314.46*600)
+    #k from 5 % intensity of the mean inlet velocity mdot/(rho A), rho of air at 1.5 bar 600 K
+    rho = 1.5e5*28.96/(8314.46*600)
     speed = 0.02/(rho*0.01)
     k = float(re.search(r'k uniform ([0-9.e+-]+);', inlet).group(1))
     assert k == pytest.approx(1.5*(0.05*speed)**2, rel=1e-4)
     outlet = [l for l in text.splitlines() if l.strip().startswith('pOut ')][0]
     assert 'category outlet;' in outlet and 'returnFlow staticPressure;' in outlet and 'p uniform 100000;' in outlet
-    assert 'T uniform 300;' in outlet
+    assert 'T uniform 450;' in outlet
     wall = [l for l in text.splitlines() if 'WALL-pipe_default' in l][0]
     assert 'category wall;' in wall and 'heatTransfer heatFlux;' in wall
     #incompressible: volume flow from the charge density, kinematic gauge p
@@ -1027,11 +1033,13 @@ def test_flow_entries_compressible_and_incompressible(tmp_path, monkeypatch, rep
     inlet = [l for l in text.splitlines() if l.strip().startswith('pIn ')][0]
     flow = float(re.search(r'volumetricFlowRate constant ([0-9.e+-]+);', inlet).group(1))
     assert 'flowSpecification volumeFlowRate;' in inlet and flow == pytest.approx(0.02/rhoCharge, rel=1e-6)
-    assert 'T uniform' not in inlet and 'p uniform 0;' in [l for l in text.splitlines() if l.strip().startswith('pOut ')][0]
+    outlet = [l for l in text.splitlines() if l.strip().startswith('pOut ')][0]
+    pOut = float(re.search(r'p uniform ([0-9.e+-]+);', outlet).group(1))
+    assert 'T uniform' not in inlet and pOut == pytest.approx((1e5 - 1.5e5)/rhoCharge, rel=1e-4)
     #buoyant: p_rgh starts at the charge pressure
     templateLoc, full = _fullDefaults(repo_root, 'buoyantSimpleFoam')
     writeInternal.writeCasePropertiesInternal(templateLoc, geomDict, full, wallGroups)
-    assert 'p_rgh uniform 100000;' in (tmp_path / 'system/caseProperties').read_text()
+    assert 'p_rgh uniform 150000;' in (tmp_path / 'system/caseProperties').read_text()
 
 
 def test_steady_numerics_and_control(tmp_path, monkeypatch, repo_root):
@@ -1073,7 +1081,7 @@ def test_end_time_not_cyclic(tmp_path, monkeypatch, repo_root):
     monkeypatch.chdir(tmp_path)
     templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
     assert writeInternal.getEndTime(full) is None
-    assert writeInternal.getRunTimes(full) == pytest.approx((3/10.0, 1/200.0))
+    assert writeInternal.getRunTimes(full) == pytest.approx((1/4.167, 1/(4.167*30)))
     full['GLOBAL_CONTROL']['END_TIME'] = ['2.5']
     assert writeInternal.getRunTimes(full) == pytest.approx((2.5, 0.125))
     full['GLOBAL_CONTROL']['WRITE_INTERVAL'] = ['0.5']
@@ -1249,7 +1257,8 @@ def _porDefaults(repo_root, solver, **keys):
 
 
 def test_porous_resistance_inputs(repo_root):
-    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoSimpleFoam', D='1e6 2e6 3e6', F='10 20 30')
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoSimpleFoam', RESISTANCE='coeffs', HEAT='none',
+                                               D='1e6 2e6 3e6', F='10 20 30')
     zone = writeInternal.getPorous(geomDict, full)[0]
     assert zone['d'] == [1e6, 2e6, 3e6] and zone['f'] == [10, 20, 30] and zone['heat'] == 'none'
     #wire mesh: Gedeon-Wood, Darcy part 129/(2 eps dh^2)
@@ -1264,13 +1273,15 @@ def test_porous_resistance_inputs(repo_root):
     pairs = []
     for u in (0.5, 1.0, 2.0, 4.0):
         pairs += [u, 0.05*(gas['MU']*5e6*u + 0.5*gas['RHO']*400*u*u)]
-    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoSimpleFoam', RESISTANCE='fit', DP_LENGTH='0.05',
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoSimpleFoam', RESISTANCE='fit', HEAT='none', DP_LENGTH='0.05',
                                                DP_DATA=' '.join('%.12g' % v for v in pairs))
     zone = writeInternal.getPorous(geomDict, full)[0]
     assert zone['d'][0] == pytest.approx(5e6, rel=1e-6) and zone['f'][0] == pytest.approx(400, rel=1e-6)
     #errors: HA auto without wire mesh, solved matrix in a steady run, bad RESISTANCE
-    for solver, keys in [('rhoSimpleFoam', {'HEAT': 'fixed'}), ('rhoSimpleFoam', {'HEAT': 'solved', 'HA': '1e4'}),
-                         ('rhoSimpleFoam', {'RESISTANCE': 'magic'}), ('rhoSimpleFoam', {'D': '1 2'})]:
+    for solver, keys in [('rhoSimpleFoam', {'RESISTANCE': 'coeffs', 'HEAT': 'fixed'}),
+                         ('rhoSimpleFoam', {'HEAT': 'solved', 'HA': '1e4'}),
+                         ('rhoSimpleFoam', {'RESISTANCE': 'magic', 'HEAT': 'none'}),
+                         ('rhoSimpleFoam', {'RESISTANCE': 'coeffs', 'HEAT': 'none', 'D': '1 2'})]:
         templateLoc, full, geomDict = _porDefaults(repo_root, solver, **keys)
         with pytest.raises(SystemExit):
             writeInternal.getPorous(geomDict, full)
@@ -1326,22 +1337,24 @@ def test_porous_fvoptions_and_function_objects(tmp_path, monkeypatch, repo_root)
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'constant').mkdir()
     (tmp_path / 'system').mkdir()
-    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', HEAT='solved', HA='2e4', SOLID_T='600')
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', RESISTANCE='coeffs',
+                                               HEAT='solved', HA='2e4', SOLID_T='600')
     porous = writeInternal.getPorous(geomDict, full)
-    assert porous[0]['Cs'] == pytest.approx(0.1*7900*500)
+    assert porous[0]['Cs'] == pytest.approx(0.1*7950*500)
     writeInternal.writeFvOptionsInternal(porous, full)
     text = (tmp_path / 'constant/fvOptions').read_text()
     assert 'type            explicitPorositySource;' in text and 'cellZone        POR-matrix;' in text
     assert 'd   (10000000 10000000 10000000);' in text and 'rotation { type axes; e1 (1 0 0); e2 (0 1 0); }' in text
     assert 'type            scalarCodedSource;' in text and 'fields          (e);' in text
-    assert 'const scalar ha = 20000;' in text and 'const scalar Cs = 395000;' in text
+    assert 'const scalar ha = 20000;' in text and 'const scalar Cs = 397500;' in text
     assert 'const word zoneName("POR-matrix");' in text and text.count('#{') == text.count('#}')
     #gas and matrix implicit together: the same hEff*(TsOld - T1) heats the gas and cools the matrix
     assert 'hEff = (Cs > 0 ? ha*Cs/(Cs + ha*dt) : ha)' in text and 'Qs[c] = hEff*(TsOld[c] - T1);' in text
     assert 'Ts[c] = TsOld[c] - Qs[c]*dt/Cs;' in text and 'codeCorrect\n        #{' in text
     assert 'const scalar TinitLow = 600;' in text and 'const scalar TinitHigh = 600;' in text
     #two SOLID_T values: linear start from the -z to the +z end
-    templateLoc, full2, geomDict2 = _porDefaults(repo_root, 'rhoPimpleFoam', HEAT='solved', HA='2e4', SOLID_T='600 300')
+    templateLoc, full2, geomDict2 = _porDefaults(repo_root, 'rhoPimpleFoam', RESISTANCE='coeffs',
+                                                 HEAT='solved', HA='2e4', SOLID_T='600 300')
     porous2 = writeInternal.getPorous(geomDict2, full2)
     assert porous2[0]['Ts'] == [600, 300]
     text2 = writeInternal.porousHeatSource(porous2[0], 718.0)
@@ -1380,7 +1393,8 @@ def test_porous_moving_drag(tmp_path, monkeypatch, repo_root):
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'constant').mkdir()
     (tmp_path / 'system').mkdir()
-    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', HEAT='solved', HA='2e4', SOLID_T='600 300',
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'rhoPimpleFoam', RESISTANCE='coeffs',
+                                              HEAT='solved', HA='2e4', SOLID_T='600 300',
                                               E1='0 0 1', E2='1 0 0', D='1 2 3', F='4 5 6')
     full['GLOBAL_SIM_CONTROL']['DISSIPATION'] = ['yes']
     porous = writeInternal.getPorous(geomDict, full)
@@ -1552,7 +1566,7 @@ def test_fan_baffles(tmp_path, monkeypatch, repo_root):
     templateLoc, full = _fullDefaults(repo_root, 'buoyantSimpleFoam')
     full['FAN-disk'] = {'FAN_PRESSURE_RISE': ['50']}
     writeInternal.writeFanBaffles({'FAN-disk.stl': {}}, full)
-    assert 'p_rgh { type fan; patchType cyclic; jump uniform 0; value uniform 100000; jumpTable constant 50; }' \
+    assert 'p_rgh { type fan; patchType cyclic; jump uniform 0; value uniform 150000; jumpTable constant 50; }' \
         in (tmp_path / 'system/createBafflesDict').read_text()
     assert writeInternal.writeFanBaffles({'WALL-pipe.stl': {}}, full) == []
     assert not (tmp_path / 'system/createBafflesDict').exists()
@@ -2015,6 +2029,8 @@ def test_mesh_groups_from_self_no_warning(repo_root, capsys):
 def test_field_min_max_function_object(tmp_path, monkeypatch, repo_root):
     #fieldMinMax of every solved field with its cell location, each step: where a run starts to blow up
     templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    assert writeInternal.minMaxFields(full) == ['U', 'p', 'T', 'rho', 'k', 'omega', 'nut', 'alphat']
+    full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['laminar']
     assert writeInternal.minMaxFields(full) == ['U', 'p', 'T', 'rho']
     full['GLOBAL_SIM_CONTROL']['TURB_MODEL'] = ['kOmegaSST']
     assert writeInternal.minMaxFields(full) == ['U', 'p', 'T', 'rho', 'k', 'omega', 'nut', 'alphat']
@@ -2039,6 +2055,9 @@ def test_pimple_residual_control(tmp_path, monkeypatch, repo_root):
     #N_OUTER_CORR only costs where a step needs it; one outer corrector (PISO): no residualControl
     templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
     monkeypatch.chdir(tmp_path)
+    writeInternal.writeNumericsInternal(templateLoc, full)
+    assert 'residualControl' in (tmp_path / 'system/fvSolution').read_text()
+    full['GLOBAL_SIM_CONTROL']['N_OUTER_CORR'] = ['1']
     writeInternal.writeNumericsInternal(templateLoc, full)
     assert 'residualControl' not in (tmp_path / 'system/fvSolution').read_text()
     full['GLOBAL_SIM_CONTROL']['N_OUTER_CORR'] = ['8']
@@ -2632,3 +2651,33 @@ def test_purge_write_control_dict(tmp_path, monkeypatch, repo_root):
     writeInternal.writePreDeformControlDict(templateLoc, 'system/controlDictPreDeform')
     preCtrl = (tmp_path / 'system/controlDictPreDeform').read_text()
     assert 'purgeWrite      0;' in preCtrl and '<PURGE_WRITE>' not in preCtrl
+
+
+def test_local_scratch_slurm_tmpdir_staging(tmp_path, monkeypatch, repo_root):
+    import subprocess
+    case = tmp_path / 'case'
+    case.mkdir()
+    (case / 'system').mkdir()
+    (case / 'constant').mkdir()
+    monkeypatch.chdir(case)
+
+    templateLoc, full = _fullDefaults(repo_root, 'rhoPimpleFoam')
+    #Default LOCAL_SCRATCH = True
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'])
+    runText = (case / 'runScript').read_text()
+    motionText = (case / 'motionCheckScript').read_text()
+    assert '#SBATCH --signal=TERM@300' in runText
+    assert 'SLURM_TMPDIR' in runText and 'restart.tar' in runText and '_stage_back' in runText
+    assert 'SLURM_TMPDIR' in motionText and 'restart.tar' in motionText and '_stage_back' in motionText
+    #Generated scripts must pass bash syntax check
+    for name in ('runScript', 'motionCheckScript', 'postScript', 'submitScript'):
+        res = subprocess.run(['bash', '-n', str(case / name)], capture_output=True, text=True)
+        assert res.returncode == 0, '%s syntax error: %s' % (name, res.stderr)
+
+    #LOCAL_SCRATCH = False omits staging block and signal header
+    full['CLUSTER_ENVIRONMENT']['LOCAL_SCRATCH'] = ['False']
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', ['motion_a'])
+    runOff = (case / 'runScript').read_text()
+    assert 'SLURM_TMPDIR' not in runOff and '#SBATCH --signal=TERM@300' not in runOff
+    res = subprocess.run(['bash', '-n', str(case / 'runScript')], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr

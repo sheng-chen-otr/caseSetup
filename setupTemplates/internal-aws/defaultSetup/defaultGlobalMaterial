@@ -1,0 +1,13 @@
+[GLOBAL_MATERIAL]
+GAS = air
+CHARGE_PRESSURE = 1.5e5
+INIT_T = 450
+INIT_T_FIELD = uniform
+TRANSPORT = sutherland
+MOL_WEIGHT = default
+CP = default
+MU = default
+NU = default
+PR = default
+SUTHERLAND_AS = default
+SUTHERLAND_TS = default

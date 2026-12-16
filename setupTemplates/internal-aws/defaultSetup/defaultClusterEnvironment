@@ -1,0 +1,14 @@
+[CLUSTER_ENVIRONMENT]
+ACCOUNT = 
+MODULES = 
+MPI_RUN = /opt/amazon/openmpi/bin/mpirun -np $NP --bind-to core --map-by slot -x FI_PROVIDER=efa -x FI_EFA_USE_HUGE_PAGE=1 -x PATH
+PARTITION = solve-384
+POST_PARTITION = post-cpu
+POST_MODULES = 
+POST_MEM = 
+POST_ENV = 
+POST_CONFIG = /dev/shm/caseSetup-$SLURM_JOB_ID
+PVBATCH = /fsx/of/bin/pvbatch
+GSHEET = True
+COPY_BACK = True
+LOCAL_SCRATCH = False

@@ -174,6 +174,14 @@ def useDynamicMeshDict(seg):
     shutil.copyfile(os.path.join('constant', 'dynamicMeshDict.%s' % (seg)), os.path.join('constant', 'dynamicMeshDict'))
 
 
+def lastTimeStep(procDir, timeName, controlDict):
+    #last actual time step from processor0/<time>/uniform/time, falling back to controlDict deltaT (never maxDeltaT)
+    val = readEntry(os.path.join(procDir, timeName, 'uniform', 'time'), 'deltaT')
+    if val is None:
+        val = readEntry(controlDict, 'deltaT')
+    return float(val) if val is not None else 0.0
+
+
 def nextStep():
     segments = readSegments()
     procDirs = sorted(glob.glob('processor[0-9]*'))
@@ -185,7 +193,7 @@ def nextStep():
     setAsideIncomplete(procDirs)
     tValue, tName = timeDirs(procDir)[-1]
     #the solver writes its last step and stops within one step of endTime (crank solver, remeshing)
-    lastStep = float(readEntry(controlDict, 'maxDeltaT') or readEntry(controlDict, 'deltaT') or 0.0)
+    lastStep = lastTimeStep(procDir, tName, controlDict)
     if tValue >= endTime - lastStep - 1e-12:
         return 'done'
     theta = crankAngle(procDir, tName)
@@ -306,6 +314,58 @@ def linkTree(src, dst):
             shutil.copy2(path, os.path.join(dst, entry))
 
 
+def _hasPolyMeshFaces(procDir, timeName):
+    meshDir = os.path.join(procDir, timeName, 'polyMesh')
+    return (os.path.isfile(os.path.join(meshDir, 'faces'))
+            or os.path.isfile(os.path.join(meshDir, 'faces.gz')))
+
+
+def pruneOldTimes(procDirs=None, purgeWrite=None):
+    #Enforce controlDict purgeWrite across remesh segment restarts: OpenFOAM only purges writes from
+    #the current solver invocation, so earlier segments' time directories would otherwise accumulate.
+    #Always keeps 0/, the latest purgeWrite non-zero times, and the most recent mesh-anchor time
+    #(polyMesh/faces) at or before the oldest kept time so mesh topology stays valid for export/restart.
+    if procDirs is None:
+        procDirs = sorted(glob.glob('processor[0-9]*'))
+    if not procDirs:
+        return []
+    if purgeWrite is None:
+        raw = readEntry(os.path.join('system', 'controlDict'), 'purgeWrite')
+        try:
+            purgeWrite = int(raw) if raw is not None else 0
+        except ValueError:
+            purgeWrite = 0
+    if purgeWrite <= 0:
+        return []
+    proc0 = procDirs[0]
+    times = timeDirs(proc0)
+    nonZero = [(t, name) for t, name in times if t > 0.0]
+    if len(nonZero) <= purgeWrite:
+        return []
+    keepNames = {name for t, name in times if t == 0.0}
+    recent = nonZero[-purgeWrite:]
+    keepNames.update(name for _, name in recent)
+    oldestKept = recent[0][0]
+    #keep the latest remesh anchor at or before oldestKept so kept times still have their mesh topology
+    for t, name in reversed(times):
+        if t <= oldestKept + 1e-12 + 1e-9*abs(oldestKept) and _hasPolyMeshFaces(proc0, name):
+            keepNames.add(name)
+            break
+    toRemove = [name for _, name in nonZero if name not in keepNames]
+    if not toRemove:
+        return []
+    def _cleanProc(procDir):
+        for name in toRemove:
+            path = os.path.join(procDir, name)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(_cleanProc, procDirs))
+    print('pruned %d old time director%s (purgeWrite %d): %s'
+          % (len(toRemove), 'y' if len(toRemove) == 1 else 'ies', purgeWrite, ', '.join(toRemove)))
+    return toRemove
+
+
 def graft(seg, timeName, restartDt=None):
     segDir = os.path.join('meshes', seg)
     procDirs = sorted(glob.glob('processor[0-9]*'))
@@ -321,6 +381,7 @@ def graft(seg, timeName, restartDt=None):
     useDynamicMeshDict(seg)
     print('%s mesh and mapped fields in processor*/%s%s' % (seg, timeName,
                                                          ', restart time step %s' % (initDt) if initDt else ''))
+    pruneOldTimes(procDirs)
 
 
 def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
@@ -695,6 +756,8 @@ def main(argv):
         prepare(argv[1], argv[2])
     elif len(argv) in (3, 4) and argv[0] == 'graft':
         graft(argv[1], argv[2], argv[3] if len(argv) == 4 else None)
+    elif len(argv) == 1 and argv[0] == 'prune':
+        pruneOldTimes()
     elif len(argv) in (1, 2) and argv[0] == 'predeform-prep':
         predeformPrep(argv[1] if len(argv) == 2 else '.')
     elif len(argv) in (1, 2) and argv[0] == 'predeform-apply':
@@ -717,7 +780,7 @@ def main(argv):
                            parallel=parFlag, threads=args.threads, motionZones=args.zones,
                            decompose=not args.no_decompose, dryRun=args.dry_run)
     else:
-        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | '
+        sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | prune | '
                  'predeform-prep [dir] | predeform-apply [dir] | strip-empty-patches [dir] | '
                  'build-cfmesh <seg> [options]')
 

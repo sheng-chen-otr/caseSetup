@@ -10,3 +10,4 @@ POST_CONFIG =
 PVBATCH = pvbatch
 GSHEET = True
 COPY_BACK = True
+LOCAL_SCRATCH = True

@@ -30,7 +30,7 @@ from setupCore import __version__
 import writeInternal
 
 #available addon keywords (REGN comes in a later phase; PROBES/LINES are non-geometry sampling sections)
-addonKeyWords = ['WALL', 'MOVE', 'FAN', 'POR', 'REGN', 'SMP', 'REF', 'PROBES', 'LINES']
+addonKeyWords = ['WALL', 'MOVE', 'FAN', 'POR', 'REGN', 'SMP', 'REF', 'PROBES', 'LINES', 'SUMMARY_EXTRA', 'DWELL_POST']
 supportedPrefixes = ['WALL', 'MOVE', 'FAN', 'POR', 'REF', 'SMP']
 geomColumnNames = ['scale', 'refinement', 'layers', 'expansion', 'wallmodel']
 configName = 'internalSetup'
@@ -47,7 +47,7 @@ def parseArgs(argv=None):
     parser = argparse.ArgumentParser(prog='internalSetup-v%s' % __version__,
                                      description='Sets up an internal flow (Stirling engine) case from the internalSetup file')
     parser.add_argument('-s', '--setup', default='internal',
-                        help='Identifies which setup templates to use. Available setups are: internal, internal-otr')
+                        help='Identifies which setup templates to use. Available setups are: internal, internal-relaxed, internal-otr, internal-aws')
     parser.add_argument('-d', '--controlDict', action='store_true',
                         help='Writes only controlDict for the solver.')
     parser.add_argument('--new', action='store_true',
@@ -330,8 +330,9 @@ def main(argv=None):
     probeLineSections, plUpdated = fillProbeLineSections(writeCaseSetupDict, fullCaseSetupDict, caseDir, configName)
     if plUpdated:
         updateFlag = True
+    extraSections = [s for s in ('SUMMARY_EXTRA', 'DWELL_POST') if s in writeCaseSetupDict or s in fullCaseSetupDict]
     setupCore.cleanUpCaseSetup(geomDict, writeCaseSetupDict, fullCaseSetupDict, addonKeyWords,
-                               fromSections + list(activePidPorous.keys()) + probeLineSections)
+                               fromSections + list(activePidPorous.keys()) + probeLineSections + extraSections)
     setupCore.writeToCaseSetup(writeCaseSetupDict, caseDir, configName, updateFlag)
 
     realGeomDict = applyPidPorous(geomDict, pidDict, activePidPorous)

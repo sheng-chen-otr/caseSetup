@@ -150,7 +150,7 @@ def test_summary_values(tmp_path):
     s = postInternal.buildSummary(str(case), avgCycles=1)
     assert s['JOB'] == 'JOB01' and s['NAME'] == 'run01' and s['DESCRIPTION'] == 'synthetic test'
     assert s['CELL_COUNT'] == 123456
-    assert s['MESH_TIME'] == pytest.approx(1860/3600.0, abs=1e-4)
+    assert s['MESH_TIME'] == pytest.approx(1800/3600.0, abs=1e-4)
     #both solver segments count, the start date is the earliest one
     assert s['SOLVE_TIME'] == pytest.approx(2.0, abs=1e-4)
     assert s['RUN_DATE'] == '2026-11-18 11:00'
@@ -172,9 +172,45 @@ def test_summary_values(tmp_path):
 
 
 def test_summary_no_complete_cycle(tmp_path):
+    #partial cycle (< 1 complete cycle): still calculates results over the available time span
     case = makeCase(tmp_path, cycles=0.5)
     s = postInternal.buildSummary(str(case))
-    assert s['CYCLES_DONE'] == 0 and s['AVG_ENERGY'] == '' and s['AVG_POWER'] == ''
+    w = 2*math.pi*FREQ
+    halfWork = -DAMP*AMP**2*w**2/(4*FREQ)
+    assert s['CYCLES_DONE'] == 0 and s['AVG_CYCLES'] == pytest.approx(0.5, rel=1e-2)
+    assert s['AVG_ENERGY'] == pytest.approx(halfWork, rel=2e-3)
+    assert s['AVG_POWER'] == pytest.approx(halfWork/(0.5/FREQ), rel=2e-3)
+    assert s['T_MEAN'] == pytest.approx(300.0, rel=1e-3)
+    assert s['HEAT_hotEnd'] == pytest.approx(150.0, rel=1e-3)
+
+    #truly empty run (no gasAvg data): results remain empty without crashing
+    emptyCase = tmp_path / 'JOB01' / 'CASES' / 'empty01'
+    emptyCase.mkdir(parents=True)
+    (emptyCase / 'fullCaseSetupDict').write_text(SETUP)
+    se = postInternal.buildSummary(str(emptyCase))
+    assert se['CYCLES_DONE'] == 0 and se['AVG_CYCLES'] == 0 and se['AVG_ENERGY'] == '' and se['AVG_POWER'] == ''
+
+
+def test_summary_partial_cycle_crank_drive(tmp_path):
+    #crank drive stopped before 1 full turn still reports energy, power, and mean speed
+    case = tmp_path / 'JOB01' / 'CASES' / 'crankPartial'
+    (case / 'constant').mkdir(parents=True)
+    (case / 'fullCaseSetupDict').write_text(SETUP + '\n[MESH_MOTION]\nDRIVE = crank\nLOAD = generator\nINERTIA = 0.02\n')
+    (case / 'constant' / 'dynamicMeshDict').write_text('crank\n{\n        theta0          0;   //deg\n}\n')
+    t = np.linspace(0.0, 0.05, 1001)[1:]
+    w = 2*math.pi*FREQ
+    theta = np.degrees(w*t)
+    omega = np.full_like(t, w)
+    B = 0.5
+    torque = np.full_like(t, B)
+    rows = np.column_stack([t, theta, omega, torque, 0.01*omega, 0.009*omega**2, 10*torque, torque])
+    header = ['Time', 'theta', 'omega', 'torqueGas', 'torqueLoad', 'powerElec', 'F_piston', 'T_piston']
+    _dat(case / 'postProcessing' / 'crank' / '0' / 'crank.dat', header, rows, '# crank')
+    s = postInternal.buildSummary(str(case), avgCycles=1)
+    assert s['CYCLES_DONE'] == 0 and s['AVG_CYCLES'] == pytest.approx(0.5, rel=2e-2)
+    assert s['AVG_ENERGY'] == pytest.approx(B*math.pi, rel=2e-2)
+    assert s['AVG_POWER'] == pytest.approx(B*w, rel=2e-2)
+    assert s['FREQ_MEAN'] == pytest.approx(FREQ, rel=1e-2)
 
 
 def test_summary_cycle_ends_half_step_early(tmp_path):
@@ -920,3 +956,39 @@ def test_smp_sample_summary(tmp_path):
     s = postInternal.buildSummary(str(case), avgCycles=1)
     assert s['SMP_mid_P_AREAAVERAGE'] == pytest.approx(225.0)
     assert s['SMP_box_T_VOLAVERAGE'] == pytest.approx(400.0)
+
+
+def test_summary_extra_backend_and_dwell_metrics(tmp_path):
+    case = makeCase(tmp_path)
+    with open(case / 'fullCaseSetupDict', 'a') as f:
+        f.write(
+            '\n[CLUSTER_ENVIRONMENT]\nPOST_PARTITION = post-cpu\n'
+            '\n[SUMMARY_EXTRA]\nFIN_COUNT = 24\nFIN_TYPE = pin\n'
+            '\n[DWELL_POST]\n'
+            'HOT_PATCHES = WALL-chamber_hot\n'
+            'HOT_TB = 600\n'
+            'HOT_AWET = 0.05\n'
+            'HOT_SPACING = 0.002\n'
+            'HOT_DWELL_WINDOW = 0 180\n'
+        )
+    (case / '.awsRunEnv').write_text('AWS_EST_COST_USD=42.50\n')
+
+    t = np.linspace(0.0, 2.0 / FREQ, 4001)[1:]
+    _dat(case / 'postProcessing' / 'chamberMass_hot' / '0' / 'volFieldValue.dat',
+         ['Time', 'weightedVolAverage(p)', 'weightedVolAverage(T)'],
+         np.column_stack([t, np.full_like(t, 1.5e5), np.full_like(t, 500.0)]))
+
+    s = postInternal.buildSummary(str(case), avgCycles=1)
+    assert s['BACKEND'] == 'aws'
+    assert s['CORES'] == 4
+    assert isinstance(s['EST_COST_USD'], float) and s['EST_COST_USD'] > 0
+    assert s['FIN_COUNT'] == '24' and s['FIN_TYPE'] == 'pin'
+
+    assert s['TG_DWELL_HOT'] == pytest.approx(500.0, abs=1e-6)
+    assert s['P_DWELL_HOT'] == pytest.approx(1.5e5, rel=1e-6)
+    assert s['T_FILM_HOT'] == pytest.approx(550.0, abs=1e-6)
+    assert s['H_CFD_HOT'] == pytest.approx(30.0, rel=1e-3)
+    assert s['Q_DWELL_HOT'] == pytest.approx(150.0 * (0.5 / FREQ), rel=1e-2)
+    kExpected = postInternal.sutherlandConductivity(550.0, postInternal.readCaseSetup(str(case)))
+    assert s['K_GAS_HOT'] == pytest.approx(kExpected, rel=1e-9)
+    assert s['NU_S_HOT'] == pytest.approx(30.0 * 0.002 / kExpected, rel=1e-3)

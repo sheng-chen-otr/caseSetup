@@ -1,0 +1,103 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \    /   O peration     | Version:  v2412                                 |
+|   \  /    A nd           | Website:  www.openfoam.com                      |
+|    \/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      snappyHexMeshDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+castellatedMesh true;
+snap            true;
+addLayers       true;
+
+geometry
+{
+<GEOMETRY>
+}
+
+castellatedMeshControls
+{
+    maxLocalCells 2000000;
+    maxGlobalCells 100000000;
+    minRefinementCells 0;
+    maxLoadUnbalance 0.1;
+    nCellsBetweenLevels <N_CELLS_BETWEEN_LEVELS>;
+    features
+    (
+<FEATURES>
+    );
+    refinementSurfaces
+    {
+<REFINEMENT_SURFACES>
+    }
+    resolveFeatureAngle <RESOLVE_FEAT_ANGLE>;
+    refinementRegions
+    {
+<REFINEMENT_REGIONS>
+    }
+    locationInMesh (<LOC_IN_MESH>);
+    allowFreeStandingZoneFaces true;
+}
+
+snapControls
+{
+    nSmoothPatch 3;
+    tolerance 1.5;
+    nSolveIter 500;
+    nRelaxIter 50;
+    nFeatureSnapIter 10;
+    implicitFeatureSnap <IMPLICIT_SNAP>;
+    explicitFeatureSnap <EXPLICIT_SNAP>;
+    multiRegionFeatureSnap true;
+}
+
+addLayersControls
+{
+    relativeSizes true;
+    //per patch, last matching regex wins (checked on v2412)
+    layers
+    {
+<LAYERS>
+    }
+    expansionRatio 1.2;
+    finalLayerThickness <FINAL_LAYER_THICKNESS>;
+    minThickness <MIN_LAYER_THICKNESS>;
+    nGrow 0;
+    featureAngle 60;
+    slipFeatureAngle 30;
+    nRelaxIter 3;
+    nSmoothSurfaceNormals 1;
+    nSmoothNormals 3;
+    nSmoothThickness 10;
+    maxFaceThicknessRatio 0.5;
+    maxThicknessToMedialRatio 0.3;
+    minMedialAxisAngle 90;
+    nBufferCellsNoExtrude 0;
+    nLayerIter 200;
+}
+
+meshQualityControls
+{
+    #includeEtc "caseDicts/meshQualityDict"
+    maxNonOrtho 65;
+    maxBoundarySkewness 3.5;
+    nSmoothScale 4;
+    errorReduction 0.75;
+    minVol               1e-13;   // Must be > 0 to block collapsed/inverted cells
+    minTetQuality        1e-4;   // CRITICAL: must be strictly > 0 to prevent pyramid errors
+    minArea              -1;
+    minTwist             0.05;    // Prevents severely warped/folded faces
+
+}
+
+mergeTolerance 1e-6;
+
+// ************************************************************************* //

@@ -1,0 +1,112 @@
+# Copyright (c) 2026 Zhi Sheng Chen
+#
+# Licensed under the PolyForm Noncommercial License 1.0.0 (the "License").
+# You may not use this file except in compliance with the License. Any
+# commercial use requires a separate commercial license from the copyright
+# holder.
+#
+# You may obtain a copy of the License at:
+#     https://polyformproject.org/licenses/noncommercial/1.0.0
+#
+# Or see the LICENSE file in the root of this repository.
+#
+# This software is provided "as is", without warranty of any kind, express or
+# implied. See the License for the specific language governing permissions
+# and limitations.
+
+# ParallelCluster 3.x template rendered in-memory by awsClusterUp.py from ~/.config/caseSetup/aws.ini.
+# Pinned ParallelCluster version: <PCLUSTER_VERSION>
+# Single-AZ pinning: HeadNode, managed FSx SCRATCH_2 (/fsx), and both queues share <SUBNET_ID> in <AZ>.
+#
+# Least-privilege node IAM policy (attach via nodePolicyArn in aws.ini):
+#   - s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket scoped to arn:aws:s3:::<BUCKET>/*
+#   - secretsmanager:GetSecretValue scoped to <googleSecret>
+#   - sns:Publish scoped to <snsTopic>
+
+Region: <REGION>
+Image:
+  Os: <IMAGE_OS>
+
+HeadNode:
+  InstanceType: <HEAD_INSTANCE>
+  Networking:
+    SubnetId: <SUBNET_ID>
+  Ssh:
+    KeyName: <SSH_KEY>
+  LocalStorage:
+    RootVolume:
+      Size: 50
+  CustomActions:
+    OnNodeConfigured:
+      Script: s3://<BUCKET>/infra/bootstrapNode.sh
+      Args:
+        - head
+        - <BUCKET>
+        - <SIF_KEY>
+        - <BUNDLE_KEY>
+        - <SNS_TOPIC>
+  Iam:
+    S3Access:
+      - BucketName: <BUCKET>
+        EnableWriteAccess: true
+    <NODE_POLICY_BLOCK>
+
+Scheduling:
+  Scheduler: slurm
+  SlurmQueues:
+    - Name: solve-384
+      CapacityType: ONDEMAND
+      Networking:
+        SubnetIds:
+          - <SUBNET_ID>
+<SOLVE_PLACEMENT_BLOCK>
+      ComputeResources:
+        - Name: hpc8a
+          InstanceType: <SOLVE_INSTANCE>
+          MinCount: 0
+          MaxCount: <SOLVE_MAX_COUNT>
+<SOLVE_EFA_BLOCK>
+      CustomActions:
+        OnNodeConfigured:
+          Script: s3://<BUCKET>/infra/bootstrapNode.sh
+          Args:
+            - compute
+            - <BUCKET>
+            - <SIF_KEY>
+            - <BUNDLE_KEY>
+      Iam:
+        S3Access:
+          - BucketName: <BUCKET>
+            EnableWriteAccess: true
+        <NODE_POLICY_BLOCK>
+    - Name: post-cpu
+      CapacityType: SPOT
+      Networking:
+        SubnetIds:
+          - <SUBNET_ID>
+      ComputeResources:
+        - Name: r8a
+          InstanceType: <POST_INSTANCE>
+          MinCount: 0
+          MaxCount: <POST_MAX_COUNT>
+      CustomActions:
+        OnNodeConfigured:
+          Script: s3://<BUCKET>/infra/bootstrapNode.sh
+          Args:
+            - compute
+            - <BUCKET>
+            - <SIF_KEY>
+            - <BUNDLE_KEY>
+      Iam:
+        S3Access:
+          - BucketName: <BUCKET>
+            EnableWriteAccess: true
+        <NODE_POLICY_BLOCK>
+
+SharedStorage:
+  - MountDir: /fsx
+    Name: fsx-lustre
+    StorageType: FsxLustre
+    FsxLustreSettings:
+      StorageCapacity: <FSX_CAPACITY_GIB>
+      DeploymentType: SCRATCH_2
