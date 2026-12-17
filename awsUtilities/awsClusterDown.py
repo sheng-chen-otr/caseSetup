@@ -80,7 +80,7 @@ def checkHeadNodeReadyForTeardown(headIp, sshUser='ubuntu', runner=None, cfg=Non
     return (not jobs and not unsynced), jobs, unsynced
 
 
-def clusterDown(cfg, force=False, dryRun=False, confirm=False, runner=None):
+def clusterDown(cfg, force=False, dryRun=False, confirm=False, clients=None, runner=None):
     #verify campaign complete and delete ParallelCluster + managed FSx stack
     runFn = runner or subprocess.run
     info = describeCluster(cfg['cluster'], cfg['region'], runner=runFn)
@@ -120,6 +120,9 @@ def clusterDown(cfg, force=False, dryRun=False, confirm=False, runner=None):
     ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if res.returncode != 0:
         sys.exit('ERROR! pcluster delete-cluster failed:\n%s' % (res.stdout or '',))
+    if cfg.get('computeSubnetId') and cfg['computeSubnetId'] != cfg['subnetId']:
+        if clients is None or 'ec2' in clients:
+            awsConfig.cleanupPrivateNatGateway(cfg, clients=clients)
     print('\tCluster %s and managed FSx deleted ($0.00/hr).' % (cfg['cluster'],))
     return {'status': 'deleted'}
 

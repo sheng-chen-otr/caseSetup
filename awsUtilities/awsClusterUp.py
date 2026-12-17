@@ -74,6 +74,10 @@ def clusterUp(cfg, repoDir=None, dryRun=False, confirm=False, skipPreflight=Fals
         if not allOk:
             sys.exit('ERROR! Preflight checks failed; aborting cluster creation.')
 
+    if cfg.get('computeSubnetId') and cfg['computeSubnetId'] != cfg['subnetId']:
+        if clients is None or 'ec2' in clients:
+            awsConfig.ensurePrivateNatGateway(cfg, clients=clients)
+
     repoRoot = os.path.abspath(repoDir or os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir))
     s3 = clients['s3'] if (clients and 's3' in clients) else awsConfig.makeClient('s3', region=cfg['region'])
 

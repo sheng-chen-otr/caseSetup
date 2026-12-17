@@ -504,6 +504,71 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     assert any('meshUtilities/runStatus.py' in c for c in sshCalls)
 
 
+def test_private_nat_gateway_lifecycle():
+    class _Waiter:
+        def __init__(self):
+            self.waits = []
+
+        def wait(self, **kwargs):
+            self.waits.append(kwargs)
+
+    class _FakeNatEc2:
+        def __init__(self):
+            self.nats = []
+            self.routes = []
+            self.released = []
+            self.waiter = _Waiter()
+
+        def describe_nat_gateways(self, Filters):
+            return {'NatGateways': list(self.nats)}
+
+        def allocate_address(self, Domain, TagSpecifications):
+            return {'AllocationId': 'eipalloc-12345'}
+
+        def create_nat_gateway(self, SubnetId, AllocationId, TagSpecifications):
+            nat = {
+                'NatGatewayId': 'nat-12345',
+                'State': 'available',
+                'Tags': TagSpecifications[0]['Tags'],
+                'NatGatewayAddresses': [{'AllocationId': AllocationId}],
+            }
+            self.nats.append(nat)
+            return {'NatGateway': nat}
+
+        def describe_route_tables(self, Filters):
+            return {'RouteTables': [{'RouteTableId': 'rtb-12345'}]}
+
+        def replace_route(self, **kwargs):
+            raise RuntimeError('no existing route')
+
+        def create_route(self, **kwargs):
+            self.routes.append(kwargs)
+
+        def delete_route(self, **kwargs):
+            self.routes = [r for r in self.routes if r['DestinationCidrBlock'] != kwargs['DestinationCidrBlock']]
+
+        def delete_nat_gateway(self, NatGatewayId):
+            self.nats = [n for n in self.nats if n['NatGatewayId'] != NatGatewayId]
+
+        def release_address(self, AllocationId):
+            self.released.append(AllocationId)
+
+        def get_waiter(self, name):
+            return self.waiter
+
+    ec2 = _FakeNatEc2()
+    cfg = _sampleCfg(computeSubnetId='subnet-11111111111111111')
+    natId = awsConfig.ensurePrivateNatGateway(cfg, clients={'ec2': ec2})
+    assert natId == 'nat-12345'
+    assert ec2.routes[0]['NatGatewayId'] == 'nat-12345'
+
+    deleted = awsConfig.cleanupPrivateNatGateway(cfg, clients={'ec2': ec2})
+    assert deleted == ['nat-12345']
+    assert ec2.nats == []
+    assert ec2.routes == []
+    assert ec2.released == ['eipalloc-12345']
+
+
 def test_aws_submit_show_queue():
     cfg = _sampleCfg()
     sshCalls = []
