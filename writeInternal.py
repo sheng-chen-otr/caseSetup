@@ -2386,34 +2386,17 @@ def fitDarcyForchheimer(velocities, pressureDrops, length, gas):
     return float(d), float(f), A.dot([d, f]) - dpl
 
 
-def _porousStlVolume(geom, info):
-    #closed STL volume in m3 (scaled by info['scale']), or None if the surface file is not present
-    scale = float(info.get('scale', 1.0)) if isinstance(info, dict) else 1.0
-    for base in (os.path.join('constant', 'triSurface'), 'constant'):
-        for cand in (geom, geom.replace('.gz', '')):
-            path = os.path.join(base, cand)
-            if os.path.isfile(path):
-                trisDict = geometryIO.readSurfaceTriangles(path)
-                arrays = [t * scale for t in trisDict.values() if len(t) > 0]
-                if not arrays:
-                    return None
-                tris = np.concatenate(arrays, axis=0)
-                vol = abs(float(np.sum(np.einsum('ij,ij->i', tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))))) / 6.0
-                return vol if vol > 0 else None
-    return None
-
-
 def getPorous(geomDict, fullCaseSetupDict):
     #one entry per POR geometry: name, d, f (3 values along e1 e2 e3), e1, e2, heat mode, ha, Cs (J/m3/K), Ts
     porous = []
-    geomItems = [(geom, stripExt(geom)) for geom in geomDict if stripExt(geom).startswith('POR')]
-    if not geomItems:
+    zones = [stripExt(geom) for geom in geomDict if stripExt(geom).startswith('POR')]
+    if not zones:
         return porous
     print('\n\tSetting up porous zones...')
     props = getGasProperties(fullCaseSetupDict)
     gas = {'RHO': getGasDensity(fullCaseSetupDict), 'MU': props['MU'], 'CP': props['CP'], 'PR': props['PR']}
     flowType = getFlow(fullCaseSetupDict)
-    for geomFile, name in geomItems:
+    for name in zones:
         setup = fullCaseSetupDict[name]
 
         def number(key, count=1):
@@ -2427,9 +2410,12 @@ def getPorous(geomDict, fullCaseSetupDict):
             return values if count > 1 else values[0]
 
         zone = {'name': name, 'e1': number('E1', 3), 'e2': number('E2', 3)}
-        refVol = _porousStlVolume(geomFile, geomDict[geomFile])
-        if refVol is not None:
-            zone['refVol'] = refVol
+        #VOL_SCALE yes: Cs and h*a scaled by the seg01 zone volume / this mesh's zone volume (measured at run time),
+        #so a remeshed segment that captures more or less of the zone keeps the seg01 matrix capacity and exchange
+        volScale = setup.get('VOL_SCALE', ['yes'])[0].lower()
+        if volScale not in ('yes', 'no'):
+            sys.exit('ERROR! [%s] VOL_SCALE must be yes or no!' % (name))
+        zone['volScale'] = volScale == 'yes'
         resistance = setup['RESISTANCE'][0]
         if resistance == 'coeffs':
             zone['d'], zone['f'] = number('D', 3), number('F', 3)
@@ -2613,11 +2599,11 @@ def porousHeatSource(zone, cv, props=None):
     #(Gedeon-Wood screens, Nu = (1 + 0.99 (Re Pr)^0.66) eps^1.79), hEff_<zone> keeps it for the correct hook
     name = zone['name'].replace('-', '_')
     local = bool(zone.get('haLocal'))
-    refVol = zone.get('refVol')
+    #VOL_SCALE: reference zone volume = the seg01 mesh's. The first call of a run from t = 0 (seg01) measures it and
+    #writes constant/porousRefVol_<zone>, a later start (restart, remeshed segment) reads it back (no file: this mesh)
     volScaleLines = []
-    if refVol and refVol > 0:
+    if zone.get('volScale'):
         volScaleLines = [
-            '            const scalar refVol = %.9g;' % (refVol),
             '            scalar vZone = 0;',
             '            {',
             '                const scalarField& Vzone = m.V();',
@@ -2627,6 +2613,32 @@ def porousHeatSource(zone, cv, props=None):
             '                }',
             '                reduce(vZone, sumOp<scalar>());',
             '            }',
+            '            const word refName("porousRefVol_" + zoneName);',
+            '            if (!m.foundObject<uniformDimensionedScalarField>(refName))',
+            '            {',
+            '                const fileName refFile(m.time().globalPath()/"constant"/refName);',
+            '                const bool fresh = mag(m.time().startTime().value()) < SMALL;',
+            '                scalar stored = -1;',
+            '                if (!fresh && Pstream::master() && isFile(refFile))',
+            '                {',
+            '                    IFstream is(refFile);',
+            '                    is >> stored;',
+            '                }',
+            '                reduce(stored, maxOp<scalar>());',
+            '                const scalar ref = (stored > 0 ? stored : vZone);',
+            '                if (stored <= 0 && Pstream::master())',
+            '                {',
+            '                    OFstream os(refFile);',
+            '                    os.precision(17);',
+            '                    os << ref << nl;',
+            '                }',
+            '                (new uniformDimensionedScalarField(IOobject(refName, m.time().constant(), m,',
+            '                    IOobject::NO_READ, IOobject::NO_WRITE), dimensionedScalar(dimVolume, ref)))->store();',
+            '                Info<< "    " << zoneName << ": reference zone volume " << ref << " m3 ("',
+            '                    << (stored > 0 ? "read from " : "written to ") << refFile << "), this mesh " << vZone',
+            '                    << " m3, volScale " << (vZone > 0 ? ref/vZone : 1.0) << endl;',
+            '            }',
+            '            const scalar refVol = m.lookupObject<uniformDimensionedScalarField>(refName).value();',
             '            const scalar volScale = (refVol > 0 && vZone > 0 ? refVol/vZone : 1.0);',
         ]
     scaleSuffix = '*volScale' if volScaleLines else ''
@@ -2771,7 +2783,8 @@ def porousHeatSource(zone, cv, props=None):
     lines = ['%sHeat' % (name), '{', '    type            scalarCodedSource;', '    name            %sHeat;' % (name),
              '    scalarCodedSourceCoeffs', '    {', '        selectionMode   cellZone;',
              '        cellZone        %s;' % (zone['name']), '        fields          (e);', '',
-             '        codeInclude', '        #{', '            #include "fvCFD.H"', '        #};', '',
+             '        codeInclude', '        #{', '            #include "fvCFD.H"', '            #include "IFstream.H"',
+             '            #include "OFstream.H"', '        #};', '',
              correct, '', '        codeAddSup #{ #};', '        codeConstrain #{ #};', '', addSup,
              '    }', '}']
     return '\n'.join(lines)

@@ -13,6 +13,7 @@ DP_LENGTH = 0.1
 MOVES_WITH = none
 HEAT = solved
 HA = auto
+VOL_SCALE = yes
 SOLID_T = 873.15 450
 SOLID_RHO = 7950
 SOLID_CP = 500
