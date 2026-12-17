@@ -441,6 +441,10 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     realTable = tmp_path / 'external_motion.csv'
     realTable.write_text('theta,d\n0,0\n')
     os.symlink(str(realTable), str(case / 'motion.csv'))
+    # Local runtime markers, Slurm outputs, and OpenFOAM logs must not be staged to AWS
+    for stale in ('.meshDone', '.meshBuilt', '.steadyInitDone', '.remeshState',
+                  '.cpuInfo', '.s3Synced', '.awsRunEnv', '00_case01_mesh_1.out', 'log.cartesianMesh'):
+        (case / stale).write_text('stale\n')
 
     # 1. dryRun makes zero AWS or SSH calls
     calls = []
@@ -494,6 +498,10 @@ def test_aws_submit_dry_run_cost_guard_and_submit(tmp_path):
     assert 'runs/JOB99/CASES/case01/motion.csv' in uploadedKeys
     assert 'runs/JOB99/02_reference/MSH/WALL-ch.stl' in uploadedKeys
     assert 'runs/JOB99/02_reference/engineMotion.csv' in uploadedKeys
+    for stale in ('.meshDone', '.meshBuilt', '.steadyInitDone', '.remeshState',
+                  '.cpuInfo', '.s3Synced', '.awsRunEnv', '00_case01_mesh_1.out', 'log.cartesianMesh'):
+        assert ('runs/JOB99/CASES/case01/' + stale) not in uploadedKeys
+    assert any('--exclude .meshDone' in c and '--exclude .meshBuilt' in c for c in sshCalls)
     assert any('submit.lock' in c for c in sshCalls)
     assert any('/02_reference /fsx/JOB99/02_reference' in c for c in sshCalls)
     assert any('internalSetup.py -s internal-aws' in c and './submitScript' in c for c in sshCalls)
@@ -594,6 +602,46 @@ def test_aws_submit_show_queue():
 
     with pytest.raises(SystemExit, match='does not exist'):
         awsSubmit.showQueue(cfg, runner=_runAbsent)
+
+
+def test_aws_submit_cancel_jobs():
+    cfg = _sampleCfg()
+    calls = []
+
+    def _runOk(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ['pcluster', 'describe-cluster']:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+                'clusterStatus': 'CREATE_COMPLETE',
+                'headNode': {'publicIpAddress': '198.51.100.10'},
+            }))
+        if cmd[0] == 'ssh':
+            return subprocess.CompletedProcess(cmd, 0, stdout='JOBID PARTITION\n')
+        return subprocess.CompletedProcess(cmd, 0, stdout='')
+
+    # Specific job IDs (including comma-separated)
+    resIds = awsSubmit.cancelJobs(cfg, jobIds=['12', '13,14'], runner=_runOk)
+    assert resIds['status'] == 'ok'
+    assert resIds['cancelled'] == ['12', '13', '14']
+    sshCmdIds = [c[-1] for c in calls if c[0] == 'ssh'][-1]
+    assert 'scancel 12 13 14' in sshCmdIds
+    assert 'squeue' in sshCmdIds and 'sinfo -N -l' in sshCmdIds
+
+    # Empty / "all" cancels all jobs for sshUser without touching compute fleet
+    resAll = awsSubmit.cancelJobs(cfg, jobIds=[], runner=_runOk)
+    assert resAll['cancelled'] == ['all']
+    sshCmdAll = [c[-1] for c in calls if c[0] == 'ssh'][-1]
+    assert 'scancel -u ubuntu' in sshCmdAll
+    assert not any(c[:2] == ['pcluster', 'update-compute-fleet'] for c in calls)
+
+    # CLI argument parsing: omitted -> None, bare --cancel -> [], --cancel 2 3 -> ['2', '3']
+    assert awsSubmit.parseArgs([]).cancel is None
+    assert awsSubmit.parseArgs(['--cancel']).cancel == []
+    assert awsSubmit.parseArgs(['--cancel', '2', '3']).cancel == ['2', '3']
+
+    # Invalid job IDs rejected before SSH
+    with pytest.raises(SystemExit, match='Invalid Slurm job ID'):
+        awsSubmit.cancelJobs(cfg, jobIds=['bad;id'], runner=_runOk)
 
 
 def test_aws_kill_all_cancels_terminates_and_optional_delete():

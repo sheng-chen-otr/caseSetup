@@ -827,7 +827,14 @@ void reconstructThermalAndWallFields
             )
         );
         turbPtr = compressible::turbulenceModel::New(rho, UPtr(), phiPtr(), thermo);
-        turbPtr->validate();
+        if (mesh.foundObject<volScalarField>("nut"))
+        {
+            mesh.lookupObjectRef<volScalarField>("nut").correctBoundaryConditions();
+        }
+        if (mesh.foundObject<volScalarField>("alphat"))
+        {
+            mesh.lookupObjectRef<volScalarField>("alphat").correctBoundaryConditions();
+        }
     }
 
     tmp<volScalarField> tAlphaEffNew
@@ -1226,14 +1233,17 @@ void reconstructThermalAndWallFields
 
     if (turbPtr.valid())
     {
-        turbPtr->validate();
         if (mesh.foundObject<volScalarField>("nut"))
         {
-            mesh.lookupObject<volScalarField>("nut").write();
+            volScalarField& nutFld = mesh.lookupObjectRef<volScalarField>("nut");
+            nutFld.correctBoundaryConditions();
+            nutFld.write();
         }
         if (mesh.foundObject<volScalarField>("alphat"))
         {
-            mesh.lookupObject<volScalarField>("alphat").write();
+            volScalarField& alphatFld = mesh.lookupObjectRef<volScalarField>("alphat");
+            alphatFld.correctBoundaryConditions();
+            alphatFld.write();
         }
     }
 

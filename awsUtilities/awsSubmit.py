@@ -20,6 +20,7 @@ and limitations.
 import argparse
 import configparser
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -175,6 +176,13 @@ def inferJobAndCase(caseDir):
     return jobDir, jobName, caseName
 
 
+STAGE_SKIP_FILES = {
+    '.meshDone', '.meshBuilt', '.steadyInitDone', '.remeshState',
+    '.cpuInfo', '.s3Synced', '.awsRunEnv',
+}
+STAGE_SKIP_PREFIXES = ('00_', '01_', '02_', '03_', 'log.')
+
+
 def collectStageFiles(caseDir, jobDir):
     #collect case files, motion tables, and 02_reference files (including MSH/), resolving symlinks
     absCase = os.path.abspath(caseDir)
@@ -185,7 +193,7 @@ def collectStageFiles(caseDir, jobDir):
         dirs[:] = [d for d in sorted(dirs) if d not in ('processor0', 'EnSight', 'EnSightMotion', 'meshes')
                    and not d.startswith('processor')]
         for fn in sorted(files):
-            if fn.endswith(('.pyc', '.pyo')) or fn.startswith('01_') or fn.startswith('02_') or fn.startswith('03_'):
+            if fn in STAGE_SKIP_FILES or fn.endswith(('.pyc', '.pyo')) or fn.startswith(STAGE_SKIP_PREFIXES):
                 continue
             fullPath = os.path.realpath(os.path.join(root, fn))
             if os.path.isfile(fullPath):
@@ -215,9 +223,7 @@ def _sshRun(headIp, sshUser, remoteCmd, runner, cfg=None):
     )
 
 
-def showQueue(cfg, runner=None):
-    #print Slurm queue and node status from the head node without requiring a case directory
-    runFn = runner or subprocess.run
+def _resolveHeadIp(cfg, runFn):
     info = awsClusterDown.describeCluster(cfg['cluster'], cfg['region'], runner=runFn)
     if info is None:
         sys.exit('ERROR! Cluster %s does not exist in %s ($0.00/hr).' % (cfg['cluster'], cfg['region']))
@@ -225,6 +231,13 @@ def showQueue(cfg, runner=None):
     if not headIp:
         sys.exit('ERROR! Could not determine head node IP for %s (status: %s)'
                  % (cfg['cluster'], info.get('clusterStatus', 'unknown')))
+    return headIp
+
+
+def showQueue(cfg, runner=None):
+    #print Slurm queue and node status from the head node without requiring a case directory
+    runFn = runner or subprocess.run
+    headIp = _resolveHeadIp(cfg, runFn)
     res = _sshRun(
         headIp,
         cfg.get('sshUser', 'ubuntu'),
@@ -236,6 +249,40 @@ def showQueue(cfg, runner=None):
     if res.returncode != 0:
         sys.exit(res.returncode)
     return {'status': 'ok', 'output': res.stdout}
+
+
+def cancelJobs(cfg, jobIds=None, runner=None):
+    #cancel Slurm job(s) on the head node via scancel without stopping the compute fleet or terminating nodes
+    runFn = runner or subprocess.run
+    headIp = _resolveHeadIp(cfg, runFn)
+    sshUser = cfg.get('sshUser', 'ubuntu')
+
+    tokens = []
+    for raw in (jobIds or []):
+        for part in str(raw).split(','):
+            p = part.strip()
+            if p:
+                tokens.append(p)
+
+    if not tokens or (len(tokens) == 1 and tokens[0].lower() == 'all'):
+        cancelCmd = 'scancel -u %s' % (shlex.quote(sshUser),)
+        targetLabel = 'all jobs for %s' % (sshUser,)
+        cancelled = ['all']
+    else:
+        bad = [t for t in tokens if not re.match(r'^[0-9]+(_[0-9]+)?$', t)]
+        if bad:
+            sys.exit('ERROR! Invalid Slurm job ID(s) for --cancel: %s' % (', '.join(bad),))
+        cancelCmd = 'scancel ' + ' '.join(shlex.quote(t) for t in tokens)
+        targetLabel = 'job(s) %s' % (' '.join(tokens),)
+        cancelled = tokens
+
+    remoteCmd = 'export PATH="/opt/slurm/bin:$PATH"; %s && echo "" && squeue && echo "" && sinfo -N -l' % (cancelCmd,)
+    print('\tCancelling %s on %s (compute nodes kept alive)...' % (targetLabel, cfg['cluster']))
+    res = _sshRun(headIp, sshUser, remoteCmd, runFn, cfg=cfg)
+    print(res.stdout or '')
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    return {'status': 'ok', 'cancelled': cancelled, 'output': res.stdout}
 
 
 def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, statusOnly=False,
@@ -333,11 +380,15 @@ def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, stat
             'AWS_EST_COST_USD=%.2f\n'
         ) % (s3CaseUri, cfg['snsTopic'], cfg['googleSecret'], cfg['region'], est['estCostUsd'])
 
+        syncExcludes = ' '.join(
+            '--exclude %s' % (shlex.quote(pat),)
+            for pat in (sorted(STAGE_SKIP_FILES) + [pref + '*' for pref in STAGE_SKIP_PREFIXES])
+        )
         remoteScript = (
             'set -e; '
             'export PATH="/opt/slurm/bin:$PATH"; '
             'mkdir -p /fsx/{job}/CASES/{case} /fsx/{job}/02_reference; '
-            'aws s3 sync s3://{bucket}/{prefix}/CASES/{case} {rcase} --only-show-errors; '
+            'aws s3 sync s3://{bucket}/{prefix}/CASES/{case} {rcase} {syncExcludes} --only-show-errors; '
             'aws s3 sync s3://{bucket}/{prefix}/02_reference /fsx/{job}/02_reference --only-show-errors; '
             'cd {rcase}; '
             'cat > .awsRunEnv <<\'ENVEOF\'\n{env}ENVEOF\n'
@@ -352,6 +403,7 @@ def submitCase(cfg, caseDir='.', dryRun=False, maxCost=50.0, confirm=False, stat
             bucket=shlex.quote(cfg['bucket']),
             prefix=shlex.quote(s3Prefix),
             rcase=shlex.quote(remoteCaseDir),
+            syncExcludes=syncExcludes,
             env=envLines,
             cap=slurmCap,
             flag=submitFlag,
@@ -381,6 +433,8 @@ def parseArgs(argv=None):
     parser.add_argument('--confirm', action='store_true', help='Confirm submission when estimated cost exceeds --maxCost')
     parser.add_argument('--status', action='store_true', help='Check remote runStatus.py on head node')
     parser.add_argument('--queue', action='store_true', help='Print Slurm squeue and sinfo from head node')
+    parser.add_argument('--cancel', nargs='*', default=None, metavar='JOB_ID',
+                        help='Cancel Slurm job(s) without stopping compute nodes (omit IDs or pass "all" for all jobs)')
     parser.add_argument('--check', action='store_true', help='Run ./submitScript --check (mesh + motion dry run)')
     parser.add_argument('--createCluster', action='store_true', help='Create cluster if missing before submitting')
     return parser.parse_args(argv)
@@ -391,6 +445,9 @@ def main(argv=None):
     cfg = awsConfig.loadConfig(args.config)
     if args.cluster:
         cfg['cluster'] = args.cluster
+    if args.cancel is not None:
+        cancelJobs(cfg, jobIds=args.cancel)
+        return
     if args.queue:
         showQueue(cfg)
         return
