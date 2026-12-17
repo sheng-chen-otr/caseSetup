@@ -18,17 +18,23 @@ and limitations.
 
 // remeshing helper: map fix and mass fix after mapping onto a new mesh
 //   remeshMassFix -time <t>                prints "gasMass <m>" (when rho exists)
-//   remeshMassFix -time <t> -writeCover    writes remeshCover = 1 on the old mesh before mapping, and fills the
+//   remeshMassFix -time <t> -writeCover    writes remeshCover = 1 on the old mesh before mapping, fills the
 //                                          matrix temperature Ts_<zone> of each porous zone outside the zone with
-//                                          the zone values (a few cell layers): outside the zone Ts stays at its
-//                                          start value, the map would mix it into the zone's edge cells
+//                                          the zone values (a few cell layers), and writes thermal remapping helpers
+//                                          (remeshSrcC, remeshGradT, remeshWallGradT, remeshWallDist, remeshWallAlpha)
+//                                          so -combine can do 2nd-order thermal reconstruction and wall-flux-consistent
+//                                          near-wall reconstruction on the new mesh
 //   remeshMassFix -time <t> -combine       after the volume-weighted map (mapFieldsPar, cellVolumeWeight, weights
 //                                          normalised over the overlap): new cells with no overlap at all are left
 //                                          at zero (snapped walls never match exactly, T = 0 crashes the thermo).
 //                                          They are found from remeshCover (< -minCover, default 0.05) and filled
-//                                          from their covered neighbours, layer by layer (across processor
-//                                          patches); matrix fields (Ts_<zone>, solidFrac_<zone>) are only filled
-//                                          within their cellZone; processor patch values are then evaluated from the cells.
+//                                          from their covered neighbours (and fixed-value boundary faces), layer by
+//                                          layer (across processor patches); matrix fields (Ts_<zone>, solidFrac_<zone>)
+//                                          are only filled within their cellZone; processor patch values are then
+//                                          evaluated from the cells. For compressible cases with thermal helpers:
+//                                          applies bounded 2nd-order gradient reconstruction to T, refreshes near-wall
+//                                          turbulence (k, omega, nut, alphat) and wall-flux-consistent layer-1 T, and
+//                                          recomputes rho = thermo.rho() so step 1 has no EOS density mismatch pulse.
 //                                          The fill replaces a second, nearest-cell map: v2412 mapNearest crashes
 //                                          in parallel (cell walk over a disconnected piece of the old mesh)
 //   remeshMassFix -time <t> -mass <m>      scales p and rho by m/gasMass (T kept, rho ~ p for a perfect gas)
@@ -44,8 +50,15 @@ and limitations.
 #include "Time.H"
 #include "fvMesh.H"
 #include "volFields.H"
+#include "surfaceFields.H"
 #include "IOobjectList.H"
 #include "calculatedFvPatchFields.H"
+#include "wallPolyPatch.H"
+#include "gradScheme.H"
+#include "surfaceInterpolate.H"
+#include "fluidThermo.H"
+#include "turbulentFluidThermoModel.H"
+#include "IStringStream.H"
 #include "OSspecific.H"
 #include "IOmanip.H"
 #include "syncTools.H"
@@ -54,11 +67,55 @@ and limitations.
 using namespace Foam;
 
 static const word coverName("remeshCover");
+static const word srcCName("remeshSrcC");
+static const word gradTName("remeshGradT");
+static const word wallGradTName("remeshWallGradT");
+static const word wallDistName("remeshWallDist");
+static const word wallAlphaName("remeshWallAlpha");
 
 
-// cells not set yet = average of their set neighbours, one layer per pass (across processor patches too), until
-// every cell is set or maxLayers passes are done. when allowed is non-null, only cells with (*allowed)[c] > 0.5
-// are filled. returns the number of cells filled
+bool isRemeshHelper(const word& name)
+{
+    return name == coverName
+        || name == srcCName
+        || name == gradTName
+        || name == wallGradTName
+        || name == wallDistName
+        || name == wallAlphaName;
+}
+
+
+// evaluate coupled (processor/cyclic) patch fields in a way that works across OpenFOAM v2112..v2606
+template<class Type>
+void evaluateCoupled(GeometricField<Type, fvPatchField, volMesh>& fld)
+{
+    auto& bf = fld.boundaryFieldRef();
+    const label nReq = Pstream::nRequests();
+    forAll(bf, patchi)
+    {
+        if (bf[patchi].coupled())
+        {
+            bf[patchi].initEvaluate(Pstream::defaultCommsType);
+        }
+    }
+    if (Pstream::parRun() && Pstream::defaultCommsType == Pstream::commsTypes::nonBlocking)
+    {
+        Pstream::waitRequests(nReq);
+    }
+    forAll(bf, patchi)
+    {
+        if (bf[patchi].coupled())
+        {
+            bf[patchi].evaluate(Pstream::defaultCommsType);
+        }
+    }
+}
+
+
+// cells not set yet = inverse-distance weighted average of their set neighbours (and fixed-value boundary faces
+// when fldPtr is given), one layer per pass (across processor patches too), until every cell is set or maxLayers
+// passes are done. when allowed is non-null, only cells with (*allowed)[c] > 0.5 are filled.
+// returns the number of cells filled
 template<class Type>
 label fillFromNeighbours
 (
@@ -66,26 +123,46 @@ label fillFromNeighbours
     Field<Type>& values,
     scalarField& isSet,
     const label maxLayers,
-    const scalarField* allowed = nullptr
+    const scalarField* allowed = nullptr,
+    const GeometricField<Type, fvPatchField, volMesh>* fldPtr = nullptr
 )
 {
     const labelUList& own = mesh.owner();
     const labelUList& nei = mesh.neighbour();
     const label nInternal = mesh.nInternalFaces();
+    const vectorField& C = mesh.C().primitiveField();
     label nFilled = 0;
+
+    // precompute processor neighbour cell centres for inverse-distance weights
+    vectorField nbrC(mesh.nBoundaryFaces(), Zero);
+    syncTools::swapBoundaryCellPositions(mesh, C, nbrC);
 
     for (label layer = 0; layer < maxLayers; ++layer)
     {
         Field<Type> sum(mesh.nCells(), Zero);
-        scalarField count(mesh.nCells(), 0);
+        scalarField wSum(mesh.nCells(), 0);
+        boolList hasCellNbr(mesh.nCells(), false);
+
         for (label facei = 0; facei < nInternal; ++facei)
         {
             const label o = own[facei];
             const label n = nei[facei];
-            if (isSet[n] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5)) { sum[o] += values[n]; count[o] += 1; }
-            if (isSet[o] > 0.5 && isSet[n] < 0.5 && (!allowed || (*allowed)[n] > 0.5)) { sum[n] += values[o]; count[n] += 1; }
+            if (isSet[n] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5))
+            {
+                const scalar w = 1.0/max(mag(C[n] - C[o]), scalar(VSMALL));
+                sum[o] += w*values[n];
+                wSum[o] += w;
+                hasCellNbr[o] = true;
+            }
+            if (isSet[o] > 0.5 && isSet[n] < 0.5 && (!allowed || (*allowed)[n] > 0.5))
+            {
+                const scalar w = 1.0/max(mag(C[o] - C[n]), scalar(VSMALL));
+                sum[n] += w*values[o];
+                wSum[n] += w;
+                hasCellNbr[n] = true;
+            }
         }
-        // neighbours on the other side of processor patches
+        // neighbours on the other side of processor/coupled patches
         scalarField nbrSet(mesh.nBoundaryFaces());
         Field<Type> nbrValue(mesh.nBoundaryFaces());
         syncTools::swapBoundaryCellList(mesh, isSet, nbrSet);
@@ -100,15 +177,48 @@ label fillFromNeighbours
             {
                 const label bFacei = pp.start() + i - nInternal;
                 const label o = own[pp.start() + i];
-                if (nbrSet[bFacei] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5)) { sum[o] += nbrValue[bFacei]; count[o] += 1; }
+                if (nbrSet[bFacei] > 0.5 && isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5))
+                {
+                    const scalar w = 1.0/max(mag(nbrC[bFacei] - C[o]), scalar(VSMALL));
+                    sum[o] += w*nbrValue[bFacei];
+                    wSum[o] += w;
+                    hasCellNbr[o] = true;
+                }
+            }
+        }
+        // include fixed-value boundary faces (e.g. hot wall T_w, no-slip U_w, low-Re k_w) once an interior
+        // neighbour is available (or on the last pass as a fallback), giving linear wall-to-interior interpolation
+        if (fldPtr)
+        {
+            const auto& bf = fldPtr->boundaryField();
+            const auto& Cf = mesh.Cf().boundaryField();
+            forAll(bf, patchi)
+            {
+                const fvPatchField<Type>& pf = bf[patchi];
+                if (pf.coupled() || !pf.fixesValue())
+                {
+                    continue;
+                }
+                const labelUList& fc = pf.patch().faceCells();
+                forAll(pf, i)
+                {
+                    const label o = fc[i];
+                    if (isSet[o] < 0.5 && (!allowed || (*allowed)[o] > 0.5)
+                        && (hasCellNbr[o] || layer == maxLayers - 1))
+                    {
+                        const scalar w = 1.0/max(mag(Cf[patchi][i] - C[o]), scalar(VSMALL));
+                        sum[o] += w*pf[i];
+                        wSum[o] += w;
+                    }
+                }
             }
         }
         label nLayer = 0;
         forAll(values, celli)
         {
-            if (count[celli] > 0)
+            if (wSum[celli] > 0)
             {
-                values[celli] = sum[celli]/count[celli];
+                values[celli] = sum[celli]/wSum[celli];
                 isSet[celli] = 1;
                 ++nLayer;
             }
@@ -142,13 +252,13 @@ label combineFields
 
     for (const word& name : objects.sortedNames(fieldType::typeName))
     {
-        if (name == coverName)
+        if (isRemeshHelper(name))
         {
             continue;
         }
         fieldType fld
         (
-            IOobject(name, mesh.time().timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+            IOobject(name, mesh.time().timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
             mesh
         );
 
@@ -183,7 +293,8 @@ label combineFields
                 ++nLocal;
             }
         }
-        fillFromNeighbours(mesh, values, isSet, 20, allowed);
+        // pass fld for boundary-aware wall interpolation on non-matrix fields
+        fillFromNeighbours(mesh, values, isSet, 20, allowed, allowed ? nullptr : &fld);
         label nLeft = 0;
         forAll(isSet, celli)
         {
@@ -198,10 +309,7 @@ label combineFields
         // processor (coupled) patches from the filled cells: the mapped values next to uncovered cells are zero,
         // and the thermo is built from them before the solver updates anything (T = 0 -> FPE). Wall values come
         // from the patch map (nearest face)
-        fld.boundaryFieldRef().evaluate_if
-        (
-            [](const fvPatchField<Type>& pfld) { return pfld.coupled(); }
-        );
+        evaluateCoupled(fld);
 
         fld.write();
         ++nFields;
@@ -280,12 +388,882 @@ void extendMatrixField(const fvMesh& mesh, volScalarField& Ts, const label nLaye
 }
 
 
+bool hasThermoDict(const fvMesh& mesh)
+{
+    IOobject dictIO
+    (
+        "thermophysicalProperties",
+        mesh.time().constant(),
+        mesh,
+        IOobject::MUST_READ,
+        IOobject::NO_WRITE,
+        false
+    );
+    return dictIO.typeHeaderOk<IOdictionary>(false);
+}
+
+
+bool hasTurbulenceDict(const fvMesh& mesh)
+{
+    IOobject dictIO
+    (
+        "turbulenceProperties",
+        mesh.time().constant(),
+        mesh,
+        IOobject::MUST_READ,
+        IOobject::NO_WRITE,
+        false
+    );
+    return dictIO.typeHeaderOk<IOdictionary>(false);
+}
+
+
+// write thermal remapping helpers on the old mesh before mapFieldsPar:
+//   remeshSrcC      = old cell centres (for 2nd-order Taylor shift C_new - C_old)
+//   remeshGradT     = bounded cellLimited Gauss linear 1 gradient of T on the old mesh
+//   remeshWallGradT = old wall-normal T gradient snGrad(T) on wall patches
+//   remeshWallDist  = old first-cell wall distance 1/deltaCoeffs on wall patches
+//   remeshWallAlpha = old effective wall thermal diffusivity alpha_lam + alphat on wall patches
+void writeThermalHelpers(const fvMesh& mesh, const IOobjectList& objects)
+{
+    if (!objects.found("T"))
+    {
+        return;
+    }
+    const word tName(mesh.time().timeName());
+
+    // cell centres of the old mesh
+    volVectorField srcC
+    (
+        IOobject(srcCName, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh,
+        dimensionedVector(dimLength, Zero),
+        calculatedFvPatchVectorField::typeName
+    );
+    srcC.primitiveFieldRef() = mesh.C().primitiveField();
+    forAll(srcC.boundaryField(), patchi)
+    {
+        if (!srcC.boundaryField()[patchi].coupled())
+        {
+            srcC.boundaryFieldRef()[patchi] == mesh.Cf().boundaryField()[patchi];
+        }
+    }
+    evaluateCoupled(srcC);
+    srcC.write();
+
+    // bounded gradient of T (independent of system/fvSchemes gradSchemes)
+    volScalarField T
+    (
+        IOobject("T", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+        mesh
+    );
+    IStringStream gradSpec("cellLimited Gauss linear 1");
+    tmp<volVectorField> tgradT = fv::gradScheme<scalar>::New(mesh, gradSpec)().grad(T, "grad(T)");
+    volVectorField gradT
+    (
+        IOobject(gradTName, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh,
+        dimensionedVector(dimTemperature/dimLength, Zero),
+        calculatedFvPatchVectorField::typeName
+    );
+    gradT.primitiveFieldRef() = tgradT().primitiveField();
+    forAll(gradT.boundaryField(), patchi)
+    {
+        if (!gradT.boundaryField()[patchi].coupled())
+        {
+            gradT.boundaryFieldRef()[patchi] == tgradT().boundaryField()[patchi];
+        }
+    }
+    evaluateCoupled(gradT);
+    gradT.write();
+
+    // wall-normal gradient, wall distance, and effective wall thermal diffusivity on wall patches
+    volScalarField wallGradT
+    (
+        IOobject(wallGradTName, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh,
+        dimensionedScalar(dimTemperature/dimLength, Zero),
+        calculatedFvPatchScalarField::typeName
+    );
+    volScalarField wallDist
+    (
+        IOobject(wallDistName, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh,
+        dimensionedScalar(dimLength, Zero),
+        calculatedFvPatchScalarField::typeName
+    );
+    volScalarField wallAlpha
+    (
+        IOobject(wallAlphaName, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh,
+        dimensionedScalar(dimMass/dimLength/dimTime, 1),
+        calculatedFvPatchScalarField::typeName
+    );
+
+    const auto& deltaCoeffs = mesh.deltaCoeffs().boundaryField();
+    forAll(mesh.boundaryMesh(), patchi)
+    {
+        if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+        {
+            continue;
+        }
+        wallGradT.boundaryFieldRef()[patchi] == T.boundaryField()[patchi].snGrad();
+        wallDist.boundaryFieldRef()[patchi] == 1.0/max(deltaCoeffs[patchi], scalar(VSMALL));
+    }
+
+    // effective wall diffusivity = thermo.alphaEff(alphat) (or thermo.alphahe() when laminar),
+    // matching turb->alphaEff() and wallHeatFlux for both sensibleInternalEnergy (e) and sensibleEnthalpy (h)
+    if (hasThermoDict(mesh) && objects.found("p"))
+    {
+        autoPtr<fluidThermo> pThermo(fluidThermo::New(mesh));
+        autoPtr<volScalarField> alphatPtr;
+        if (objects.found("alphat"))
+        {
+            alphatPtr.reset
+            (
+                new volScalarField
+                (
+                    IOobject("alphat", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                    mesh
+                )
+            );
+        }
+        forAll(mesh.boundaryMesh(), patchi)
+        {
+            if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+            {
+                continue;
+            }
+            if (alphatPtr.valid())
+            {
+                wallAlpha.boundaryFieldRef()[patchi] ==
+                    pThermo->alphaEff(alphatPtr().boundaryField()[patchi], patchi);
+            }
+            else
+            {
+                wallAlpha.boundaryFieldRef()[patchi] ==
+                    pThermo->alphahe(patchi);
+            }
+        }
+    }
+
+    wallGradT.write();
+    wallDist.write();
+    wallAlpha.write();
+    Info<< "wrote thermal remapping helpers (" << srcCName << ", " << gradTName << ", "
+        << wallGradTName << ", " << wallDistName << ", " << wallAlphaName << ")" << endl;
+}
+
+
+// after combineFields on the new mesh:
+//   1. 2nd-order Taylor reconstruction of T in covered cells using remeshSrcC & remeshGradT
+//   2. wall-normal rescaling of near-wall k and omega for refined wall cells
+//   3. EOS density consistency (rho = thermo.rho()) and turbulence wall-function refresh (nut, alphat)
+//   4. wall-flux-consistent layer-1 T reconstruction on fixed-value / mixed walls when refined or partially covered
+void reconstructThermalAndWallFields
+(
+    const fvMesh& mesh,
+    const volScalarField& cover,
+    const scalar minCover,
+    const IOobjectList& objects
+)
+{
+    if (!objects.found("T"))
+    {
+        return;
+    }
+    const word tName(mesh.time().timeName());
+
+    // read combined T (0th-order volume-weighted + boundary-aware fill) and save 0th-order baseline + bounds
+    scalarField T0th;
+    scalar Tmin = VGREAT;
+    scalar Tmax = -VGREAT;
+    label nGradCorr = 0;
+    {
+        volScalarField T
+        (
+            IOobject("T", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        T0th = T.primitiveField();
+        Tmin = gMin(T.primitiveField());
+        Tmax = gMax(T.primitiveField());
+        forAll(T.boundaryField(), patchi)
+        {
+            if (!T.boundaryField()[patchi].coupled() && T.boundaryField()[patchi].size())
+            {
+                Tmin = min(Tmin, min(T.boundaryField()[patchi]));
+                Tmax = max(Tmax, max(T.boundaryField()[patchi]));
+            }
+        }
+        reduce(Tmin, minOp<scalar>());
+        reduce(Tmax, maxOp<scalar>());
+        Tmin = max(Tmin, scalar(1.0));
+
+        // Stage 1: bounded 2nd-order gradient reconstruction T(C_new) = T_avg + gradT & (C_new - C_old)
+        if (objects.found(srcCName) && objects.found(gradTName))
+        {
+            const volVectorField srcCRaw
+            (
+                IOobject(srcCName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            );
+            const volVectorField gradTRaw
+            (
+                IOobject(gradTName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            );
+            const vectorField& C = mesh.C().primitiveField();
+            scalarField& Tf = T.primitiveFieldRef();
+            forAll(Tf, celli)
+            {
+                if (cover[celli] >= minCover)
+                {
+                    const vector cOld = srcCRaw[celli]/cover[celli];
+                    const vector gOld = gradTRaw[celli]/cover[celli];
+                    const scalar tNew = min(max(Tf[celli] + (gOld & (C[celli] - cOld)), Tmin), Tmax);
+                    Tf[celli] = tNew;
+                    ++nGradCorr;
+                }
+            }
+            evaluateCoupled(T);
+            T.write();
+        }
+    }
+    nGradCorr = returnReduce(nGradCorr, sumOp<label>());
+
+    // read wall helpers if present
+    autoPtr<volScalarField> wallGradTPtr;
+    autoPtr<volScalarField> wallDistPtr;
+    autoPtr<volScalarField> wallAlphaPtr;
+    if (objects.found(wallGradTName) && objects.found(wallDistName))
+    {
+        wallGradTPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject(wallGradTName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            )
+        );
+        wallDistPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject(wallDistName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            )
+        );
+    }
+    if (objects.found(wallAlphaName))
+    {
+        wallAlphaPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject(wallAlphaName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            )
+        );
+    }
+
+    // Stage 2: scale near-wall k (low-Re fixedValue k ~ y^2) on refined wall cells before turbulence refresh
+    if (wallDistPtr.valid() && objects.found("k"))
+    {
+        volScalarField kFld
+        (
+            IOobject("k", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        const auto& deltaCoeffs = mesh.deltaCoeffs().boundaryField();
+        scalarField minRatio(mesh.nCells(), 1.0);
+        scalarField kWall(mesh.nCells(), 0.0);
+        boolList scaleK(mesh.nCells(), false);
+        forAll(mesh.boundaryMesh(), patchi)
+        {
+            if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+            {
+                continue;
+            }
+            const fvPatchScalarField& kp = kFld.boundaryField()[patchi];
+            if (!kp.fixesValue())
+            {
+                continue;
+            }
+            const scalarField& yOldP = wallDistPtr().boundaryField()[patchi];
+            const labelUList& fc = kp.patch().faceCells();
+            forAll(kp, i)
+            {
+                const scalar yNew = 1.0/max(deltaCoeffs[patchi][i], scalar(VSMALL));
+                const scalar yOld = yOldP[i];
+                if (yOld > SMALL && yNew < 0.999*yOld)
+                {
+                    const label celli = fc[i];
+                    const scalar r = yNew/yOld;
+                    if (!scaleK[celli] || r < minRatio[celli])
+                    {
+                        minRatio[celli] = r;
+                        kWall[celli] = kp[i];
+                        scaleK[celli] = true;
+                    }
+                }
+            }
+        }
+        bool anyK = false;
+        forAll(kFld, celli)
+        {
+            if (scaleK[celli])
+            {
+                kFld[celli] = max(kWall[celli] + (kFld[celli] - kWall[celli])*sqr(minRatio[celli]), scalar(SMALL));
+                anyK = true;
+            }
+        }
+        if (returnReduce(anyK, orOp<bool>()))
+        {
+            evaluateCoupled(kFld);
+            kFld.write();
+        }
+    }
+
+    // Stage 3 & 4: build thermo (+ turbulence when present) to:
+    //   - sync omega in omegaWallFunction cells to y_new
+    //   - refresh nut & alphat wall functions on the new mesh
+    //   - apply wall-flux-consistent layer-1 T reconstruction using alphaEff_old / alphaEff_new
+    //   - write EOS-consistent rho = thermo.rho()
+    if (!hasThermoDict(mesh) || !objects.found("p"))
+    {
+        return;
+    }
+
+    autoPtr<fluidThermo> pThermo(fluidThermo::New(mesh));
+    fluidThermo& thermo = pThermo();
+    volScalarField rho
+    (
+        IOobject("rho", tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+        thermo.rho()
+    );
+
+    // update omega in omegaWallFunction cells to match the new mesh's y_1 before turbulence->validate()
+    if (wallDistPtr.valid() && objects.found("omega") && objects.found("k"))
+    {
+        volScalarField omegaFld
+        (
+            IOobject("omega", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        const volScalarField kFld
+        (
+            IOobject("k", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        const auto& deltaCoeffs = mesh.deltaCoeffs().boundaryField();
+        const auto& muBf = thermo.mu()().boundaryField();
+        const auto& rhoBf = rho.boundaryField();
+        scalarField sumOmega(mesh.nCells(), 0);
+        scalarField sumCnt(mesh.nCells(), 0);
+        const scalar beta1 = 0.075;
+        const scalar Cmu25 = Foam::pow025(scalar(0.09));
+        const scalar kappa = 0.41;
+
+        forAll(mesh.boundaryMesh(), patchi)
+        {
+            if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+            {
+                continue;
+            }
+            const fvPatchScalarField& omP = omegaFld.boundaryField()[patchi];
+            if (omP.type() != "omegaWallFunction")
+            {
+                continue;
+            }
+            const labelUList& fc = omP.patch().faceCells();
+            forAll(omP, i)
+            {
+                const label celli = fc[i];
+                const scalar yNew = 1.0/max(deltaCoeffs[patchi][i], scalar(VSMALL));
+                const scalar nuw = muBf[patchi][i]/max(rhoBf[patchi][i], scalar(VSMALL));
+                const scalar omVis = 6.0*nuw/(beta1*sqr(yNew));
+                const scalar omLog = Foam::sqrt(max(kFld[celli], scalar(SMALL)))/(Cmu25*kappa*yNew);
+                sumOmega[celli] += Foam::sqrt(sqr(omVis) + sqr(omLog));
+                sumCnt[celli] += 1.0;
+            }
+        }
+        bool anyOm = false;
+        forAll(omegaFld, celli)
+        {
+            if (sumCnt[celli] > 0)
+            {
+                omegaFld[celli] = sumOmega[celli]/sumCnt[celli];
+                anyOm = true;
+            }
+        }
+        if (returnReduce(anyOm, orOp<bool>()))
+        {
+            evaluateCoupled(omegaFld);
+            omegaFld.write();
+        }
+    }
+
+    // refresh nut and alphat via turbulenceModel::validate() when turbulent
+    autoPtr<volVectorField> UPtr;
+    autoPtr<surfaceScalarField> phiPtr;
+    autoPtr<compressible::turbulenceModel> turbPtr;
+    if (hasTurbulenceDict(mesh) && objects.found("U") && objects.found("alphat"))
+    {
+        UPtr.reset
+        (
+            new volVectorField
+            (
+                IOobject("U", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+                mesh
+            )
+        );
+        phiPtr.reset
+        (
+            new surfaceScalarField
+            (
+                IOobject("phiRemeshTmp", tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                fvc::interpolate(rho*UPtr()) & mesh.Sf()
+            )
+        );
+        turbPtr = compressible::turbulenceModel::New(rho, UPtr(), phiPtr(), thermo);
+        turbPtr->validate();
+    }
+
+    tmp<volScalarField> tAlphaEffNew
+    (
+        turbPtr.valid() ? turbPtr->alphaEff() : tmp<volScalarField>(thermo.alphahe())
+    );
+    const volScalarField& alphaEffNew = tAlphaEffNew();
+
+    // Stage 4: wall-flux-consistent thermal sub-cell reconstruction on fixed-value / mixed walls.
+    // Reconstructs ALL new cells whose wall-normal distance y_w lies strictly inside the old first cell
+    // (0 < y_w < y_1^old), plus partially covered layer-1 cells (cover < 0.95), walking outward from wall
+    // faces layer by layer (across processor patches too) so there is no cliff between layer 1 and layer 2.
+    label nWallCorr = 0;
+    if (wallGradTPtr.valid() && wallDistPtr.valid())
+    {
+        volScalarField& T = thermo.T();
+        const vectorField& C = mesh.C().primitiveField();
+        const auto& deltaCoeffs = mesh.deltaCoeffs().boundaryField();
+        const auto& magSf = mesh.magSf().boundaryField();
+        const auto& Sf = mesh.Sf().boundaryField();
+        const auto& Cf = mesh.Cf().boundaryField();
+
+        scalarField tag(mesh.nCells(), 0);
+        scalarField cellTw(mesh.nCells(), 0);
+        scalarField cellSlope(mesh.nCells(), 0);
+        scalarField cellYOld(mesh.nCells(), 0);
+        vectorField cellWallPt(mesh.nCells(), Zero);
+        vectorField cellInNorm(mesh.nCells(), Zero);
+
+        scalarField sumT(mesh.nCells(), 0);
+        scalarField sumW(mesh.nCells(), 0);
+        scalarField sumTw(mesh.nCells(), 0);
+        scalarField sumSlope(mesh.nCells(), 0);
+        scalarField sumYOld(mesh.nCells(), 0);
+        vectorField sumWallPt(mesh.nCells(), Zero);
+        vectorField sumInNorm(mesh.nCells(), Zero);
+
+        // Layer 0: wall-adjacent cells
+        forAll(mesh.boundaryMesh(), patchi)
+        {
+            if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+            {
+                continue;
+            }
+            const fvPatchScalarField& Tp = T.boundaryField()[patchi];
+            if (!Tp.fixesValue())
+            {
+                continue;
+            }
+            const scalarField& gOldP = wallGradTPtr().boundaryField()[patchi];
+            const scalarField& yOldP = wallDistPtr().boundaryField()[patchi];
+            const scalarField& aNewP = alphaEffNew.boundaryField()[patchi];
+            const scalarField* aOldP = wallAlphaPtr.valid() ? &wallAlphaPtr().boundaryField()[patchi] : nullptr;
+            const labelUList& fc = Tp.patch().faceCells();
+
+            forAll(Tp, i)
+            {
+                const label celli = fc[i];
+                const scalar yNew = 1.0/max(deltaCoeffs[patchi][i], scalar(VSMALL));
+                const scalar yOld = yOldP[i];
+                if (yOld > SMALL && (yNew < 0.999*yOld || cover[celli] < 0.95))
+                {
+                    scalar alphaRatio = 1.0;
+                    if (aOldP && aNewP[i] > VSMALL && (*aOldP)[i] > VSMALL)
+                    {
+                        alphaRatio = (*aOldP)[i]/aNewP[i];
+                    }
+                    const scalar Tw = Tp[i];
+                    const scalar slope = gOldP[i]*alphaRatio;
+                    const scalar tLo = min(Tw, T0th[celli]);
+                    const scalar tHi = max(Tw, T0th[celli]);
+                    const scalar tFlux = min(max(Tw - slope*yNew, tLo), tHi);
+                    const scalar w = magSf[patchi][i]*deltaCoeffs[patchi][i];
+                    const vector inNorm = -Sf[patchi][i]/max(magSf[patchi][i], scalar(VSMALL));
+                    sumT[celli] += w*tFlux;
+                    sumW[celli] += w;
+                    sumTw[celli] += w*Tw;
+                    sumSlope[celli] += w*slope;
+                    sumYOld[celli] += w*yOld;
+                    sumWallPt[celli] += w*Cf[patchi][i];
+                    sumInNorm[celli] += w*inNorm;
+                }
+            }
+        }
+        forAll(T, celli)
+        {
+            if (sumW[celli] > 0)
+            {
+                const scalar invW = 1.0/sumW[celli];
+                T[celli] = sumT[celli]*invW;
+                cellTw[celli] = sumTw[celli]*invW;
+                cellSlope[celli] = sumSlope[celli]*invW;
+                cellYOld[celli] = sumYOld[celli]*invW;
+                cellWallPt[celli] = sumWallPt[celli]*invW;
+                const vector nAvg = sumInNorm[celli]*invW;
+                cellInNorm[celli] = nAvg/max(mag(nAvg), scalar(VSMALL));
+                tag[celli] = 1;
+                ++nWallCorr;
+            }
+        }
+
+        // Layers 1..7: sub-cells strictly inside 0 < y_w < y_1^old
+        const labelUList& own = mesh.owner();
+        const labelUList& nei = mesh.neighbour();
+        const label nInternal = mesh.nInternalFaces();
+        for (label layer = 1; layer < 8; ++layer)
+        {
+            scalarField nextT(mesh.nCells(), 0);
+            scalarField nextW(mesh.nCells(), 0);
+            scalarField nextTw(mesh.nCells(), 0);
+            scalarField nextSlope(mesh.nCells(), 0);
+            scalarField nextYOld(mesh.nCells(), 0);
+            vectorField nextWallPt(mesh.nCells(), Zero);
+            vectorField nextInNorm(mesh.nCells(), Zero);
+
+            auto tryPropagate = [&](const label dst, const scalar tw, const scalar slope,
+                                    const scalar yOld, const vector& wPt, const vector& inN)
+            {
+                const scalar yw = (C[dst] - wPt) & inN;
+                if (yw > SMALL && yw < 0.999*yOld)
+                {
+                    const scalar tLo = min(tw, T0th[dst]);
+                    const scalar tHi = max(tw, T0th[dst]);
+                    const scalar tSub = min(max(tw - slope*yw, tLo), tHi);
+                    nextT[dst] += tSub;
+                    nextTw[dst] += tw;
+                    nextSlope[dst] += slope;
+                    nextYOld[dst] += yOld;
+                    nextWallPt[dst] += wPt;
+                    nextInNorm[dst] += inN;
+                    nextW[dst] += 1.0;
+                }
+            };
+
+            for (label facei = 0; facei < nInternal; ++facei)
+            {
+                const label o = own[facei];
+                const label n = nei[facei];
+                if (tag[o] > 0.5 && tag[n] < 0.5)
+                {
+                    tryPropagate(n, cellTw[o], cellSlope[o], cellYOld[o], cellWallPt[o], cellInNorm[o]);
+                }
+                else if (tag[n] > 0.5 && tag[o] < 0.5)
+                {
+                    tryPropagate(o, cellTw[n], cellSlope[n], cellYOld[n], cellWallPt[n], cellInNorm[n]);
+                }
+            }
+
+            // across processor/coupled patches
+            scalarField nbrTag(mesh.nBoundaryFaces());
+            scalarField nbrTw(mesh.nBoundaryFaces());
+            scalarField nbrSlope(mesh.nBoundaryFaces());
+            scalarField nbrYOld(mesh.nBoundaryFaces());
+            vectorField nbrWallPt(mesh.nBoundaryFaces());
+            vectorField nbrInNorm(mesh.nBoundaryFaces());
+            syncTools::swapBoundaryCellList(mesh, tag, nbrTag);
+            syncTools::swapBoundaryCellList(mesh, cellTw, nbrTw);
+            syncTools::swapBoundaryCellList(mesh, cellSlope, nbrSlope);
+            syncTools::swapBoundaryCellList(mesh, cellYOld, nbrYOld);
+            syncTools::swapBoundaryCellList(mesh, cellWallPt, nbrWallPt);
+            syncTools::swapBoundaryCellList(mesh, cellInNorm, nbrInNorm);
+            for (const polyPatch& pp : mesh.boundaryMesh())
+            {
+                if (!pp.coupled())
+                {
+                    continue;
+                }
+                forAll(pp, i)
+                {
+                    const label bFacei = pp.start() + i - nInternal;
+                    const label o = own[pp.start() + i];
+                    if (nbrTag[bFacei] > 0.5 && tag[o] < 0.5)
+                    {
+                        tryPropagate(o, nbrTw[bFacei], nbrSlope[bFacei], nbrYOld[bFacei],
+                                     nbrWallPt[bFacei], nbrInNorm[bFacei]);
+                    }
+                }
+            }
+
+            label nLayer = 0;
+            forAll(T, celli)
+            {
+                if (nextW[celli] > 0)
+                {
+                    const scalar invW = 1.0/nextW[celli];
+                    T[celli] = nextT[celli]*invW;
+                    cellTw[celli] = nextTw[celli]*invW;
+                    cellSlope[celli] = nextSlope[celli]*invW;
+                    cellYOld[celli] = nextYOld[celli]*invW;
+                    cellWallPt[celli] = nextWallPt[celli]*invW;
+                    const vector nAvg = nextInNorm[celli]*invW;
+                    cellInNorm[celli] = nAvg/max(mag(nAvg), scalar(VSMALL));
+                    tag[celli] = 1;
+                    ++nLayer;
+                }
+            }
+            nWallCorr += nLayer;
+            if (returnReduce(nLayer, sumOp<label>()) == 0)
+            {
+                break;
+            }
+        }
+
+        nWallCorr = returnReduce(nWallCorr, sumOp<label>());
+        if (nWallCorr > 0)
+        {
+            evaluateCoupled(T);
+            T.write();
+        }
+    }
+
+    // update he from the reconstructed T BEFORE thermo.correct(): heThermo::correct() recalculates T from he
+    // if he is not updated first, which would leave rho at the pre-Stage-4 temperature (creating a huge
+    // (thermo.rho() - rho_disk)/dt expansion pulse right at the hot wall on step 1)
+    thermo.he() == thermo.he(thermo.p(), thermo.T());
+    thermo.correct();
+    rho = thermo.rho();
+    rho.write();
+
+    // linearly scale near-wall U toward fixed-value wall velocity U_w inside 0 < y_w < y_1^old
+    // (eliminates 4x shear/turbulence-production and wall-normal flux divergence spikes on step 1)
+    if (wallDistPtr.valid() && objects.found("U"))
+    {
+        volVectorField& U = UPtr.valid() ? UPtr() : *(new volVectorField
+        (
+            IOobject("U", tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        ));
+        autoPtr<volVectorField> localU(UPtr.valid() ? nullptr : &U);
+        const vectorField U0th(U.primitiveField());
+        const vectorField& C = mesh.C().primitiveField();
+        const auto& deltaCoeffs = mesh.deltaCoeffs().boundaryField();
+        const auto& magSf = mesh.magSf().boundaryField();
+        const auto& Sf = mesh.Sf().boundaryField();
+        const auto& Cf = mesh.Cf().boundaryField();
+
+        scalarField uTag(mesh.nCells(), 0);
+        vectorField cellUw(mesh.nCells(), Zero);
+        scalarField cellYOldU(mesh.nCells(), 0);
+        vectorField cellWPtU(mesh.nCells(), Zero);
+        vectorField cellInNU(mesh.nCells(), Zero);
+
+        vectorField sumU(mesh.nCells(), Zero);
+        scalarField sumWU(mesh.nCells(), 0);
+        vectorField sumUw(mesh.nCells(), Zero);
+        scalarField sumYOldU(mesh.nCells(), 0);
+        vectorField sumWPtU(mesh.nCells(), Zero);
+        vectorField sumInNU(mesh.nCells(), Zero);
+
+        forAll(mesh.boundaryMesh(), patchi)
+        {
+            if (!isA<wallPolyPatch>(mesh.boundaryMesh()[patchi]))
+            {
+                continue;
+            }
+            const fvPatchVectorField& Up = U.boundaryField()[patchi];
+            if (!Up.fixesValue())
+            {
+                continue;
+            }
+            const scalarField& yOldP = wallDistPtr().boundaryField()[patchi];
+            const labelUList& fc = Up.patch().faceCells();
+            forAll(Up, i)
+            {
+                const label celli = fc[i];
+                const scalar yNew = 1.0/max(deltaCoeffs[patchi][i], scalar(VSMALL));
+                const scalar yOld = yOldP[i];
+                if (yOld > SMALL && yNew < 0.999*yOld)
+                {
+                    const scalar frac = yNew/yOld;
+                    const vector uNew = Up[i] + frac*(U0th[celli] - Up[i]);
+                    const scalar w = magSf[patchi][i]*deltaCoeffs[patchi][i];
+                    const vector inNorm = -Sf[patchi][i]/max(magSf[patchi][i], scalar(VSMALL));
+                    sumU[celli] += w*uNew;
+                    sumWU[celli] += w;
+                    sumUw[celli] += w*Up[i];
+                    sumYOldU[celli] += w*yOld;
+                    sumWPtU[celli] += w*Cf[patchi][i];
+                    sumInNU[celli] += w*inNorm;
+                }
+            }
+        }
+        bool anyU = false;
+        forAll(U, celli)
+        {
+            if (sumWU[celli] > 0)
+            {
+                const scalar invW = 1.0/sumWU[celli];
+                U[celli] = sumU[celli]*invW;
+                cellUw[celli] = sumUw[celli]*invW;
+                cellYOldU[celli] = sumYOldU[celli]*invW;
+                cellWPtU[celli] = sumWPtU[celli]*invW;
+                const vector nAvg = sumInNU[celli]*invW;
+                cellInNU[celli] = nAvg/max(mag(nAvg), scalar(VSMALL));
+                uTag[celli] = 1;
+                anyU = true;
+            }
+        }
+        const labelUList& own = mesh.owner();
+        const labelUList& nei = mesh.neighbour();
+        const label nInternal = mesh.nInternalFaces();
+        for (label layer = 1; layer < 8; ++layer)
+        {
+            vectorField nextU(mesh.nCells(), Zero);
+            scalarField nextW(mesh.nCells(), 0);
+            vectorField nextUw(mesh.nCells(), Zero);
+            scalarField nextYOld(mesh.nCells(), 0);
+            vectorField nextWPt(mesh.nCells(), Zero);
+            vectorField nextInN(mesh.nCells(), Zero);
+
+            auto propU = [&](const label dst, const vector& uw, const scalar yOld,
+                             const vector& wPt, const vector& inN)
+            {
+                const scalar yw = (C[dst] - wPt) & inN;
+                if (yw > SMALL && yw < 0.999*yOld)
+                {
+                    const scalar frac = yw/yOld;
+                    nextU[dst] += uw + frac*(U0th[dst] - uw);
+                    nextUw[dst] += uw;
+                    nextYOld[dst] += yOld;
+                    nextWPt[dst] += wPt;
+                    nextInN[dst] += inN;
+                    nextW[dst] += 1.0;
+                }
+            };
+            for (label facei = 0; facei < nInternal; ++facei)
+            {
+                const label o = own[facei];
+                const label n = nei[facei];
+                if (uTag[o] > 0.5 && uTag[n] < 0.5)
+                {
+                    propU(n, cellUw[o], cellYOldU[o], cellWPtU[o], cellInNU[o]);
+                }
+                else if (uTag[n] > 0.5 && uTag[o] < 0.5)
+                {
+                    propU(o, cellUw[n], cellYOldU[n], cellWPtU[n], cellInNU[n]);
+                }
+            }
+            scalarField nbrTag(mesh.nBoundaryFaces());
+            vectorField nbrUw(mesh.nBoundaryFaces());
+            scalarField nbrYOld(mesh.nBoundaryFaces());
+            vectorField nbrWPt(mesh.nBoundaryFaces());
+            vectorField nbrInN(mesh.nBoundaryFaces());
+            syncTools::swapBoundaryCellList(mesh, uTag, nbrTag);
+            syncTools::swapBoundaryCellList(mesh, cellUw, nbrUw);
+            syncTools::swapBoundaryCellList(mesh, cellYOldU, nbrYOld);
+            syncTools::swapBoundaryCellList(mesh, cellWPtU, nbrWPt);
+            syncTools::swapBoundaryCellList(mesh, cellInNU, nbrInN);
+            for (const polyPatch& pp : mesh.boundaryMesh())
+            {
+                if (!pp.coupled())
+                {
+                    continue;
+                }
+                forAll(pp, i)
+                {
+                    const label bFacei = pp.start() + i - nInternal;
+                    const label o = own[pp.start() + i];
+                    if (nbrTag[bFacei] > 0.5 && uTag[o] < 0.5)
+                    {
+                        propU(o, nbrUw[bFacei], nbrYOld[bFacei], nbrWPt[bFacei], nbrInN[bFacei]);
+                    }
+                }
+            }
+            label nLayer = 0;
+            forAll(U, celli)
+            {
+                if (nextW[celli] > 0)
+                {
+                    const scalar invW = 1.0/nextW[celli];
+                    U[celli] = nextU[celli]*invW;
+                    cellUw[celli] = nextUw[celli]*invW;
+                    cellYOldU[celli] = nextYOld[celli]*invW;
+                    cellWPtU[celli] = nextWPt[celli]*invW;
+                    const vector nAvg = nextInN[celli]*invW;
+                    cellInNU[celli] = nAvg/max(mag(nAvg), scalar(VSMALL));
+                    uTag[celli] = 1;
+                    ++nLayer;
+                }
+            }
+            if (nLayer > 0)
+            {
+                anyU = true;
+            }
+            if (returnReduce(nLayer, sumOp<label>()) == 0)
+            {
+                break;
+            }
+        }
+        if (returnReduce(anyU, orOp<bool>()))
+        {
+            evaluateCoupled(U);
+            U.write();
+        }
+    }
+
+    if (turbPtr.valid())
+    {
+        turbPtr->validate();
+        if (mesh.foundObject<volScalarField>("nut"))
+        {
+            mesh.lookupObject<volScalarField>("nut").write();
+        }
+        if (mesh.foundObject<volScalarField>("alphat"))
+        {
+            mesh.lookupObject<volScalarField>("alphat").write();
+        }
+    }
+
+    Info<< "thermal reconstruction: 2nd-order gradient applied to " << nGradCorr
+        << " cells, wall-flux layer-1 adjusted on " << nWallCorr << " cells, rho synced to thermo EOS" << endl;
+}
+
+
+void removeIfExists(const fvMesh& mesh, const word& fieldName)
+{
+    const IOobject io(fieldName, mesh.time().timeName(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false);
+    const fileName path(io.objectPath());
+    if (isFile(path))
+    {
+        rm(path);
+    }
+    const fileName gzPath(path + ".gz");
+    if (isFile(gzPath))
+    {
+        rm(gzPath);
+    }
+}
+
+
 int main(int argc, char *argv[])
 {
     argList::addNote("remeshing: gas mass, coverage field, combined map, mass fix");
     argList::addOption("mass", "kg", "gas mass to restore: p and rho are scaled by mass/gasMass");
-    argList::addBoolOption("writeCover", "write remeshCover = 1 (old mesh, before mapping)");
-    argList::addBoolOption("combine", "fill the cells the volume-weighted map left without overlap");
+    argList::addBoolOption("writeCover", "write remeshCover = 1 and thermal helpers (old mesh, before mapping)");
+    argList::addBoolOption("combine", "fill uncovered cells, reconstruct near-wall thermal profile, sync EOS rho");
     argList::addOption("minCover", "frac", "below this covered fraction a cell is filled from its neighbours (0.05)");
     argList::addOption("warmStart", "zone", "gas T along z from the cellZone's ends (-warmStartT), p for the same mass");
     argList::addOption("warmStartT", "(Tlow Thigh)", "warm start T at the -z and +z ends of the zone");
@@ -323,7 +1301,7 @@ int main(int argc, char *argv[])
     {
         volScalarField cover
         (
-            IOobject(coverName, runTime.timeName(), mesh, IOobject::NO_READ, IOobject::NO_WRITE),
+            IOobject(coverName, runTime.timeName(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
             mesh,
             dimensionedScalar(dimless, 1),
             calculatedFvPatchScalarField::typeName
@@ -332,11 +1310,13 @@ int main(int argc, char *argv[])
         Info<< "wrote " << coverName << endl;
 
         const IOobjectList objects(mesh, runTime.timeName());
+        writeThermalHelpers(mesh, objects);
+
         for (const word& name : matrixFields(mesh, objects))
         {
             volScalarField Ts
             (
-                IOobject(name, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+                IOobject(name, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
                 mesh
             );
             matrixReport(mesh, Ts, "before the map");
@@ -355,31 +1335,32 @@ int main(int argc, char *argv[])
         {
             const volScalarField cover
             (
-                IOobject(coverName, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+                IOobject(coverName, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
                 mesh
             );
             nFields += combineFields<scalar>(mesh, objects, cover, minCover, nUncovered, nUnfilled);
             nFields += combineFields<vector>(mesh, objects, cover, minCover, nUncovered, nUnfilled);
             Info<< "coverage of the new cells by the old mesh: min " << gMin(cover.primitiveField())
                 << ", max " << gMax(cover.primitiveField()) << endl;
+            if (nUnfilled)
+            {
+                FatalErrorInFunction
+                    << nUnfilled << " cells without overlap have no filled neighbour within 20 layers" << exit(FatalError);
+            }
+            reconstructThermalAndWallFields(mesh, cover, minCover, objects);
             coverPath = cover.objectPath();
         }
         for (const word& name : matrixFields(mesh, IOobjectList(mesh, runTime.timeName())))
         {
             const volScalarField Ts
             (
-                IOobject(name, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+                IOobject(name, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
                 mesh
             );
             matrixReport(mesh, Ts, "after the map");
         }
         Info<< "combined " << nFields << " fields, " << nUncovered << " cells without overlap filled from their "
             << "neighbours (covered below " << minCover << ")" << endl;
-        if (nUnfilled)
-        {
-            FatalErrorInFunction
-                << nUnfilled << " cells without overlap have no filled neighbour within 20 layers" << exit(FatalError);
-        }
     }
 
     if (args.found("warmStart"))
@@ -404,8 +1385,8 @@ int main(int argc, char *argv[])
         reduce(zLow, minOp<scalar>());
         reduce(zHigh, maxOp<scalar>());
 
-        volScalarField T(IOobject("T", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE), mesh);
-        volScalarField p(IOobject("p", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE), mesh);
+        volScalarField T(IOobject("T", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false), mesh);
+        volScalarField p(IOobject("p", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false), mesh);
         const scalarField& V = mesh.V();
         const scalarField T0(T.primitiveField());
         const scalarField p0(p.primitiveField());
@@ -438,7 +1419,7 @@ int main(int argc, char *argv[])
         p.write();
 
         // a rho of that time (if any) follows p/T
-        IOobject rhoIO("rho", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE);
+        IOobject rhoIO("rho", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false);
         if (rhoIO.typeHeaderOk<volScalarField>(true))
         {
             volScalarField rho(rhoIO, mesh);
@@ -454,7 +1435,7 @@ int main(int argc, char *argv[])
     }
 
     // gas mass (compressible only)
-    IOobject rhoIO("rho", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE);
+    IOobject rhoIO("rho", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false);
     if (!rhoIO.typeHeaderOk<volScalarField>(true))
     {
         if (args.found("mass"))
@@ -463,6 +1444,10 @@ int main(int argc, char *argv[])
         }
         if (!coverPath.empty())
         {
+            for (const word& helper : {srcCName, gradTName, wallGradTName, wallDistName, wallAlphaName})
+            {
+                removeIfExists(mesh, helper);
+            }
             rm(coverPath);
         }
         Info<< "End" << endl;
@@ -478,7 +1463,7 @@ int main(int argc, char *argv[])
         const dimensionedScalar factor(dimless, mass/mass0);
         volScalarField p
         (
-            IOobject("p", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+            IOobject("p", runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
             mesh
         );
         rho *= factor;
@@ -489,9 +1474,13 @@ int main(int argc, char *argv[])
             << " (gas mass " << mass0 << " -> " << mass << ")" << endl;
     }
 
-    // the map is finished: its marker goes last
+    // the map is finished: remove thermal helpers first, and remeshCover very last
     if (!coverPath.empty())
     {
+        for (const word& helper : {srcCName, gradTName, wallGradTName, wallDistName, wallAlphaName})
+        {
+            removeIfExists(mesh, helper);
+        }
         rm(coverPath);
     }
     Info<< "End" << endl;

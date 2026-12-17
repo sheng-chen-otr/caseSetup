@@ -28,7 +28,7 @@ DEFAULTS = {
     'pclusterVersion': '3.12.0',
     'imageOs': 'ubuntu2204',
     'headInstance': 'c8a.2xlarge',
-    'solveInstance': 'hpc8a.96xlarge',
+    'solveInstance': 'hpc7a.96xlarge',
     'postInstance': 'r8a.2xlarge',
     'solveMaxCount': '2',
     'postMaxCount': '1',

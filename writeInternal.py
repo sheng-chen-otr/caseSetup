@@ -4251,7 +4251,8 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
         fos.append(functionObject('gasMass', volume + [('operation', 'volIntegrate;'), ('fields', '(rho);'),
                                                        ('writeFields', 'false;')]))
         fos.append(functionObject('wallHeatFlux', [('type', 'wallHeatFlux;'), ('libs', '(fieldFunctionObjects);'),
-                                                   ('patches', '(%s);' % (' '.join(allPatches)))],
+                                                   ('patches', '(%s);' % (' '.join(allPatches))),
+                                                   ('executeAtStart', 'false;')],
                                    fieldWriter=True))
     if motionInfo:
         #kinematic p for incompressible runs: forces scaled by the gas density at the charge state

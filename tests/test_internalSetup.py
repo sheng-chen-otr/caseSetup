@@ -693,10 +693,11 @@ def test_compressible_dicts_unchanged(tmp_path, monkeypatch, repo_root):
     assert 'pRef' not in (tmp_path / 'system/fvSolution').read_text()
     fos = (tmp_path / 'system/internalFunctionObjects').read_text()
     assert 'gasMass' in fos and 'fields          (p T rho);' in fos
-    #wallHeatFlux: .dat every step, the field only at the write times
+    #wallHeatFlux: .dat every step, the field only at the write times, no duplicate restart row
     heat = fos[fos.index('wallHeatFlux\n{'):]
     heat = heat[:heat.index('}')]
     assert 'executeControl  timeStep;' in heat and 'writeControl    writeTime;' in heat
+    assert 'executeAtStart  false;' in heat
 
 
 def test_relaxation_auto_steady(tmp_path, monkeypatch, repo_root):
