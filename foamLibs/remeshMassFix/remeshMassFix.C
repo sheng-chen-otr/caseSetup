@@ -72,6 +72,9 @@ static const word gradTName("remeshGradT");
 static const word wallGradTName("remeshWallGradT");
 static const word wallDistName("remeshWallDist");
 static const word wallAlphaName("remeshWallAlpha");
+static const word matSrcZPrefix("remeshMatSrcZ_");
+static const word matGradZPrefix("remeshMatGradZ_");
+static const word matMetaName("remeshMatrixMeta");
 
 
 bool isRemeshHelper(const word& name)
@@ -81,7 +84,9 @@ bool isRemeshHelper(const word& name)
         || name == gradTName
         || name == wallGradTName
         || name == wallDistName
-        || name == wallAlphaName;
+        || name == wallAlphaName
+        || (name.size() > matSrcZPrefix.size() && name.substr(0, matSrcZPrefix.size()) == matSrcZPrefix)
+        || (name.size() > matGradZPrefix.size() && name.substr(0, matGradZPrefix.size()) == matGradZPrefix);
 }
 
 
@@ -385,6 +390,329 @@ void extendMatrixField(const fvMesh& mesh, volScalarField& Ts, const label nLaye
     const label nFilled = returnReduce(fillFromNeighbours(mesh, Ts.primitiveFieldRef(), isSet, nLayers), sumOp<label>());
     Info<< "matrix " << Ts.name() << ": " << nFilled << " cells around the zone set from the zone (" << nLayers
         << " layers)" << endl;
+}
+
+
+// write per-zone axial source-z, interior dTs/dz, and zone metadata (mean/min/max Ts, z bounds) on the old mesh
+// before extending Ts and running mapFieldsPar, so -combine can undo octree-snapping end-layer shifts and conserve
+// matrix thermal energy
+void writeMatrixHelpers(const fvMesh& mesh, const IOobjectList& objects)
+{
+    const word tName(mesh.time().timeName());
+    const labelUList& own = mesh.owner();
+    const labelUList& nei = mesh.neighbour();
+    const label nInternal = mesh.nInternalFaces();
+    const vectorField& C = mesh.C().primitiveField();
+    const scalarField& V = mesh.V();
+
+    vectorField nbrC(mesh.nBoundaryFaces(), Zero);
+    syncTools::swapBoundaryCellPositions(mesh, C, nbrC);
+
+    IOdictionary meta
+    (
+        IOobject(matMetaName, tName, "uniform", mesh.time(), IOobject::NO_READ, IOobject::NO_WRITE, false)
+    );
+    bool anyTs = false;
+
+    for (const word& name : matrixFields(mesh, objects))
+    {
+        volScalarField Ts
+        (
+            IOobject(name, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        matrixReport(mesh, Ts, "before the map");
+
+        if (name.substr(0, 3) == "Ts_")
+        {
+            const word zone(matrixZone(name));
+            const labelList& zoneCells = mesh.cellZones()[mesh.cellZones().findZoneID(zone)];
+
+            scalarField inZone(mesh.nCells(), 0);
+            scalar volOld = 0;
+            scalar sumTV = 0;
+            scalar TsMinOld = GREAT;
+            scalar TsMaxOld = -GREAT;
+            scalar zMinOld = GREAT;
+            scalar zMaxOld = -GREAT;
+            for (const label celli : zoneCells)
+            {
+                inZone[celli] = 1;
+                volOld += V[celli];
+                sumTV += Ts[celli]*V[celli];
+                TsMinOld = min(TsMinOld, Ts[celli]);
+                TsMaxOld = max(TsMaxOld, Ts[celli]);
+                zMinOld = min(zMinOld, C[celli].z());
+                zMaxOld = max(zMaxOld, C[celli].z());
+            }
+            reduce(volOld, sumOp<scalar>());
+            reduce(sumTV, sumOp<scalar>());
+            reduce(TsMinOld, minOp<scalar>());
+            reduce(TsMaxOld, maxOp<scalar>());
+            reduce(zMinOld, minOp<scalar>());
+            reduce(zMaxOld, maxOp<scalar>());
+
+            if (volOld > VSMALL)
+            {
+                dictionary zDict;
+                zDict.add("vol", volOld);
+                zDict.add("meanTs", sumTV/volOld);
+                zDict.add("TsMin", TsMinOld);
+                zDict.add("TsMax", TsMaxOld);
+                zDict.add("zMin", zMinOld);
+                zDict.add("zMax", zMaxOld);
+                meta.add(zone, zDict);
+                anyTs = true;
+
+                // interior-only weighted least-squares dTs/dz within zoneCells (no cliff from outside-zone Ts)
+                scalarField num(mesh.nCells(), 0);
+                scalarField den(mesh.nCells(), 0);
+                for (label facei = 0; facei < nInternal; ++facei)
+                {
+                    const label o = own[facei];
+                    const label n = nei[facei];
+                    if (inZone[o] > 0.5 && inZone[n] > 0.5)
+                    {
+                        const vector d = C[n] - C[o];
+                        const scalar dz = d.z();
+                        const scalar dT = Ts[n] - Ts[o];
+                        const scalar w = 1.0/max(magSqr(d), scalar(VSMALL));
+                        const scalar wNum = w*dz*dT;
+                        const scalar wDen = w*dz*dz;
+                        num[o] += wNum;
+                        den[o] += wDen;
+                        num[n] += wNum;
+                        den[n] += wDen;
+                    }
+                }
+                scalarField nbrInZone(mesh.nBoundaryFaces(), 0);
+                scalarField nbrTs(mesh.nBoundaryFaces(), 0);
+                syncTools::swapBoundaryCellList(mesh, inZone, nbrInZone);
+                syncTools::swapBoundaryCellList(mesh, Ts.primitiveField(), nbrTs);
+                for (const polyPatch& pp : mesh.boundaryMesh())
+                {
+                    if (!pp.coupled())
+                    {
+                        continue;
+                    }
+                    forAll(pp, i)
+                    {
+                        const label bFacei = pp.start() + i - nInternal;
+                        const label o = own[pp.start() + i];
+                        if (inZone[o] > 0.5 && nbrInZone[bFacei] > 0.5)
+                        {
+                            const vector d = nbrC[bFacei] - C[o];
+                            const scalar dz = d.z();
+                            const scalar dT = nbrTs[bFacei] - Ts[o];
+                            const scalar w = 1.0/max(magSqr(d), scalar(VSMALL));
+                            num[o] += w*dz*dT;
+                            den[o] += w*dz*dz;
+                        }
+                    }
+                }
+
+                // source-z and dTs/dz fields extended 4 layers outward in the same way as Ts
+                volScalarField matSrcZ
+                (
+                    IOobject(matSrcZPrefix + zone, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                    mesh,
+                    dimensionedScalar(dimLength, Zero),
+                    calculatedFvPatchScalarField::typeName
+                );
+                volScalarField matGradZ
+                (
+                    IOobject(matGradZPrefix + zone, tName, mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                    mesh,
+                    dimensionedScalar(dimTemperature/dimLength, Zero),
+                    calculatedFvPatchScalarField::typeName
+                );
+                for (const label celli : zoneCells)
+                {
+                    matSrcZ[celli] = C[celli].z();
+                    matGradZ[celli] = (den[celli] > VSMALL ? num[celli]/den[celli] : 0.0);
+                }
+                scalarField isSetZ(inZone);
+                scalarField isSetG(inZone);
+                fillFromNeighbours(mesh, matSrcZ.primitiveFieldRef(), isSetZ, 4);
+                fillFromNeighbours(mesh, matGradZ.primitiveFieldRef(), isSetG, 4);
+                evaluateCoupled(matSrcZ);
+                evaluateCoupled(matGradZ);
+                matSrcZ.write();
+                matGradZ.write();
+            }
+        }
+
+        extendMatrixField(mesh, Ts, 4);
+        Ts.write();
+    }
+
+    if (anyTs)
+    {
+        meta.regIOobject::write();
+    }
+}
+
+
+// after combineFields on the new mesh: compensate axial octree-snapping shift of each porous matrix zone using
+// normalized z coordinates (z_equiv - srcZ) and bounded exact mean-Ts conservation
+void reconstructMatrixFields
+(
+    const fvMesh& mesh,
+    const volScalarField& cover,
+    const scalar minCover,
+    const IOobjectList& objects
+)
+{
+    const word tName(mesh.time().timeName());
+    IOobject metaIO
+    (
+        matMetaName,
+        tName,
+        "uniform",
+        mesh.time(),
+        IOobject::MUST_READ,
+        IOobject::NO_WRITE,
+        false
+    );
+    if (!metaIO.typeHeaderOk<IOdictionary>(false))
+    {
+        return;
+    }
+    const IOdictionary meta(metaIO);
+    const vectorField& C = mesh.C().primitiveField();
+    const scalarField& V = mesh.V();
+
+    for (const word& name : matrixFields(mesh, objects))
+    {
+        if (name.substr(0, 3) != "Ts_")
+        {
+            continue;
+        }
+        const word zone(matrixZone(name));
+        if (!meta.found(zone))
+        {
+            continue;
+        }
+        const dictionary& zDict = meta.subDict(zone);
+        const scalar meanOld = zDict.get<scalar>("meanTs");
+        const scalar TsMinOld = zDict.get<scalar>("TsMin");
+        const scalar TsMaxOld = zDict.get<scalar>("TsMax");
+        const scalar zMinOld = zDict.get<scalar>("zMin");
+        const scalar zMaxOld = zDict.get<scalar>("zMax");
+        const scalar spanOld = zMaxOld - zMinOld;
+
+        volScalarField Ts
+        (
+            IOobject(name, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+            mesh
+        );
+        const labelList& zoneCells = mesh.cellZones()[mesh.cellZones().findZoneID(zone)];
+
+        scalar volNew = 0;
+        scalar sumBefore = 0;
+        scalar zMinNew = GREAT;
+        scalar zMaxNew = -GREAT;
+        for (const label celli : zoneCells)
+        {
+            volNew += V[celli];
+            sumBefore += Ts[celli]*V[celli];
+            zMinNew = min(zMinNew, C[celli].z());
+            zMaxNew = max(zMaxNew, C[celli].z());
+        }
+        reduce(volNew, sumOp<scalar>());
+        reduce(sumBefore, sumOp<scalar>());
+        reduce(zMinNew, minOp<scalar>());
+        reduce(zMaxNew, maxOp<scalar>());
+        if (volNew <= VSMALL)
+        {
+            continue;
+        }
+        const scalar meanBefore = sumBefore/volNew;
+        const scalar spanNew = zMaxNew - zMinNew;
+
+        // Stage A: normalized-z Taylor shift Ts(z_equiv) = Ts_mapped + dTs/dz * (z_equiv - srcZ)
+        const word srcZName(matSrcZPrefix + zone);
+        const word gradZName(matGradZPrefix + zone);
+        if (spanOld > SMALL && spanNew > SMALL && objects.found(srcZName) && objects.found(gradZName))
+        {
+            const volScalarField srcZRaw
+            (
+                IOobject(srcZName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            );
+            const volScalarField gradZRaw
+            (
+                IOobject(gradZName, tName, mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
+                mesh
+            );
+            const scalar maxShift = max(0.25*spanOld, 2.0*max(mag(zMinNew - zMinOld), mag(zMaxNew - zMaxOld)));
+            for (const label celli : zoneCells)
+            {
+                if (cover[celli] >= minCover)
+                {
+                    const scalar s = (C[celli].z() - zMinNew)/spanNew;
+                    const scalar zEquiv = zMinOld + s*spanOld;
+                    const scalar srcZ = srcZRaw[celli]/cover[celli];
+                    const scalar gZ = gradZRaw[celli]/cover[celli];
+                    const scalar dz = min(max(zEquiv - srcZ, -maxShift), maxShift);
+                    Ts[celli] = min(max(Ts[celli] + gZ*dz, TsMinOld), TsMaxOld);
+                }
+            }
+        }
+
+        scalar sumAfterShift = 0;
+        for (const label celli : zoneCells)
+        {
+            sumAfterShift += Ts[celli]*V[celli];
+        }
+        reduce(sumAfterShift, sumOp<scalar>());
+        const scalar meanAfterShift = sumAfterShift/volNew;
+
+        // Stage B: bounded exact mean-Ts conservation (keeps every cell within [TsMinOld, TsMaxOld])
+        scalar meanCur = meanAfterShift;
+        for (label iter = 0; iter < 8; ++iter)
+        {
+            const scalar deltaT = meanOld - meanCur;
+            if (mag(deltaT) <= 1e-10)
+            {
+                break;
+            }
+            scalar freeVol = 0;
+            for (const label celli : zoneCells)
+            {
+                if ((deltaT > 0 && Ts[celli] < TsMaxOld - SMALL)
+                    || (deltaT < 0 && Ts[celli] > TsMinOld + SMALL))
+                {
+                    freeVol += V[celli];
+                }
+            }
+            reduce(freeVol, sumOp<scalar>());
+            if (freeVol <= VSMALL)
+            {
+                break;
+            }
+            const scalar step = deltaT*(volNew/freeVol);
+            scalar sumNew = 0;
+            for (const label celli : zoneCells)
+            {
+                if ((deltaT > 0 && Ts[celli] < TsMaxOld - SMALL)
+                    || (deltaT < 0 && Ts[celli] > TsMinOld + SMALL))
+                {
+                    Ts[celli] = min(max(Ts[celli] + step, TsMinOld), TsMaxOld);
+                }
+                sumNew += Ts[celli]*V[celli];
+            }
+            reduce(sumNew, sumOp<scalar>());
+            meanCur = sumNew/volNew;
+        }
+
+        evaluateCoupled(Ts);
+        Ts.write();
+
+        Info<< "matrix " << name << " shift fix: z [" << setprecision(10) << zMinOld << ", " << zMaxOld
+            << "] -> [" << zMinNew << ", " << zMaxNew << "], mean Ts " << meanBefore
+            << " -> " << meanAfterShift << " -> " << meanCur << " K (target " << meanOld << " K)" << endl;
+    }
 }
 
 
@@ -1268,6 +1596,40 @@ void removeIfExists(const fvMesh& mesh, const word& fieldName)
 }
 
 
+void cleanupRemeshHelpers(const fvMesh& mesh, const fileName& coverPath)
+{
+    if (coverPath.empty())
+    {
+        return;
+    }
+    for (const word& helper : {srcCName, gradTName, wallGradTName, wallDistName, wallAlphaName})
+    {
+        removeIfExists(mesh, helper);
+    }
+    const IOobjectList objects(mesh, mesh.time().timeName());
+    for (const word& name : objects.sortedNames(volScalarField::typeName))
+    {
+        if ((name.size() > matSrcZPrefix.size() && name.substr(0, matSrcZPrefix.size()) == matSrcZPrefix)
+            || (name.size() > matGradZPrefix.size() && name.substr(0, matGradZPrefix.size()) == matGradZPrefix))
+        {
+            removeIfExists(mesh, name);
+        }
+    }
+    const IOobject metaIO(matMetaName, mesh.time().timeName(), "uniform", mesh.time(), IOobject::NO_READ, IOobject::NO_WRITE, false);
+    const fileName metaPath(metaIO.objectPath());
+    if (isFile(metaPath))
+    {
+        rm(metaPath);
+    }
+    const fileName metaGzPath(metaPath + ".gz");
+    if (isFile(metaGzPath))
+    {
+        rm(metaGzPath);
+    }
+    rm(coverPath);
+}
+
+
 int main(int argc, char *argv[])
 {
     argList::addNote("remeshing: gas mass, coverage field, combined map, mass fix");
@@ -1321,18 +1683,7 @@ int main(int argc, char *argv[])
 
         const IOobjectList objects(mesh, runTime.timeName());
         writeThermalHelpers(mesh, objects);
-
-        for (const word& name : matrixFields(mesh, objects))
-        {
-            volScalarField Ts
-            (
-                IOobject(name, runTime.timeName(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false),
-                mesh
-            );
-            matrixReport(mesh, Ts, "before the map");
-            extendMatrixField(mesh, Ts, 4);
-            Ts.write();
-        }
+        writeMatrixHelpers(mesh, objects);
     }
 
     if (args.found("combine"))
@@ -1358,6 +1709,7 @@ int main(int argc, char *argv[])
                     << nUnfilled << " cells without overlap have no filled neighbour within 20 layers" << exit(FatalError);
             }
             reconstructThermalAndWallFields(mesh, cover, minCover, objects);
+            reconstructMatrixFields(mesh, cover, minCover, objects);
             coverPath = cover.objectPath();
         }
         for (const word& name : matrixFields(mesh, IOobjectList(mesh, runTime.timeName())))
@@ -1452,14 +1804,7 @@ int main(int argc, char *argv[])
         {
             FatalErrorInFunction << "no rho in " << runTime.timeName() << exit(FatalError);
         }
-        if (!coverPath.empty())
-        {
-            for (const word& helper : {srcCName, gradTName, wallGradTName, wallDistName, wallAlphaName})
-            {
-                removeIfExists(mesh, helper);
-            }
-            rm(coverPath);
-        }
+        cleanupRemeshHelpers(mesh, coverPath);
         Info<< "End" << endl;
         return 0;
     }
@@ -1484,15 +1829,8 @@ int main(int argc, char *argv[])
             << " (gas mass " << mass0 << " -> " << mass << ")" << endl;
     }
 
-    // the map is finished: remove thermal helpers first, and remeshCover very last
-    if (!coverPath.empty())
-    {
-        for (const word& helper : {srcCName, gradTName, wallGradTName, wallDistName, wallAlphaName})
-        {
-            removeIfExists(mesh, helper);
-        }
-        rm(coverPath);
-    }
+    // the map is finished: remove thermal and matrix helpers first, and remeshCover very last
+    cleanupRemeshHelpers(mesh, coverPath);
     Info<< "End" << endl;
     return 0;
 }
