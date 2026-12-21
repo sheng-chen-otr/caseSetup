@@ -568,6 +568,7 @@ def infer_unit(
     if (
         upper in {"COURANT_MAX", "COURANT_ABOVE_1", "P_CAP_FRACTION", "MASS_DRIFT", "POLY_N", "GAMMA", "PV_WORK_REL", "P_ISO_DEV_MAX", "CYCLES_DONE", "AVG_CYCLES", "N_CYCLES", "N_ITER", "END_ITER", "AVG_ITERS", "MESH_COUNT", "NUM_PROCS"}
         or upper.endswith("_IMBALANCE")
+        or upper.startswith("MASS_BAL_REL_")
         or upper.startswith("CELL_COUNT")
         or leaf.startswith("solidFrac_")
     ):
@@ -597,13 +598,22 @@ def infer_unit(
             return _result("kinematic_pressure", "m²/s²", reason="solver_incompressible_p")
         return _result("pressure", "Pa", reason="solver_compressible_p")
 
-    if base == "phi" or prefix.startswith("flow_"):
+    if (
+        base == "phi"
+        or prefix.startswith(("flow_", "porFlow_", "porFlowMag_"))
+        or upper.startswith(("FLOW_NET_", "FLOW_IN_", "FLOW_OUT_", "FLOW_MAG_"))
+    ):
         if incompressible:
             return _result("volume_flow", "m³/s", reason="solver_incompressible_flux")
         return _result("mass_flow", "kg/s", reason="solver_compressible_flux")
 
     # Priority 3: internalSetup heuristics
-    if prefix == "gasMass" or (leaf.startswith("volIntegrate(rho)")):
+    if (
+        prefix == "gasMass"
+        or prefix.startswith("porGasMass_")
+        or (leaf.startswith("volIntegrate(rho)"))
+        or upper.startswith(("GAS_MASS_MEAN_", "GAS_MASS_DRIFT_", "MASS_BAL_INT_NET_", "MASS_BAL_RESID_"))
+    ):
         return _result("mass", "kg", reason="gas_mass")
 
     if prefix == "gasState" and base == "volume" or upper.startswith("GAS_VOLUME") or base == "volume":
@@ -623,7 +633,11 @@ def infer_unit(
     if base == "rho" or upper in {"RHO_MEAN", "RHO_REF"} or (upper.startswith("SMP_") and "_RHO_" in upper):
         return _result("density", "kg/m³", reason="density_heuristic")
 
-    if base in ("U", "Ux", "Uy", "Uz") or (upper.startswith("SMP_") and "_U_" in upper):
+    if (
+        base in ("U", "Ux", "Uy", "Uz")
+        or (upper.startswith("SMP_") and "_U_" in upper)
+        or upper.startswith(("U_MEAN", "U_X_MEAN_", "U_Y_MEAN_", "U_Z_MEAN_"))
+    ):
         return _result("velocity", "m/s", reason="velocity_heuristic")
 
     if (

@@ -599,7 +599,10 @@ def extractMotionZones(caseDir):
     if os.path.isfile(topoPath):
         with open(topoPath) as f:
             text = f.read()
-        return re.findall(r'name\s+(\S+)\s*;\s*type\s+faceZoneSet', text)
+        return re.findall(
+            r'name\s+(\S+)\s*;\s*type\s+faceZoneSet\s*;\s*action\s+new\s*;\s*source\s+setToFaceZone\b',
+            text,
+        )
     return []
 
 

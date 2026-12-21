@@ -275,13 +275,16 @@ def test_write_toposet_dict_cfmesh_vs_snappy(tmp_path, monkeypatch):
         'FAN-rotor.stl': {'scale': '1', 'refinement': '1', 'layers': '0', 'expansion': '1.2', 'wallmodel': 'low'},
     }
     writeInternal.writeTopoSetDict(None, samples=None, geomDict=geomDict, mesher='snappy')
-    assert not (tmp_path / 'system' / 'topoSetDict').exists()
+    snappyText = (tmp_path / 'system' / 'topoSetDict').read_text()
+    assert 'name POR-matrix_bnd; type faceZoneSet; action new; source setsToFaceZone; faceSet POR-matrix_bndFaces; cellSet POR-matrix_bndSet; flip true;' in snappyText
+    assert 'searchableSurfaceToCell' not in snappyText
 
     writeInternal.writeTopoSetDict(None, samples=None, geomDict=geomDict, mesher='cfmesh')
     text = (tmp_path / 'system' / 'topoSetDict').read_text()
     assert 'source searchableSurfaceToCell; surfaceType triSurfaceMesh; surfaceName "POR-matrix.stl";' in text
     assert 'name POR-matrix; type cellZoneSet; action new; source setToCellZone; set POR-matrixSet;' in text
     assert 'name FAN-rotor; type faceZoneSet; action new; source searchableSurfaceToFaceZone; surfaceType triSurfaceMesh; surfaceName "FAN-rotor.stl";' in text
+    assert 'name POR-matrix_bnd; type faceZoneSet; action new; source setsToFaceZone; faceSet POR-matrix_bndFaces; cellSet POR-matrix_bndSet; flip true;' in text
 
 
 def test_cfmesh_porous_static_toposet_and_scaled_stl(tmp_path, monkeypatch):
