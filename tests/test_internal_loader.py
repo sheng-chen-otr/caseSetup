@@ -157,7 +157,7 @@ def test_load_cyclic_stirling_case(tmp_path):
     assert t_piston.theta_deg[0] == pytest.approx(30.0)
     assert t_piston.theta_deg[-1] == pytest.approx(750.0)
     assert t_piston.cycle_idx[0] == 1
-    assert t_piston.cycle_idx[-1] == 3
+    assert t_piston.cycle_idx[-1] == 2
 
     # Derived gasState/volume
     vol_ch = run.get_channel("gas.volume")

@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Zhi Sheng Chen
+#
+# Licensed under the PolyForm Noncommercial License 1.0.0 (the "License").
+# You may not use this file except in compliance with the License. Any
+# commercial use requires a separate commercial license from the copyright
+# holder.
+#
+# You may obtain a copy of the License at:
+#     https://polyformproject.org/licenses/noncommercial/1.0.0
+#
+# Or see the LICENSE file in the root of this repository.
+#
+# This software is provided "as is", without warranty of any kind, express or
+# implied. See the License for the specific language governing permissions
+# and limitations.
+
 """Local Parquet cache for parsed `TelemetryRun` objects (strictly Qt-free)."""
 
 from __future__ import annotations
@@ -11,8 +27,13 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
+
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ModuleNotFoundError:  # pragma: no cover
+    pa = None  # type: ignore[assignment]
+    pq = None  # type: ignore[assignment]
 
 from ..core.models import (
     ChannelSeries,
@@ -29,17 +50,28 @@ _SKIP_POST_DIRS = frozenset(
     {"images", "meshimages", "movies", "meshmovies", "meshes"}
 )
 
-_PARQUET_SCHEMA = pa.schema(
-    [
-        ("channel_idx", pa.int32()),
-        ("time_s", pa.float64()),
-        ("theta_deg", pa.float64()),
-        ("cycle_idx", pa.int64()),
-        ("iteration", pa.int64()),
-        ("values_si", pa.float64()),
-        ("uncertainty_si", pa.float64()),
-    ]
+_PARQUET_SCHEMA = (
+    pa.schema(
+        [
+            ("channel_idx", pa.int32()),
+            ("time_s", pa.float64()),
+            ("theta_deg", pa.float64()),
+            ("cycle_idx", pa.int64()),
+            ("iteration", pa.int64()),
+            ("values_si", pa.float64()),
+            ("uncertainty_si", pa.float64()),
+        ]
+    )
+    if pa is not None
+    else None
 )
+
+
+def _require_pyarrow() -> None:
+    if pa is None or pq is None:
+        raise ModuleNotFoundError(
+            "pyarrow is required for Parquet caching; install requirements-gui.txt"
+        )
 
 
 def _resolve_cache_dir(cache_dir: Optional[Union[str, Path]]) -> Path:
@@ -217,6 +249,7 @@ class ParquetCacheManager:
             if manifest.get("fingerprint") != expected_fp:
                 return None
 
+            _require_pyarrow()
             table = pq.read_table(parquet_path)
             col_time = table.column("time_s").to_numpy(zero_copy_only=False).astype(np.float64)
             col_theta = table.column("theta_deg").to_numpy(zero_copy_only=False).astype(np.float64)
@@ -348,6 +381,7 @@ class ParquetCacheManager:
             )
             row_cursor += n
 
+        _require_pyarrow()
         if row_cursor == 0:
             table = pa.table(
                 {
