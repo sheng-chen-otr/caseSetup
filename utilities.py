@@ -608,8 +608,8 @@ def createRideHeightCases(rideHeights, fullCaseSetupDict):
         #write new caseSetup file with updated pitch and roll angles for domain
         newCaseSetupPath = os.path.join(newCaseDir,'caseSetup')
         updatedFullCaseSetupDict = deepcopy(fullCaseSetupDict)
-        updatedFullCaseSetupDict['BC_SETUP']['DOMAIN_PITCH'] = baseTunnelPitch + float(row['tunnel_pitch'])
-        updatedFullCaseSetupDict['BC_SETUP']['DOMAIN_ROLL'] = baseTunnelRoll + float(row['tunnel_roll'])
+        updatedFullCaseSetupDict['BC_SETUP']['DOMAIN_PITCH'] = [str(baseTunnelPitch + float(row['tunnel_pitch']))]
+        updatedFullCaseSetupDict['BC_SETUP']['DOMAIN_ROLL'] = [str(baseTunnelRoll + float(row['tunnel_roll']))]
         # point yaw (vehicle slip) adds to the parent yaw. straight-line cases rotate the inlet
         # velocity with it, cornering cases rotate the turn centre about REFCOR (corneringFrame)
         updatedFullCaseSetupDict['BC_SETUP']['YAW'] = [str(baseYaw + float(row['yaw']))]
@@ -3011,13 +3011,15 @@ def getBoundingBox(geomFile):
     searchType = 'contains'
     searchVar = 'Bounding'
     boundingBox = getBashOutput(command,searchType,searchVar)
+    if not boundingBox:
+        sys.exit('ERROR! %s is not a valid geometry, unable to get bounding box!' % (geomFile))
     boundingBox = boundingBox[0].replace('Bounding Box : ','')\
                                 .replace('(','')\
                                 .replace(')','')\
                                 .split(' ')
     
     if len(boundingBox) < 6:
-        sys.exit('ERROR! %s is not a valid geometry, unable to get bounding box!')
+        sys.exit('ERROR! %s is not a valid geometry, unable to get bounding box!' % (geomFile))
     else:    
         bbminX = float(boundingBox[0])
         bbminY = float(boundingBox[1])
@@ -3130,11 +3132,15 @@ def load_obj(f):
 
 def is_ascii_stl(f):
     """Checks if an STL file is likely ASCII format."""
+    pos = f.tell()
     try:
-        
         # Check the first few lines for "solid" keyword (ASCII STL starts with "solid")
         for _ in range(5):  # Check the first 5 lines
             line = f.readline()
+            if not line:
+                break
+            if isinstance(line, bytes):
+                line = line.decode('utf-8')
             if "solid" in line.lower():  # Case-insensitive check
                 return True
             elif line.strip() == "":  # Skip empty lines
@@ -3144,10 +3150,13 @@ def is_ascii_stl(f):
         return False  # If "solid" not found in first 5 lines, likely binary
     except UnicodeDecodeError:
         return False  # If UnicodeDecodeError, it's likely binary
+    finally:
+        f.seek(pos)
 
 def calculate_moi_tensor(vertices, faces):
     """
-    Calculates the moment of inertia tensor for a 3D object defined by vertices and faces.
+    Calculates the moment of inertia tensor for a 3D object defined by vertices and faces
+    (assuming uniform unit density, relative to the center of mass).
 
     Args:
         vertices: A NumPy array of shape (n, 3) representing the 3D coordinates of the vertices.
@@ -3157,48 +3166,52 @@ def calculate_moi_tensor(vertices, faces):
         A 3x3 NumPy array representing the moment of inertia tensor.  Returns None if the input is invalid or if a calculation error occurs.
     """
 
-    if not isinstance(vertices, np.ndarray) or vertices.shape[1] != 3:
+    if not isinstance(vertices, np.ndarray) or vertices.ndim != 2 or vertices.shape[1] != 3:
         print("Error: vertices must be a NumPy array of shape (n, 3).")
         return None
 
-    if not isinstance(faces, np.ndarray) or faces.shape[1] != 3:
+    if not isinstance(faces, np.ndarray) or faces.ndim != 2 or faces.shape[1] != 3:
         print("Error: faces must be a NumPy array of shape (m, 3).")
         return None
 
     try:  # Catch potential errors like invalid indices in faces
-        moi = np.zeros((3, 3))
+        cov = np.zeros((3, 3), dtype=float)
+        total_volume = 0.0
+        weighted_com = np.zeros(3, dtype=float)
 
         for face in faces:
             v1 = vertices[face[0]]
             v2 = vertices[face[1]]
             v3 = vertices[face[2]]
 
-            # Calculate the volume of the tetrahedron formed by the triangle and the origin
+            # Signed volume of the tetrahedron formed by the triangle and the origin
             tet_volume = np.dot(np.cross(v1, v2), v3) / 6.0
+            total_volume += tet_volume
 
-            # Calculate integrals for the tetrahedron's inertia contribution
-            # Using formulas derived from  ∫∫∫ xᵢxⱼ dV over the tetrahedron.
-            #  (See https://en.wikipedia.org/wiki/List_of_moments_of_inertia or similar resource).
+            v_sum = v1 + v2 + v3
+            weighted_com += tet_volume * (v_sum / 4.0)
 
-            for i in range(3):
-                for j in range(3):
-                    integral_term = 0
-                    for k in range(3):  # Iterate over vertices of the face
-                        integral_term += v1[k] + v2[k] + v3[k] if i==j and i==k else 0  # Diagonal terms are different
-                        integral_term += v1[k] + v2[k]       if i==j and i!=k and k==0 else 0
-                        integral_term += v1[k] + v3[k]       if i==j and i!=k and k==1 else 0
-                        integral_term += v2[k] + v3[k]       if i==j and i!=k and k==2 else 0
-                        integral_term += v1[k]               if i!=j and (k==i or k==j) else 0
-                    moi[i, j] += tet_volume * integral_term / 20.0
+            # Exact second-moment integral ∫∫∫ x_i x_j dV over tetrahedron (0, v1, v2, v3)
+            cov += (tet_volume / 20.0) * (
+                np.outer(v1, v1) + np.outer(v2, v2) + np.outer(v3, v3) + np.outer(v_sum, v_sum)
+            )
 
+        if total_volume == 0.0:
+            return np.zeros((3, 3), dtype=float)
 
-        # The MOI tensor calculated above represents the inertia w.r.t. the origin.
-        #  For many applications, you'll want the inertia tensor relative to the center of mass.
-        total_mass = np.sum(moi.diagonal()) # Mass if uniform density
-        center_of_mass = np.sum(vertices, axis=0) / vertices.shape[0]  # Approximate CoM
+        if total_volume < 0.0:
+            total_volume = -total_volume
+            weighted_com = -weighted_com
+            cov = -cov
 
-        # Apply the parallel axis theorem:
-        moi -= total_mass * (np.outer(center_of_mass, center_of_mass) * np.eye(3) - np.outer(center_of_mass, center_of_mass))
+        total_mass = total_volume  # Uniform unit density
+        center_of_mass = weighted_com / total_volume
+
+        # Inertia tensor about the origin: I_0 = tr(C)*I - C
+        moi = np.trace(cov) * np.eye(3) - cov
+
+        # Apply the parallel axis theorem to shift from the origin to the center of mass
+        moi -= total_mass * (np.dot(center_of_mass, center_of_mass) * np.eye(3) - np.outer(center_of_mass, center_of_mass))
         
         return moi
     except (IndexError, TypeError) as e:
@@ -3314,30 +3327,32 @@ def incremental_svd(points, k=3):
     return U, S, V
 
 def readGeomFile(fileName):
-    
     filePath = 'constant/triSurface/%s' % (fileName)
-    
-    if '.gz' in filePath:
+    isGz = filePath.lower().endswith('.gz')
+    if isGz:
         print('\t\t\t\tUnzipping gz file...')
-        try:
-            file = gzip.open(filePath, 'rt')
-        except:
-            file = gzip.open(filePath, 'rb')
-    else:
-        file = open(filePath,'rt')
+    opener = gzip.open if isGz else open
+    lowerPath = filePath[:-3].lower() if isGz else filePath.lower()
 
-    if '.obj' in filePath:
+    if lowerPath.endswith('.obj'):
         print('\t\t\t\tLoading obj file...')
-        vertices, faces = load_obj(file)
-    elif '.stl' in filePath:
-        if is_ascii_stl(file):
+        with opener(filePath, 'rt') as f:
+            vertices, faces = load_obj(f)
+    elif lowerPath.endswith('.stl'):
+        with opener(filePath, 'rb') as f:
+            asciiStl = is_ascii_stl(f)
+        if asciiStl:
             print('\t\t\t\tLoading ascii stl file...')
-            vertices, faces = load_ascii_stl(file)
-        elif is_ascii_stl(file) == False:
+            with opener(filePath, 'rt') as f:
+                vertices, faces = load_ascii_stl(f)
+        else:
             print('\t\t\t\tLoading binary stl file...')
-            vertices, faces = load_binary_stl(file)
+            with opener(filePath, 'rb') as f:
+                vertices, faces = load_binary_stl(f)
+    else:
+        raise ValueError('Unsupported geometry file format: %s' % (fileName))
 
-    return vertices,faces
+    return vertices, faces
 
 
 def calculate_planar_surface_geometry(vertices, faces, planarity_tolerance=1.0e-5):

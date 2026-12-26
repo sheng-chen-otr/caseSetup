@@ -172,6 +172,9 @@ def crankAngle(procDir, timeName):
 
 def useDynamicMeshDict(seg):
     shutil.copyfile(os.path.join('constant', 'dynamicMeshDict.%s' % (seg)), os.path.join('constant', 'dynamicMeshDict'))
+    segPd = os.path.join('system', 'pointDisplacement.%s' % (seg))
+    if os.path.isfile(segPd):
+        shutil.copyfile(segPd, os.path.join('system', 'pointDisplacement'))
 
 
 def lastTimeStep(procDir, timeName, controlDict):
@@ -243,6 +246,11 @@ def predeformPrep(caseDir='.'):
     if not procDirs:
         sys.exit('ERROR! no processor directories in %s' % (caseDir))
     pdSrc = os.path.join(caseDir, 'system', 'pointDisplacement')
+    segBase = os.path.basename(os.path.abspath(caseDir))
+    if segBase.startswith('seg'):
+        segPd = os.path.join(caseDir, 'system', 'pointDisplacement.%s' % (segBase))
+        if os.path.isfile(segPd):
+            pdSrc = segPd
     for procDir in procDirs:
         writePoints0(os.path.join(procDir, 'constant', 'polyMesh'))
         zeroDir = os.path.join(procDir, '0')
@@ -408,7 +416,9 @@ def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
     writePoints0(meshDir)
     with open(os.path.join(meshDir, markerName), 'w') as f:
         f.write('%s\n' % (seg))
-    shutil.copyfile(os.path.join('system', 'pointDisplacement'), os.path.join(dst, 'pointDisplacement'))
+    segPd = os.path.join('system', 'pointDisplacement.%s' % (seg))
+    pdSrc = segPd if os.path.isfile(segPd) else os.path.join('system', 'pointDisplacement')
+    shutil.copyfile(pdSrc, os.path.join(dst, 'pointDisplacement'))
     if initDt:
         setDeltaT(dst, initDt)
 

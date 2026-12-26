@@ -3968,6 +3968,14 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
         with open('system/fvSolution', 'w') as f:
             f.write(solText.replace('solver smoothSolver; smoother symGaussSeidel;',
                                     'solver PBiCGStab; preconditioner DILU;'))
+    if getMotionMethod(fullCaseSetupDict) == 'displacementLaplacian':
+        with open('system/fvSolution') as f:
+            solText = f.read()
+        if 'cellDisplacement' not in solText:
+            entry = '    "cellDisplacement.*" { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; maxIter 500; }\n}'
+            solText = re.sub(r'(solvers\s*\{[^}]*)\}', r'\1' + entry, solText, count=1)
+            with open('system/fvSolution', 'w') as f:
+                f.write(solText)
     method, decomp = getDecomp(fullCaseSetupDict)
     nProcs, coeffs = compute['NUM_PROCS'][0], ''
     if decomp:
@@ -4448,6 +4456,52 @@ def getRemeshAnchor(fullCaseSetupDict):
     return anchor
 
 
+def getMotionMethod(fullCaseSetupDict):
+    #mesh motion solver: displacementInterpolation (default) or displacementLaplacian (interdigitized fins)
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    method = meshMotion.get('METHOD', ['displacementInterpolation'])[0].strip() or 'displacementInterpolation'
+    if method not in ('displacementInterpolation', 'displacementLaplacian'):
+        sys.exit('ERROR! MESH_MOTION METHOD must be displacementInterpolation or displacementLaplacian!')
+    return method
+
+
+def getMaxShear(fullCaseSetupDict):
+    #optional interdigitized fin lateral shear limit (blank or 0 = disabled, exact legacy behaviour)
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    raw = ''.join(meshMotion.get('MAX_SHEAR', [''])).strip()
+    if raw in ('', '0', '0.0', 'none', 'no'):
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        sys.exit('ERROR! MESH_MOTION MAX_SHEAR must be a positive number (e.g. 0.5) or 0/blank!')
+    if val <= 0.0:
+        return None
+    return val
+
+
+def getLaplacianDiffusivity(fullCaseSetupDict):
+    #diffusivity for displacementLaplacian: auto (uniform when piston-dominated, else directional (1 1 5)) or explicit
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    raw = ' '.join(v for v in meshMotion.get('DIFFUSIVITY', ['auto']) if v != '').strip()
+    return raw or 'auto'
+
+
+def getThinBarrelHeight(fullCaseSetupDict):
+    #barrel height (m) below which displacementLaplacian tightens compression & shear limits (0 = disabled)
+    if getMotionMethod(fullCaseSetupDict) != 'displacementLaplacian':
+        return None
+    meshMotion = fullCaseSetupDict.get('MESH_MOTION', {})
+    raw = ''.join(meshMotion.get('THIN_BARREL_HEIGHT', ['0.010'])).strip()
+    if raw in ('', '0', '0.0', 'none', 'no'):
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        sys.exit('ERROR! MESH_MOTION THIN_BARREL_HEIGHT must be a non-negative number in metres!')
+    return val if val > 0.0 else None
+
+
 def getCrank(fullCaseSetupDict):
     #crank drive settings, None for prescribed motion
     meshMotion = fullCaseSetupDict['MESH_MOTION']
@@ -4532,8 +4586,9 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir, pidPorous
         return None
     print('\n\tSetting up mesh motion...')
     meshMotion = fullCaseSetupDict['MESH_MOTION']
-    if meshMotion['METHOD'][0] != 'displacementInterpolation' or meshMotion['AXIS'][0] != 'z':
-        sys.exit('ERROR! MESH_MOTION: only METHOD displacementInterpolation along AXIS z is available')
+    method = getMotionMethod(fullCaseSetupDict)
+    if meshMotion['AXIS'][0] != 'z':
+        sys.exit('ERROR! MESH_MOTION: only AXIS z is available')
     step = float(meshMotion['STEP_DEG'][0])
     if step <= 0 or step > 1:
         sys.exit('ERROR! MESH_MOTION STEP_DEG must be > 0 and <= 1 deg')
@@ -4648,24 +4703,75 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir, pidPorous
     segments = None
     remesh = getRemesh(fullCaseSetupDict)
     remeshAnchor = getRemeshAnchor(fullCaseSetupDict)
+    maxShear = getMaxShear(fullCaseSetupDict)
+    thinBarrelHeight = getThinBarrelHeight(fullCaseSetupDict)
+    finSideGap = None
+    finBodies = []
+    if maxShear is not None:
+        rawGap = ''.join(meshMotion.get('FIN_SIDE_GAP', ['auto'])).strip().lower()
+        wallFinTris = {}
+        for gn in geomFiles:
+            if gn.startswith('WALL'):
+                wallFinTris.update(tris[gn])
+        moveFinTris = {}
+        for body in bodies:
+            if body.source.startswith('MOVE'):
+                hasFin = any('fin' in pid.lower() for pid in body.movedPids)
+                if hasFin:
+                    finBodies.append(body)
+                    moveFinTris.update({pid: tris[body.source][pid] for pid in body.movedPids if pid in tris[body.source]})
+        if not finBodies:
+            finBodies = [b for b in bodies if b.source.startswith('MOVE')]
+        if rawGap in ('', 'auto'):
+            finSideGap = motionUtilities.detectFinSideGap(wallFinTris, moveFinTris)
+            if finSideGap is not None:
+                print('\t\tinterdigitized fin side gap auto-detected: %.4g m (MAX_SHEAR %g)' % (finSideGap, maxShear))
+            else:
+                print('\t\tNOTE: MAX_SHEAR %g set but no overlapping fin faces detected; shear limit skipped' % (maxShear))
+        else:
+            try:
+                finSideGap = float(rawGap)
+            except ValueError:
+                sys.exit('ERROR! MESH_MOTION FIN_SIDE_GAP must be auto or a positive number in metres!')
+            if finSideGap <= 0.0:
+                sys.exit('ERROR! MESH_MOTION FIN_SIDE_GAP must be > 0!')
+            print('\t\tinterdigitized fin side gap: %.4g m (MAX_SHEAR %g)' % (finSideGap, maxShear))
     meshAngles = [startAngle]
     if remesh is not None:
-        segments = motionUtilities.remeshAngles(zones, startAngle, step, remesh, anchor=remeshAnchor)
+        segments = motionUtilities.remeshAngles(
+            zones, startAngle, step, remesh, anchor=remeshAnchor,
+            bodies=finBodies if finSideGap else None,
+            finSideGap=finSideGap,
+            maxShear=maxShear if finSideGap else None,
+            thinBarrelHeight=thinBarrelHeight,
+        )
         if len(segments) == 1:
             print('\t\tremeshing: squash/stretch stays below REMESH_DEFORMATION %g over the cycle, one mesh' % (remesh))
             segments = None
         else:
             if any(geomName.startswith('FAN') for geomName in geomFiles):
                 sys.exit('ERROR! Remeshing with FAN baffles is not supported yet (the baffles are made on the case mesh only)')
-            meshAngles = [motionUtilities.segmentMeshAngle(zones, a0, a1, step, remeshAnchor) for a0, a1 in segments]
-            print('\t\tremeshing: %d meshes per cycle (REMESH_DEFORMATION %g, REMESH_ANCHOR %s):'
-                  % (len(segments), remesh, remeshAnchor))
+            meshAngles = [
+                motionUtilities.segmentMeshAngle(
+                    zones, a0, a1, step, remeshAnchor,
+                    bodies=finBodies if finSideGap else None,
+                    finSideGap=finSideGap,
+                    maxShear=maxShear if finSideGap else None,
+                    axialLimit=remesh if finSideGap else None,
+                )
+                for a0, a1 in segments
+            ]
+            shearInfo = ', MAX_SHEAR %g' % (maxShear) if finSideGap else ''
+            print('\t\tremeshing: %d meshes per cycle (REMESH_DEFORMATION %g, REMESH_ANCHOR %s%s):'
+                  % (len(segments), remesh, remeshAnchor, shearInfo))
             for name, (a0, a1), mAngle in zip(segmentNames(segments), segments, meshAngles):
                 worst = motionUtilities.segmentRatio(zones, a0, a1, step, meshAngle=mAngle)
                 meshStr = '  meshed at %5.1f deg' % (np.mod(mAngle, 360.0)) if remeshAnchor == 'midpoint' else ''
-                print('\t\t\t%s  %5.1f to %5.1f deg%s  worst squash/stretch %.2fx (%s - %s)'
+                shStr = ('  shear %.2f' % (motionUtilities.segmentShear(finBodies, a0, a1, step, mAngle, finSideGap))
+                         if finSideGap else '')
+                print('\t\t\t%s  %5.1f to %5.1f deg%s  worst squash/stretch %.2fx (%s - %s)%s'
                       % (name, np.mod(a0, 360.0), np.mod(a1, 360.0), meshStr, worst[0],
-                         worst[1][0] if worst[1] else '-', worst[1][1] if worst[1] else '-'))
+                         worst[1][0] if worst[1] else '-', worst[1][1] if worst[1] else '-', shStr))
             #fixed time step: OpenFOAM restarts with the controlDict deltaT (uniform/time is only read when adjustable)
             if getTimeStep(fullCaseSetupDict)[3] == 'no':
                 print('\t\tNOTE: fixed time step, every segment restarts at the full MAX_DT (REMESH_DT is not used). '
@@ -4842,13 +4948,41 @@ def buildMotion(geomDict, fullCaseSetupDict, pidDict, mshDir, caseDir, pidPorous
             gapRefs.append({'name': 'GAPREF-%s' % (body.name), 'file': 'GAPREF-%s.stl' % (body.name),
                             'distance': distance, 'level': level, 'baseTris': baseGap, 'body': body})
 
+    #for displacementLaplacian: detect piston barrel liners (for linearBarrelMotion) and static wall patches
+    barrelLiners = {}
+    staticWallPatches = []
+    if method == 'displacementLaplacian':
+        for body in bodies:
+            if body.source.startswith('MOVE'):
+                continue
+            walls = dict((pid, t) for pid, t in tris[body.source].items() if pid not in body.movedPids)
+            for zone in [z for z in zones if z.body is body]:
+                pid = zone.patch[len(body.source) + 1:]
+                liner = motionUtilities.sideWallRange(tris[body.source][pid], walls, flatTol)
+                if liner is not None:
+                    zmin, zmax, linerNames, _ = liner
+                    for lname in linerNames:
+                        barrelLiners['%s_%s' % (body.source, lname)] = {
+                            'body': body, 'zMin': float(zmin), 'zMaxRef': float(zmax),
+                        }
+        for gn in geomFiles:
+            if gn.startswith('WALL'):
+                for pid in pidDict[gn]:
+                    if pid not in movingPids.get(gn, []):
+                        pname = '%s_%s' % (gn, pid)
+                        if pname not in barrelLiners:
+                            staticWallPatches.append(pname)
+
     scales = dict((geomName, float(geomDict[geom]['scale'])) for geomName, geom in geomFiles.items())
     return {'zones': order, 'bodies': bodies, 'startAngle': startAngle, 'step': step, 'freq': freq,
             'nCycles': nCycles, 'movingPids': movingPids, 'gapRefs': gapRefs, 'geomFiles': geomFiles,
             'scales': scales, 'porOwners': porOwners, 'porPids': dict((g, list(pidDict[g])) for g in porOwners),
             'porDeform': porDeform, 'refOwners': refOwners, 'refDeform': refDeform,
             'pidPorous': pidPorous, 'segments': segments, 'remeshAnchor': remeshAnchor,
-            'meshAngle': meshAngles[0], 'meshAngles': meshAngles, 'meshSetups': meshSetups}
+            'meshAngle': meshAngles[0], 'meshAngles': meshAngles, 'meshSetups': meshSetups,
+            'method': method, 'maxShear': maxShear, 'finSideGap': finSideGap, 'finBodies': finBodies,
+            'diffusivity': getLaplacianDiffusivity(fullCaseSetupDict),
+            'barrelLiners': barrelLiners, 'staticWallPatches': staticWallPatches}
 
 
 def motionShifts(motionInfo, angle):
@@ -5283,9 +5417,175 @@ def writeTopoSetDict(motionInfo, samples=None, geomDict=None, mesher='snappy', c
                 _writeTopoSetFile(os.path.join('meshes', name, 'topoSetDict'), segActions)
 
 
+def _selectSegmentDiffusivity(motionInfo, a0, a1):
+    #auto diffusivity for displacementLaplacian: uniform when piston-dominated (|dp| > 2*|dd|),
+    #else directional (1 1 5) to keep interdigitized fin-gap shear clean
+    setting = motionInfo.get('diffusivity', 'auto')
+    if setting and setting.lower() != 'auto':
+        return setting
+    finBodies = set(motionInfo.get('finBodies') or [])
+    bodies = motionInfo.get('bodies') or []
+    if not finBodies:
+        finBodies = {b for b in bodies if b.source.startswith('MOVE')}
+    pistBodies = [b for b in bodies if b not in finBodies]
+    if not pistBodies or not finBodies:
+        return 'directional (1 1 5)'
+    dd = max(abs(float(b.shift(a1)) - float(b.shift(a0))) for b in finBodies)
+    dp = max(abs(float(b.shift(a1)) - float(b.shift(a0))) for b in pistBodies)
+    return 'uniform' if dp > 2.0*max(1e-9, dd) else 'directional (1 1 5)'
+
+
+def writeLaplacianDynamicMeshDict(dest, diffusivity):
+    os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)
+    with open(dest, 'w') as f:
+        f.write(
+            'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n'
+            '    object      dynamicMeshDict;\n}\n\n'
+            'dynamicFvMesh   dynamicMotionSolverFvMesh;\n'
+            'motionSolverLibs ("libfvMotionSolvers.so");\n'
+            'motionSolver    displacementLaplacian;\n'
+            'displacementLaplacianCoeffs\n{\n'
+            '    diffusivity     %s;\n'
+            '}\n' % (diffusivity)
+        )
+
+
+def writeLaplacianPointDisplacement(dest, motionInfo, segName, a0, a1, mAngle):
+    #per-segment pointDisplacement for displacementLaplacian:
+    #  - static walls -> fixedValue (0 0 0) (outer chamber-wall -> slip)
+    #  - moving bodies -> uniformFixedValue time table relative to mAngle
+    #  - piston barrel liners -> linearBarrelMotion codedFixedValue stretching linearly from zMin to zTop(mAngle)
+    os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)
+    freq = float(motionInfo['freq'])
+    startAngle = float(motionInfo['startAngle'])
+    nCycles = float(motionInfo.get('nCycles', 1.0))
+    span = a1 - a0 if a1 > a0 else 360.0*nCycles
+    nPts = max(11, int(math.ceil(span/max(float(motionInfo['step']), 0.1))) + 1)
+    nPts = min(nPts, 61)
+    angles = np.linspace(a0, a0 + span, nPts)
+    times = (angles - startAngle)/(360.0*freq)
+
+    lines = [
+        'FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       pointVectorField;\n'
+        '    object      pointDisplacement;\n}\n',
+        'dimensions      [0 1 0 0 0 0 0];',
+        'internalField   uniform (0 0 0);',
+        'boundaryField',
+        '{',
+        '    #includeEtc "caseDicts/setConstraintTypes"',
+    ]
+
+    for patch in motionInfo.get('staticWallPatches', []):
+        if 'chamber-wall' in patch.lower() or 'chamber_wall' in patch.lower():
+            lines.append('    "%s" { type slip; }' % (patch))
+        else:
+            lines.append('    "%s" { type fixedValue; value uniform (0 0 0); }' % (patch))
+
+    for body in motionInfo.get('bodies', []):
+        dzRef = float(body.shift(mAngle))
+        dzs = [float(body.shift(a)) - dzRef for a in angles]
+        tbl = '\n'.join('            (%.10g (0 0 %.10g))' % (t, d) for t, d in zip(times, dzs))
+        bc = ('{\n        type            uniformFixedValue;\n        uniformValue    table\n        (\n'
+              '%s\n        );\n        value           uniform (0 0 0);\n    }' % (tbl))
+        for pid in body.movedPids:
+            lines.append('    "%s_%s"\n    %s' % (body.source, pid, bc))
+
+    #linearBarrelMotion codedFixedValue for piston barrel liners (11-point embedded table, avoids patch-eval lag)
+    nCode = 11
+    cAngles = np.linspace(a0, a0 + span, nCode)
+    cTimes = (cAngles - startAngle)/(360.0*freq)
+    tsStr = ', '.join('%.10g' % (t) for t in cTimes)
+    for idx, (patch, info) in enumerate(sorted(motionInfo.get('barrelLiners', {}).items())):
+        body = info['body']
+        dzRef = float(body.shift(mAngle))
+        zMin = float(info['zMin'])
+        zTopMesh = float(info['zMaxRef']) + dzRef
+        cDzs = [float(body.shift(a)) - dzRef for a in cAngles]
+        dzsStr = ', '.join('%.10g' % (d) for d in cDzs)
+        codeName = 'linearBarrelMotion_%s_%d' % (segName, idx)
+        lines.append(
+            '    "%s"\n    {\n'
+            '        type            codedFixedValue;\n'
+            '        value           uniform (0 0 0);\n'
+            '        name            %s;\n'
+            '        code\n        #{\n'
+            '            const pointField& pts = this->patch().localPoints();\n'
+            '            const scalar t = this->db().time().value();\n'
+            '            const scalar ts[] = {%s};\n'
+            '            const scalar dzs[] = {%s};\n'
+            '            scalar dzP = dzs[0];\n'
+            '            if (t >= ts[%d]) dzP = dzs[%d];\n'
+            '            else if (t > ts[0])\n'
+            '            {\n'
+            '                for (int k = 0; k < %d; ++k)\n'
+            '                {\n'
+            '                    if (t >= ts[k] && t <= ts[k + 1])\n'
+            '                    {\n'
+            '                        dzP = dzs[k] + (t - ts[k])/max(1e-12, ts[k + 1] - ts[k])*(dzs[k + 1] - dzs[k]);\n'
+            '                        break;\n'
+            '                    }\n'
+            '                }\n'
+            '            }\n'
+            '            vectorField disp(pts.size(), vector::zero);\n'
+            '            forAll(pts, i)\n'
+            '            {\n'
+            '                const scalar zRef = pts[i].z() - (*this)[i].z();\n'
+            '                const scalar f = max(0.0, min(1.0, (zRef - %.10g)/max(1e-9, %.10g - %.10g)));\n'
+            '                disp[i] = vector(0, 0, dzP*f);\n'
+            '            }\n'
+            '            operator==(disp);\n'
+            '        #}};\n    }'
+            % (patch, codeName, tsStr, dzsStr, nCode - 1, nCode - 1, nCode - 1, zMin, zTopMesh, zMin)
+        )
+
+    lines.append('    ".*" { type fixedValue; value uniform (0 0 0); }')
+    lines.append('}\n')
+    with open(dest, 'w') as f:
+        f.write('\n'.join(lines))
+
+
 def writeMotionDicts(templateLoc, motionInfo, fullCaseSetupDict, samples=None, geomDict=None, mesher='snappy'):
     #tables, dynamicMeshDict, topoSetDict (motion zones), pointDisplacement, controlDictMotion
     print('\n\tWriting mesh motion dicts...')
+    if motionInfo.get('method') == 'displacementLaplacian':
+        segments = motionInfo.get('segments')
+        for old in (glob.glob(os.path.join('constant', 'dynamicMeshDict.seg*'))
+                    + glob.glob(os.path.join('system', 'pointDisplacement.seg*'))):
+            os.remove(old)
+        if segments:
+            meshAngles = motionInfo.get('meshAngles', [a0 for a0, a1 in segments])
+            for name, (a0, a1), mAngle in zip(segmentNames(segments), segments, meshAngles):
+                diff = _selectSegmentDiffusivity(motionInfo, a0, a1)
+                writeLaplacianDynamicMeshDict('constant/dynamicMeshDict.%s' % (name), diff)
+                writeLaplacianPointDisplacement('system/pointDisplacement.%s' % (name), motionInfo, name, a0, a1, mAngle)
+            shutil.copyfile('constant/dynamicMeshDict.seg01', 'constant/dynamicMeshDict')
+            shutil.copyfile('system/pointDisplacement.seg01', 'system/pointDisplacement')
+        else:
+            a0 = motionInfo['startAngle']
+            a1 = a0 + 360.0*motionInfo['nCycles']
+            diff = _selectSegmentDiffusivity(motionInfo, a0, a0 + 360.0)
+            writeLaplacianDynamicMeshDict('constant/dynamicMeshDict', diff)
+            writeLaplacianPointDisplacement('system/pointDisplacement', motionInfo, 'seg01', a0, a1, a0)
+        writeTopoSetDict(motionInfo, samples, geomDict=geomDict, mesher=mesher)
+        freq = motionInfo['freq']
+        span = motionCheckSpan(motionInfo)
+        writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, span, 'system/controlDictMotion', bool(segments))
+        for old in glob.glob(os.path.join('system', 'controlDictMotion.seg*')):
+            os.remove(old)
+        preDeformDict = os.path.join('system', 'controlDictPreDeform')
+        if segments and motionInfo.get('remeshAnchor') == 'midpoint':
+            writePreDeformControlDict(templateLoc, preDeformDict)
+        elif os.path.isfile(preDeformDict):
+            os.remove(preDeformDict)
+        if segments:
+            for name, (a0, a1) in list(zip(segmentNames(segments), segments))[1:]:
+                writeMotionControlDict(templateLoc, fullCaseSetupDict, freq, a1 - a0,
+                                       'system/controlDictMotion.%s' % (name), True)
+            print('\t\tdisplacementLaplacian (%s): %d segments, per-segment dynamicMeshDict + pointDisplacement'
+                  % (motionInfo.get('diffusivity', 'auto'), len(segments)))
+        else:
+            print('\t\tdisplacementLaplacian (%s): single mesh' % (motionInfo.get('diffusivity', 'auto')))
+        return [zone.name for zone in motionInfo['zones']]
     zones = motionInfo['zones']
     crank = getCrank(fullCaseSetupDict)
     #removing tables of the other drive from an earlier setup

@@ -354,10 +354,90 @@ def segmentRatio(zones, angle0, angle1, step, meshAngle=None):
     return worst, worstPair
 
 
-def segmentMeshAngle(zones, angle0, angle1, step, anchor='startpoint'):
+def detectFinSideGap(wallTris, moveTris, nzTol=0.05, minGap=1e-5):
+    #auto-detect lateral (XY) side clearance between interdigitized stationary and moving fins:
+    #picks vertical triangles (|nz| < nzTol) from PIDs containing 'fin' whose z ranges overlap,
+    #and measures the minimum XY distance between opposing vertical fin faces. returns float (m) or None
+    def _vertFinTris(trisDict):
+        parts = []
+        for pid, t in trisDict.items():
+            if 'fin' not in pid.lower() or len(t) == 0:
+                continue
+            n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+            norm = np.linalg.norm(n, axis=1)
+            vert = (norm > 1e-30) & (np.abs(n[:, 2]) < nzTol*np.maximum(norm, 1e-30))
+            if vert.any():
+                parts.append(t[vert])
+        return np.vstack(parts) if parts else None
+
+    wTris = _vertFinTris(wallTris)
+    mTris = _vertFinTris(moveTris)
+    if wTris is None or mTris is None:
+        return None
+    #require z overlap between stationary and moving fins (non-interdigitized fins do not overlap in z)
+    zLo = max(float(wTris[:, :, 2].min()), float(mTris[:, :, 2].min()))
+    zHi = min(float(wTris[:, :, 2].max()), float(mTris[:, :, 2].max()))
+    if zHi <= zLo + 1e-5:
+        return None
+    wMask = (wTris[:, :, 2].max(axis=1) > zLo) & (wTris[:, :, 2].min(axis=1) < zHi)
+    mMask = (mTris[:, :, 2].max(axis=1) > zLo) & (mTris[:, :, 2].min(axis=1) < zHi)
+    if not wMask.any() or not mMask.any():
+        return None
+    #project into XY plane (z = 0) so we measure pure lateral side gap independent of axial offset
+    wXY = wTris[wMask].copy()
+    mXY = mTris[mMask].copy()
+    wXY[:, :, 2] = 0.0
+    mXY[:, :, 2] = 0.0
+    #measure distance from moving fin face centroids to stationary fin edges in XY
+    pts = mXY.mean(axis=1)
+    pts = np.unique(np.round(pts, 9), axis=0)
+    if len(pts) > 4000:
+        pts = pts[np.linspace(0, len(pts) - 1, 4000).astype(int)]
+    #distance from each XY point to each XY segment of wXY (projected vertical triangles are line segments in XY)
+    e0 = wXY[:, 0, :2]
+    e1 = wXY[:, 1, :2]
+    e2 = wXY[:, 2, :2]
+    #pick longest edge of each degenerate XY triangle as its wall segment
+    l01 = ((e1 - e0)**2).sum(axis=1)
+    l12 = ((e2 - e1)**2).sum(axis=1)
+    l20 = ((e0 - e2)**2).sum(axis=1)
+    segA = np.where((l01 >= l12)[:, None] & (l01 >= l20)[:, None], e0,
+                    np.where((l12 >= l20)[:, None], e1, e2))
+    segB = np.where((l01 >= l12)[:, None] & (l01 >= l20)[:, None], e1,
+                    np.where((l12 >= l20)[:, None], e2, e0))
+    segD = segB - segA
+    segLen2 = np.maximum((segD*segD).sum(axis=1), 1e-30)
+    best = np.inf
+    pXY = pts[:, :2]
+    for s in range(0, len(pXY), 256):
+        p = pXY[s:s+256, None, :]
+        lam = np.clip(((p - segA[None, :, :])*segD[None, :, :]).sum(axis=2)/segLen2[None, :], 0.0, 1.0)
+        proj = segA[None, :, :] + lam[:, :, None]*segD[None, :, :]
+        d = np.linalg.norm(p - proj, axis=2).min(axis=1)
+        pos = d[d > minGap]
+        if pos.size:
+            best = min(best, float(pos.min()))
+    return best if np.isfinite(best) else None
+
+
+def segmentShear(bodies, angle0, angle1, step, meshAngle, finSideGap):
+    #worst lateral shear strain max(|z(angle) - z(meshAngle)|) / finSideGap across fin-bearing bodies
+    if not bodies or not finSideGap or finSideGap <= 0:
+        return 0.0
+    angles = np.append(np.arange(angle0, angle1, step), angle1)
+    refAngle = angle0 if meshAngle is None else meshAngle
+    worst = 0.0
+    for body in bodies:
+        dz = np.abs(body.shift(angles) - float(body.shift(refAngle)))
+        worst = max(worst, float(dz.max())/float(finSideGap))
+    return worst
+
+
+def segmentMeshAngle(zones, angle0, angle1, step, anchor='startpoint',
+                     bodies=None, finSideGap=None, maxShear=None, axialLimit=None):
     #meshing angle for a segment [angle0, angle1]:
     #  startpoint: angle0 (undeformed at segment start)
-    #  midpoint:   angle in [angle0, angle1] that minimizes worst squash/stretch over the segment (~sqrt of startpoint)
+    #  midpoint:   angle in [angle0, angle1] that minimizes worst squash/stretch (and shear when maxShear is set)
     if anchor == 'startpoint' or abs(angle1 - angle0) < 1e-12:
         return float(angle0)
     if anchor != 'midpoint':
@@ -365,32 +445,80 @@ def segmentMeshAngle(zones, angle0, angle1, step, anchor='startpoint'):
     angles = np.append(np.arange(angle0, angle1, step), angle1)
     gaps = [zoneZ(upper, angles) - zoneZ(lower, angles)
             for lower, upper, _ in zoneGaps(zones, step) if lower.body is not upper.body]
-    if not gaps:
+    useShear = bool(bodies and finSideGap and finSideGap > 0 and maxShear and maxShear > 0)
+    if not gaps and not useShear:
         return float(angle0)
-    #for each candidate meshing index i, worst ratio across all angles j and all changing gaps
+    #for each candidate meshing index i, worst normalized distortion across all angles j
     worst = np.ones(len(angles), dtype=float)
+    aScale = float(axialLimit) if (useShear and axialLimit and axialLimit > 1.0) else 1.0
     for g in gaps:
         #ratios[i, j] = max(g[j]/g[i], g[i]/g[j])
         r = np.maximum(g[None, :]/g[:, None], g[:, None]/g[None, :]).max(axis=1)
-        worst = np.maximum(worst, r)
+        worst = np.maximum(worst, r/aScale)
+    if useShear:
+        for body in bodies:
+            z = np.asarray(body.shift(angles), dtype=float)
+            sh = np.abs(z[None, :] - z[:, None]).max(axis=1)/float(finSideGap)
+            worst = np.maximum(worst, sh/float(maxShear))
     return float(angles[int(np.argmin(worst))])
 
 
-def remeshAngles(zones, startAngle, step, limit, anchor='startpoint'):
+def _thinBarrelRatioOk(zones, angle0, angle1, step, meshAngle, limit, thinBarrelHeight):
+    #when thinBarrelHeight > 0 (displacementLaplacian), tighten axial squash/stretch on thin moving gaps
+    #(2..10 mm -> 1.25x, 10..15 mm -> 1.40x) so coarse/thin piston barrels never fold under compression
+    angles = np.append(np.arange(angle0, angle1, step), angle1)
+    refAngle = angle0 if meshAngle is None else meshAngle
+    thinMoving = False
+    for lower, upper, _ in zoneGaps(zones, step):
+        if lower.body is upper.body:
+            continue
+        g = zoneZ(upper, angles) - zoneZ(lower, angles)
+        g0 = float(zoneZ(upper, refAngle) - zoneZ(lower, refAngle))
+        ratio = float(np.maximum(g/g0, g0/g).max())
+        gLim = limit
+        if thinBarrelHeight and thinBarrelHeight > 0 and g0 > 0.002:
+            if g0 < thinBarrelHeight:
+                gLim = min(limit, 1.25)
+                if float(g.max() - g.min()) > 3e-4:
+                    thinMoving = True
+            elif g0 < 1.5*thinBarrelHeight:
+                gLim = min(limit, 1.40)
+        if ratio > gLim:
+            return False, thinMoving
+    return True, thinMoving
+
+
+def remeshAngles(zones, startAngle, step, limit, anchor='startpoint',
+                 bodies=None, finSideGap=None, maxShear=None, thinBarrelHeight=None):
     #remeshing: segments of the cycle, each meshed at its start angle (startpoint) or optimal mid-stroke angle
-    #(midpoint) and moved until any gap has been squashed or stretched limit times relative to its meshing angle.
-    #returns [(start, end)] in deg from startAngle to startAngle + 360
+    #(midpoint) and moved until any gap has been squashed or stretched limit times (or fin shear exceeds maxShear)
+    #relative to its meshing angle. returns [(start, end)] in deg from startAngle to startAngle + 360
     if anchor not in ('startpoint', 'midpoint'):
         raise ValueError('anchor must be startpoint or midpoint (got %r)' % (anchor,))
+    useShear = bool(bodies and finSideGap and finSideGap > 0 and maxShear and maxShear > 0)
     segments = []
     angle0, cycleEnd = startAngle, startAngle + 360.0
     while angle0 < cycleEnd - 1e-9:
         angle1 = angle0
         while angle1 < cycleEnd - 1e-9:
             nxt = min(angle1 + step, cycleEnd)
-            mAngle = segmentMeshAngle(zones, angle0, nxt, step, anchor)
-            if segmentRatio(zones, angle0, nxt, step, meshAngle=mAngle)[0] > limit:
-                break
+            mAngle = segmentMeshAngle(zones, angle0, nxt, step, anchor,
+                                      bodies=bodies if useShear else None,
+                                      finSideGap=finSideGap if useShear else None,
+                                      maxShear=maxShear if useShear else None,
+                                      axialLimit=limit if useShear else None)
+            if thinBarrelHeight and thinBarrelHeight > 0:
+                okRatio, thinMoving = _thinBarrelRatioOk(zones, angle0, nxt, step, mAngle, limit, thinBarrelHeight)
+                if not okRatio:
+                    break
+            else:
+                thinMoving = False
+                if segmentRatio(zones, angle0, nxt, step, meshAngle=mAngle)[0] > limit:
+                    break
+            if useShear:
+                sLim = min(float(maxShear), 0.30) if thinMoving else float(maxShear)
+                if segmentShear(bodies, angle0, nxt, step, mAngle, finSideGap) > sLim:
+                    break
             angle1 = nxt
         if angle1 == angle0:
             sys.exit('ERROR! Remeshing: a gap is squashed or stretched more than REMESH_DEFORMATION %g within one '
