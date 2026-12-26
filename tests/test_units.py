@@ -126,6 +126,19 @@ def test_inference_priority_and_disambiguations():
     assert inf_ts.dimension == "temperature"
     assert inf_ts.source_unit == "K"
 
+    # Porous flow, gas mass, velocity, and mass-balance channels/summary keys
+    assert infer_unit("porFlow_POR-regen/sum(phi)", solver="rhoPimpleFoam").dimension == "mass_flow"
+    assert infer_unit("porFlow_POR-regen/sum(phi)", solver="pimpleFoam").dimension == "volume_flow"
+    assert infer_unit("porFlowMag_POR-regen/sumMag(phi)", solver="rhoPimpleFoam").dimension == "mass_flow"
+    assert infer_unit("porGasMass_POR-regen/volIntegrate(rho)").dimension == "mass"
+    assert infer_unit("summary/FLOW_IN_POR-regen", solver="rhoPimpleFoam").dimension == "mass_flow"
+    assert infer_unit("summary/FLOW_OUT_POR-regen", solver="pimpleFoam").dimension == "volume_flow"
+    assert infer_unit("summary/GAS_MASS_MEAN_POR-regen").dimension == "mass"
+    assert infer_unit("summary/MASS_BAL_RESID_POR-regen").dimension == "mass"
+    assert infer_unit("summary/MASS_BAL_REL_POR-regen").dimension == "dimensionless"
+    assert infer_unit("summary/MASS_BAL_REL_POR-regen").verified is True
+    assert infer_unit("summary/U_Z_MEAN_POR-regen").dimension == "velocity"
+
     # Priority 4: unknown channel falls back to unverified dimensionless
     inf_unk = infer_unit("custom_mystery_sensor")
     assert inf_unk.dimension == "dimensionless"

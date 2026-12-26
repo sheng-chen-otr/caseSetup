@@ -32,12 +32,15 @@ import configparser
 import numpy as np
 
 
-def getOpenFoamEnv(ofBashrc='/home/openfoam/openFoam/CODEHOST/OFSource/of2606/etc/bashrc'):
+def getOpenFoamEnv(ofBashrc=None):
     #return environment with OpenFOAM binaries available
     env = os.environ.copy()
     if shutil.which('cartesianMesh', path=env.get('PATH', '')):
         return env
-    if os.path.isfile(ofBashrc):
+    if ofBashrc is None:
+        wmDir = env.get('WM_PROJECT_DIR', '')
+        ofBashrc = env.get('OPENFOAM_BASHRC', os.path.join(wmDir, 'etc', 'bashrc') if wmDir else '')
+    if ofBashrc and os.path.isfile(ofBashrc):
         cmd = 'source "%s" WM_PRECISION_OPTION=DP >/dev/null 2>&1 && env -0' % (ofBashrc,)
         res = subprocess.run(['bash', '-c', cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode == 0:
@@ -599,7 +602,10 @@ def extractMotionZones(caseDir):
     if os.path.isfile(topoPath):
         with open(topoPath) as f:
             text = f.read()
-        return re.findall(r'name\s+(\S+)\s*;\s*type\s+faceZoneSet', text)
+        return re.findall(
+            r'name\s+(\S+)\s*;\s*type\s+faceZoneSet\s*;\s*action\s+new\s*;\s*source\s+setToFaceZone\b',
+            text,
+        )
     return []
 
 

@@ -992,3 +992,48 @@ def test_summary_extra_backend_and_dwell_metrics(tmp_path):
     kExpected = postInternal.sutherlandConductivity(550.0, postInternal.readCaseSetup(str(case)))
     assert s['K_GAS_HOT'] == pytest.approx(kExpected, rel=1e-9)
     assert s['NU_S_HOT'] == pytest.approx(30.0 * 0.002 / kExpected, rel=1e-3)
+
+
+def test_porous_flow_mass_and_velocity_summary(tmp_path):
+    case = makeCase(tmp_path)
+    post = case / 'postProcessing'
+    t = np.array([0.0, 0.05, 0.10])
+    #por_<zone> with vector U (expanded cleanly by readSampleDat)
+    p0 = post / 'por_POR-regen' / '0'
+    p0.mkdir(parents=True)
+    (p0 / 'volFieldValue.dat').write_text(
+        '# Time volAverage(p) volAverage(T) volAverage(U) volAverage(Ts_POR-regen)\n'
+        '0.0   100000.0  400.0  (1.0 0.0 2.0)  500.0\n'
+        '0.05  101000.0  420.0  (2.0 0.0 4.0)  510.0\n'
+        '0.10  102000.0  440.0  (3.0 0.0 6.0)  520.0\n'
+    )
+    #net = sum(phi) (+ into zone): constant +0.02; mag = sumMag(phi): 0.10 -> in = 0.06, out = 0.04
+    _dat(post / 'porFlow_POR-regen' / '0' / 'surfaceFieldValue.dat',
+         ['Time', 'sum(phi)'], np.column_stack([t, [0.02, 0.02, 0.02]]))
+    _dat(post / 'porFlowMag_POR-regen' / '0' / 'surfaceFieldValue.dat',
+         ['Time', 'sumMag(phi)'], np.column_stack([t, [0.10, 0.10, 0.10]]))
+    _dat(post / 'porGasMass_POR-regen' / '0' / 'volFieldValue.dat',
+         ['Time', 'volIntegrate(rho)'], np.column_stack([t, [0.010, 0.011, 0.012]]))
+
+    res = postInternal.porousSummary(str(post), 0.0, 0.10)
+    assert res['P_MEAN_POR-regen'] == pytest.approx(101000.0)
+    assert res['T_MEAN_POR-regen'] == pytest.approx(420.0)
+    assert res['TS_MEAN_POR-regen'] == pytest.approx(510.0)
+    assert res['U_X_MEAN_POR-regen'] == pytest.approx(2.0)
+    assert res['U_Y_MEAN_POR-regen'] == pytest.approx(0.0)
+    assert res['U_Z_MEAN_POR-regen'] == pytest.approx(4.0)
+    assert res['FLOW_NET_POR-regen'] == pytest.approx(0.02)
+    assert res['FLOW_MAG_POR-regen'] == pytest.approx(0.10)
+    assert res['FLOW_IN_POR-regen'] == pytest.approx(0.06)
+    assert res['FLOW_OUT_POR-regen'] == pytest.approx(0.04)
+    assert res['GAS_MASS_MEAN_POR-regen'] == pytest.approx(0.011)
+    assert res['GAS_MASS_DRIFT_POR-regen'] == pytest.approx(0.002)
+    #dM = 0.002, int(net dt) = 0.02 * 0.10 = 0.002 -> zero mass-balance residual
+    assert res['MASS_BAL_INT_NET_POR-regen'] == pytest.approx(0.002)
+    assert res['MASS_BAL_RESID_POR-regen'] == pytest.approx(0.0, abs=1e-12)
+    assert res['MASS_BAL_REL_POR-regen'] == pytest.approx(0.0, abs=1e-10)
+
+    #porousFlow.png generated for porous cases
+    written = postInternal.writePlots(str(case), nLoops=1)
+    assert str(case / 'porousFlow.png') in written
+    assert (case / 'porousFlow.png').is_file()

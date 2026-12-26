@@ -543,7 +543,8 @@ def porousDragZ(config, post, body, times):
 
 
 def porousSummary(post, t0, t1):
-    #porous zones over t0..t1: HEAT_<zone> (W from the matrix into the gas), TS_MEAN_<zone> (matrix T), T_MEAN_<zone>
+    #porous zones over t0..t1: HEAT_<zone> (W from the matrix into the gas), TS_MEAN_<zone> (matrix T),
+    #P/T/U mean (vector U expanded to U_X/U_Y/U_Z), FLOW_NET/IN/OUT/MAG (+ into zone), and GAS_MASS_MEAN/DRIFT
     results = {}
     #porHeatToGas_<zone> (porHeat_<zone> in older cases)
     for foDir in sorted(glob.glob(os.path.join(post, 'porHeat*_*'))):
@@ -559,13 +560,67 @@ def porousSummary(post, t0, t1):
             results['DRAG_HEAT_%s' % (zoneName)] = timeMean(rows[:, 0], rows[:, 1], t0, t1)
     for foDir in sorted(glob.glob(os.path.join(post, 'por_*'))):
         zone = os.path.basename(foDir)[len('por_'):]
-        names, rows = readDat(foDir, 'volFieldValue')
+        names, rows = readSampleDat(foDir)
         if rows is None:
             continue
         for k, name in enumerate(names[1:], start=1):
-            field = re.sub(r'^volAverage\((.*)\)$', r'\1', name)
-            key = 'TS_MEAN_%s' % (zone) if field.startswith('Ts_') else '%s_MEAN_%s' % (field.upper(), zone)
+            m = re.match(r'^volAverage\(([^)]+)\)(?:_([XYZ0-9]+))?$', name)
+            if m:
+                field, comp = m.group(1), m.group(2)
+                base = 'TS' if field.startswith('Ts_') else field.upper()
+                key = '%s_%s_MEAN_%s' % (base, comp, zone) if comp else '%s_MEAN_%s' % (base, zone)
+            else:
+                field = re.sub(r'^volAverage\((.*)\)$', r'\1', name)
+                key = 'TS_MEAN_%s' % (zone) if field.startswith('Ts_') else '%s_MEAN_%s' % (field.upper(), zone)
             results[key] = timeMean(rows[:, 0], rows[:, k], t0, t1)
+    #boundary fluxes (+ into the porous zone): net = sum(phi), mag = sumMag(phi) -> in/out = 0.5*(mag +/- net)
+    flowNets = {}
+    for foDir in sorted(glob.glob(os.path.join(post, 'porFlow_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        zone = os.path.basename(foDir)[len('porFlow_'):]
+        names, rows = readDat(foDir, 'surfaceFieldValue')
+        if rows is None or rows.shape[1] < 2:
+            continue
+        flowNets[zone] = rows
+        results['FLOW_NET_%s' % (zone)] = timeMean(rows[:, 0], rows[:, 1], t0, t1)
+    for foDir in sorted(glob.glob(os.path.join(post, 'porFlowMag_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        zone = os.path.basename(foDir)[len('porFlowMag_'):]
+        names, rows = readDat(foDir, 'surfaceFieldValue')
+        if rows is None or rows.shape[1] < 2:
+            continue
+        results['FLOW_MAG_%s' % (zone)] = timeMean(rows[:, 0], rows[:, 1], t0, t1)
+        if zone in flowNets:
+            netRows = flowNets[zone]
+            t, net = netRows[:, 0], netRows[:, 1]
+            mag = np.interp(t, rows[:, 0], rows[:, 1])
+            results['FLOW_IN_%s' % (zone)] = timeMean(t, 0.5*(mag + net), t0, t1)
+            results['FLOW_OUT_%s' % (zone)] = timeMean(t, 0.5*(mag - net), t0, t1)
+    #gas mass inside the porous cellZone (compressible): volIntegrate(rho) and dM/dt vs net boundary flux check
+    for foDir in sorted(glob.glob(os.path.join(post, 'porGasMass_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        zone = os.path.basename(foDir)[len('porGasMass_'):]
+        names, rows = readDat(foDir, 'volFieldValue')
+        if rows is None or rows.shape[1] < 2:
+            continue
+        results['GAS_MASS_MEAN_%s' % (zone)] = timeMean(rows[:, 0], rows[:, 1], t0, t1)
+        sel = window(rows[:, 0], t0, t1)
+        if sel.sum() >= 2:
+            mt, mv = rows[sel, 0], rows[sel, 1]
+            dM = float(mv[-1] - mv[0])
+            results['GAS_MASS_DRIFT_%s' % (zone)] = dM
+            if zone in flowNets and mt[-1] > mt[0]:
+                ft, fn = clipped(flowNets[zone][:, 0], flowNets[zone][:, 1], mt[0], mt[-1])
+                if len(ft) >= 2:
+                    intNet = integrate(ft, fn)
+                    resMass = dM - intNet
+                    denom = max(float(np.mean(np.abs(mv))), 1e-30)
+                    results['MASS_BAL_INT_NET_%s' % (zone)] = intNet
+                    results['MASS_BAL_RESID_%s' % (zone)] = resMass
+                    results['MASS_BAL_REL_%s' % (zone)] = resMass/denom
     return results
 
 
@@ -1478,8 +1533,106 @@ def writePvPlot(caseDir, plt, nLoops=3):
     return path
 
 
+def writePorousFlowPlot(caseDir, plt):
+    #porousFlow.png: per POR-* zone, boundary flow (in/out/net, + into zone), gas mass vs cumulative net flux,
+    #and volume-averaged velocity components vs time (or iteration for steady runs)
+    caseDir = os.path.abspath(caseDir)
+    post = os.path.join(caseDir, 'postProcessing')
+    if not os.path.isdir(post):
+        return None
+    config = readCaseSetup(caseDir)
+    steady = getSetting(config, 'SETUP_INFO', 'STEADY', 'no') == 'yes'
+    compressible = getSetting(config, 'SETUP_INFO', 'FLOW', 'compressible') != 'incompressible'
+    zones = {}
+    for foDir in sorted(glob.glob(os.path.join(post, 'porFlow_*'))):
+        if not os.path.isdir(foDir):
+            continue
+        zone = os.path.basename(foDir)[len('porFlow_'):]
+        _, rows = readDat(foDir, 'surfaceFieldValue')
+        if rows is not None and rows.shape[1] >= 2 and len(rows) >= 2:
+            zones.setdefault(zone, {})['net'] = rows
+    if not zones:
+        return None
+    for zone, data in zones.items():
+        _, magRows = readDat(os.path.join(post, 'porFlowMag_%s' % (zone)), 'surfaceFieldValue')
+        if magRows is not None and magRows.shape[1] >= 2 and len(magRows) >= 2:
+            data['mag'] = magRows
+        _, massRows = readDat(os.path.join(post, 'porGasMass_%s' % (zone)), 'volFieldValue')
+        if massRows is not None and massRows.shape[1] >= 2 and len(massRows) >= 2:
+            data['mass'] = massRows
+        pNames, pRows = readSampleDat(os.path.join(post, 'por_%s' % (zone)))
+        if pRows is not None and pNames is not None and 'volAverage(U)_X' in pNames:
+            data['vel'] = (pNames, pRows)
+
+    hasMass = any('mass' in d for d in zones.values())
+    hasVel = any('vel' in d for d in zones.values())
+    rowKinds = ['flow'] + (['mass'] if hasMass else []) + (['vel'] if hasVel else [])
+    nRows, nCols = len(rowKinds), len(zones)
+    flowUnit = 'kg/s' if compressible else 'm$^3$/s'
+    xLabel = 'iteration' if steady else 'time [s]'
+    style = {'axes.edgecolor': PLOT_INK2, 'axes.labelcolor': PLOT_INK, 'xtick.color': PLOT_INK2,
+             'ytick.color': PLOT_INK2, 'grid.color': PLOT_GRID, 'axes.spines.top': False,
+             'axes.spines.right': False, 'legend.frameon': False}
+    with plt.rc_context(style):
+        fig, axes = plt.subplots(nRows, nCols, figsize=(max(8.0, 6.2*nCols), 2.9*nRows),
+                                 sharex='col', squeeze=False)
+        for col, (zone, data) in enumerate(zones.items()):
+            tNet, net = data['net'][:, 0], data['net'][:, 1]
+            for row, kind in enumerate(rowKinds):
+                ax = axes[row, col]
+                if kind == 'flow':
+                    if 'mag' in data:
+                        mag = np.interp(tNet, data['mag'][:, 0], data['mag'][:, 1])
+                        ax.plot(tNet, 0.5*(mag + net), color=PLOT_COLOURS[0], lw=1.3, label='in')
+                        ax.plot(tNet, 0.5*(mag - net), color=PLOT_COLOURS[1], lw=1.3, label='out')
+                    ax.plot(tNet, net, color=PLOT_COLOURS[2], lw=1.4, label='net (+ in)')
+                    ax.axhline(0.0, color=PLOT_INK2, lw=0.7)
+                    ax.set_ylabel('flow [%s]' % (flowUnit), fontsize=9)
+                    ax.set_title('%s' % (zone), fontsize=10)
+                    ax.legend(fontsize=8)
+                elif kind == 'mass':
+                    if 'mass' in data:
+                        tM, m = data['mass'][:, 0], data['mass'][:, 1]
+                        ax.plot(tM, m, color=PLOT_COLOURS[0], lw=1.4, label='gas mass M')
+                        if not steady:
+                            ft, fn = clipped(tNet, net, tM[0], tM[-1])
+                            if len(ft) >= 2:
+                                cumNet = np.r_[0.0, np.cumsum(0.5*(fn[1:] + fn[:-1])*np.diff(ft))]
+                                ax.plot(ft, m[0] + cumNet, '--', color=PLOT_COLOURS[1], lw=1.2,
+                                        label='M(t$_0$) + $\\int$ net dt')
+                        ax.set_ylabel('gas mass [kg]', fontsize=9)
+                        ax.legend(fontsize=8)
+                    else:
+                        ax.text(0.5, 0.5, 'no porGasMass', ha='center', va='center', transform=ax.transAxes,
+                                color=PLOT_INK2, fontsize=9)
+                elif kind == 'vel':
+                    if 'vel' in data:
+                        pNames, pRows = data['vel']
+                        tU = pRows[:, 0]
+                        for cIdx, comp in enumerate(('X', 'Y', 'Z')):
+                            colName = 'volAverage(U)_%s' % (comp)
+                            if colName in pNames:
+                                ax.plot(tU, pRows[:, pNames.index(colName)], color=PLOT_COLOURS[cIdx],
+                                        lw=1.2, label='U$_%s$' % (comp.lower()))
+                        ax.axhline(0.0, color=PLOT_INK2, lw=0.7)
+                        ax.set_ylabel('mean U [m/s]', fontsize=9)
+                        ax.legend(fontsize=8)
+                    else:
+                        ax.text(0.5, 0.5, 'no U in por_*', ha='center', va='center', transform=ax.transAxes,
+                                color=PLOT_INK2, fontsize=9)
+                ax.ticklabel_format(axis='y', useOffset=False)
+                ax.grid(True, lw=0.6)
+            axes[-1, col].set_xlabel(xLabel)
+        fig.suptitle('%s: porous zone flow (+ into zone)' % (os.path.basename(caseDir)), color=PLOT_INK)
+        fig.tight_layout()
+        path = os.path.join(caseDir, 'porousFlow.png')
+        fig.savefig(path, dpi=150, bbox_inches='tight')
+        plt.close(fig)
+    return path
+
+
 def writePlots(caseDir, nLoops=3):
-    #pV.png (last cycles overlaid) and cycleConvergence.png in the case directory
+    #pV.png (last cycles overlaid), cycleConvergence.png, and porousFlow.png in the case directory
     try:
         import matplotlib
         matplotlib.use('Agg')
@@ -1490,16 +1643,25 @@ def writePlots(caseDir, nLoops=3):
     caseDir = os.path.abspath(caseDir)
     caseName = os.path.basename(caseDir)
     written = []
-    #steady runs and transient runs without cycles: flowConvergence.png only
+    #steady runs and transient runs without cycles: flowConvergence.png (+ porousFlow.png if present)
     config = readCaseSetup(caseDir)
     if (getSetting(config, 'SETUP_INFO', 'STEADY', 'no') == 'yes'
             or getSetting(config, 'SETUP_INFO', 'CYCLIC', 'yes') == 'no'):
         path = writeFlowPlot(caseDir, plt)
-        return [path] if path else []
+        if path:
+            written.append(path)
+        porPath = writePorousFlowPlot(caseDir, plt)
+        if porPath:
+            written.append(porPath)
+        return written
 
     path = writePvPlot(caseDir, plt, nLoops)
     if path:
         written.append(path)
+
+    porPath = writePorousFlowPlot(caseDir, plt)
+    if porPath:
+        written.append(porPath)
 
     series = cycleSeries(caseDir)
     if series is not None:

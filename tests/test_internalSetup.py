@@ -1362,10 +1362,13 @@ def test_porous_fvoptions_and_function_objects(tmp_path, monkeypatch, repo_root)
     text2 = writeInternal.porousHeatSource(porous2[0], 718.0)
     assert 'const scalar TinitLow = 600;' in text2 and 'const scalar TinitHigh = 300;' in text2
     assert 'typeHeaderOk<volScalarField>(true)' in text2
-    #function objects: zone averages incl. the matrix T, heat into the gas
+    #function objects: zone averages incl. velocity and matrix T, boundary flux (+ into zone), gas mass, heat into the gas
     writeInternal.writeFunctionObjectsInternal({}, full, None, porous)
     fos = (tmp_path / 'system/internalFunctionObjects').read_text()
-    assert 'porHeatToGas_POR-matrix' in fos and '(Qs_POR-matrix);' in fos and '(p T Ts_POR-matrix);' in fos
+    assert 'porHeatToGas_POR-matrix' in fos and '(Qs_POR-matrix);' in fos and '(p T U Ts_POR-matrix);' in fos
+    assert 'porFlow_POR-matrix' in fos and 'name            POR-matrix_bnd;' in fos
+    assert 'porFlowMag_POR-matrix' in fos and 'operation       sumMag;' in fos
+    assert 'porGasMass_POR-matrix' in fos and 'operation       volIntegrate;' in fos and '(rho);' in fos
     #DISSIPATION no (default): no extra energy sources
     assert 'DragHeat' not in text and 'viscousDissipation' not in text
     #DISSIPATION yes: drag work of the static zone and viscous dissipation into e, logged
@@ -2709,3 +2712,37 @@ def test_local_scratch_slurm_tmpdir_staging(tmp_path, monkeypatch, repo_root):
     assert 'SLURM_TMPDIR' not in runOff and '#SBATCH --signal=TERM@300' not in runOff
     res = subprocess.run(['bash', '-n', str(case / 'runScript')], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_porous_flow_toposet_incompressible_and_remesh_segments(tmp_path, monkeypatch, repo_root):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'system').mkdir()
+    templateLoc, full, geomDict = _porDefaults(repo_root, 'pimpleFoam', RESISTANCE='coeffs', HEAT='none')
+    porous = writeInternal.getPorous(geomDict, full)
+
+    #incompressible: U included, no porGasMass, porFlow + porFlowMag on POR-matrix_bnd
+    writeInternal.writeFunctionObjectsInternal({}, full, None, porous)
+    fos = (tmp_path / 'system' / 'internalFunctionObjects').read_text()
+    assert 'fields          (p U);' in fos
+    assert 'porFlow_POR-matrix' in fos and 'name            POR-matrix_bnd;' in fos
+    assert 'porFlowMag_POR-matrix' in fos and 'operation       sumMag;' in fos
+    assert 'porGasMass_POR-matrix' not in fos
+
+    #static snappy with POR-* writes topoSetDict and keeps topoSet in runScript
+    writeInternal.writeTopoSetDict(None, None, geomDict=geomDict, mesher='snappy')
+    topo = (tmp_path / 'system' / 'topoSetDict').read_text()
+    assert 'name POR-matrix_bnd; type faceZoneSet; action new; source setsToFaceZone;' in topo
+    assert 'flip true;' in topo
+    writeInternal.makeScriptsInternal(templateLoc, full, '/opt/caseSetup', motionZones=None)
+    runText = (tmp_path / 'runScript').read_text()
+    assert 'topoSet -parallel' in runText
+
+    #remesh segments with chambers get POR-matrix_bnd in every segment topoSetDict
+    from types import SimpleNamespace
+    chambers = [{'name': 'hot', 'lower': SimpleNamespace(body=None, zRef=0.0),
+                 'upper': SimpleNamespace(body=None, zRef=0.05), 'isBottomDomain': True, 'isTopDomain': False}]
+    motionInfo = {'zones': [], 'segments': [(0.0, 180.0), (180.0, 360.0)], 'startAngle': 0.0, 'chambers': chambers}
+    writeInternal.writeTopoSetDict(motionInfo, None, geomDict=geomDict, mesher='snappy', chambers=chambers)
+    seg2Topo = (tmp_path / 'meshes' / 'seg02' / 'topoSetDict').read_text()
+    assert 'name POR-matrix_bnd; type faceZoneSet; action new; source setsToFaceZone;' in seg2Topo
+    assert 'flip true;' in seg2Topo

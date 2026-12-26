@@ -8,13 +8,16 @@ pillow==12.2.0
 imageio==2.37.3
 imageio-ffmpeg==0.6.0
 
-# Post-processing extras (postUtilities/).
+# Post-processing & optional workflow extras:
 # These are optional; install them only if you use the affected tools:
-#   scipy        - force/statistics post-processing (postRun, plotForces, summary, ...)
-#   python-pptx  - PowerPoint report generation (pptGeneration.py)
-#   openpyxl     - Excel result logs (resultLogWriter.py)
-#   gspread      - Google Sheets export (gsheetExport.py)
-#   google-auth  - Google Sheets authentication (gsheetExport.py)
+#   scipy                    - force/statistics post-processing (postRun, plotForces, summary, ...)
+#   python-pptx              - PowerPoint report generation (pptGeneration.py)
+#   openpyxl                 - Excel result logs (resultLogWriter.py)
+#   gspread                  - Google Sheets export (gsheetExport.py, gsheetInternal.py, gsheetFea.py)
+#   google-auth              - Google Sheets/Drive authentication
+#   google-api-python-client - Google Drive copy-back (copyBackInternal.py, copyBackFea.py)
+#   boto3                    - AWS burst orchestration (awsUtilities/)
+#   gmsh                     - Tetrahedral FEA meshing (feaSetup.py, meshUtilities/ccxMesh.py)
 # No known-good pin is captured yet (not installed in the core venv); use
 # conservative lower bounds and pin once validated.
 scipy>=1.11
@@ -22,4 +25,7 @@ python-pptx>=0.6.21
 openpyxl>=3.1
 gspread>=5.10
 google-auth>=2.20
+google-api-python-client>=2.100
+boto3>=1.34
+gmsh>=4.12
 

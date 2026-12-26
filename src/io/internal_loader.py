@@ -1,3 +1,19 @@
+# Copyright (c) 2026 Zhi Sheng Chen
+#
+# Licensed under the PolyForm Noncommercial License 1.0.0 (the "License").
+# You may not use this file except in compliance with the License. Any
+# commercial use requires a separate commercial license from the copyright
+# holder.
+#
+# You may obtain a copy of the License at:
+#     https://polyformproject.org/licenses/noncommercial/1.0.0
+#
+# Or see the LICENSE file in the root of this repository.
+#
+# This software is provided "as is", without warranty of any kind, express or
+# implied. See the License for the specific language governing permissions
+# and limitations.
+
 """Local/mounted directory loader for `internalSetup` (caseSetup v5.0.0) cases."""
 
 from __future__ import annotations
@@ -487,7 +503,17 @@ class InternalSetupLoader(BaseDataLoader):
             for entry in post.iterdir():
                 if entry.is_dir() and (
                     entry.name == "probes"
-                    or entry.name.startswith(("smp_", "SMP_", "por_", "HEAT_POR-", "probes_", "chamber_"))
+                    or entry.name.startswith((
+                        "smp_",
+                        "SMP_",
+                        "por_",
+                        "porFlow_",
+                        "porFlowMag_",
+                        "porGasMass_",
+                        "HEAT_POR-",
+                        "probes_",
+                        "chamber_",
+                    ))
                 ):
                     return True
 
@@ -881,13 +907,16 @@ class InternalSetupLoader(BaseDataLoader):
                 group="throughFlow",
             )
 
-        # 9. Ingest porous zones (HEAT_POR-*, porHeat*, porDragHeat_*, porWallToFiber_*, porDrag_*, por_*)
+        # 9. Ingest porous zones (HEAT_POR-*, porHeat*, porDragHeat_*, porWallToFiber_*, porDrag_*, por_*,
+        #    porFlow_*, porFlowMag_*, porGasMass_*)
         if post_dir.is_dir():
+            por_flow_net: Dict[str, np.ndarray] = {}
+            por_flow_mag: Dict[str, np.ndarray] = {}
             for fo_dir in sorted(post_dir.iterdir()):
                 if not fo_dir.is_dir():
                     continue
                 fname = fo_dir.name
-                if fname.startswith(("HEAT_POR-", "porHeat", "porDragHeat_", "porWallToFiber_", "porDrag_", "por_")):
+                if fname.startswith(("HEAT_POR-", "porHeat", "porDragHeat_", "porWallToFiber_", "porDrag_", "por_", "porGasMass_")):
                     c_names, c_arr = _read_tabular_dat(fo_dir, ("volFieldValue*.dat", "*.dat"))
                     if c_arr is not None and c_names is not None:
                         for idx, col in enumerate(c_names[1:], start=1):
@@ -900,6 +929,23 @@ class InternalSetupLoader(BaseDataLoader):
                                 source_file=f"postProcessing/{fname}",
                                 group="porous",
                             )
+                elif fname.startswith(("porFlow_", "porFlowMag_")):
+                    c_names, c_arr = _read_tabular_dat(fo_dir, ("surfaceFieldValue*.dat", "*.dat"))
+                    if c_arr is not None and c_names is not None and c_arr.shape[1] >= 2:
+                        for idx, col in enumerate(c_names[1:], start=1):
+                            clean_col = _strip_unit_suffix(col)
+                            _add_channel(
+                                f"{fname}/{clean_col}",
+                                c_arr[:, 0],
+                                c_arr[:, idx],
+                                raw_header=col,
+                                source_file=f"postProcessing/{fname}",
+                                group="porous",
+                            )
+                        if fname.startswith("porFlowMag_"):
+                            por_flow_mag[fname[len("porFlowMag_"):]] = c_arr[:, :2]
+                        else:
+                            por_flow_net[fname[len("porFlow_"):]] = c_arr[:, :2]
                 elif fname.startswith("chamber_"):
                     c_names, c_arr = _read_tabular_dat(fo_dir, ("volFieldValue*.dat", "*.dat"))
                     if c_arr is not None and c_names is not None:
@@ -913,6 +959,39 @@ class InternalSetupLoader(BaseDataLoader):
                                 source_file=f"postProcessing/{fname}",
                                 group="chambers",
                             )
+            # Derive porous in/out/net (+ into the porous zone) from sum(phi) and sumMag(phi)
+            por_flow_dim = "mass_flow" if compressible else "volume_flow"
+            por_flow_unit = "kg/s" if compressible else "m³/s"
+            for zone, net_arr in sorted(por_flow_net.items()):
+                t_net = net_arr[:, 0]
+                v_net = net_arr[:, 1]
+                _add_channel(
+                    f"porFlow_{zone}/net",
+                    t_net,
+                    v_net,
+                    unit_override=(por_flow_dim, por_flow_unit),
+                    source_file="derived:por_flow",
+                    group="porous",
+                )
+                if zone in por_flow_mag:
+                    mag_arr = por_flow_mag[zone]
+                    v_mag = np.interp(t_net, mag_arr[:, 0], mag_arr[:, 1])
+                    _add_channel(
+                        f"porFlow_{zone}/in",
+                        t_net,
+                        0.5 * (v_mag + v_net),
+                        unit_override=(por_flow_dim, por_flow_unit),
+                        source_file="derived:por_flow",
+                        group="porous",
+                    )
+                    _add_channel(
+                        f"porFlow_{zone}/out",
+                        t_net,
+                        0.5 * (v_mag - v_net),
+                        unit_override=(por_flow_dim, por_flow_unit),
+                        source_file="derived:por_flow",
+                        group="porous",
+                    )
 
         # 10. Ingest samples (both SMP_* and smp_*) and point probes (probes, probes_*)
         probe_names_map: Dict[str, List[str]] = {}

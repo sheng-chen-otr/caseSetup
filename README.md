@@ -1,4 +1,4 @@
-# caseSetup-dev: OpenFOAM Case Setup & Suspension Kinematics Framework
+# caseSetup: OpenFOAM Case Setup, Internal Flow & FEA Framework
 
 ## Contents
 
@@ -793,14 +793,15 @@ dedicated regenerator outlets (`REGN`; the regenerator itself works as a `POR` z
 
 - **`feaSetup.py`** sets up 3D thermo-mechanical CalculiX (`ccx`) FEA cases from a `feaSetup` INI file (`-s fea` or a cluster-specific template, `--new`, `--modules`, `-m`/`--meshOnly`, `-r`/`--remesh`). It meshes CAD parts into CalculiX tetrahedral meshes (`meshUtilities/ccxMesh.py`), maps CFD thermal/pressure loads (`cfdToCcx.py`), computes kinematic loads (`kinematics.py`), and writes `.inp` decks and cluster submission scripts (`writeCcx.py`).
 - **FEA post-processing** (`postUtilities/postFea.py`, `pvPostFea.py`, `gsheetFea.py`, `copyBackFea.py`) extracts stress/temperature/displacement summaries, renders ParaView images, pushes rows to Google Sheets, and syncs results to Drive.
-- **Desktop GUI (`src/`)** provides a graphical interface for configuring and inspecting `internalSetup` cases, importing CSV data, browsing Google Drive, and launching remote SSH/cluster runs.
+- **Desktop GUI (`src/`)** provides a graphical interface for analyzing, comparing, and monitoring `internalSetup` CFD cases, importing CSV data, browsing Google Drive, and tailing remote SSH/Slurm cluster runs. Install GUI dependencies with `pip install -r requirements-gui.txt` and launch with `python3 -m src` (or `python3 -m src.ui.main_window`).
+- **AWS Burst Orchestration (`awsUtilities/` & `setupTemplates/internal-aws`)** provides ephemeral AWS ParallelCluster lifecycle, preflight, cost-guarded submission, Secrets Manager credential unpacking, divergence monitoring, and Apptainer container build/shim tooling (`awsPreflight.py`, `awsClusterUp.py`, `awsSubmit.py`, `awsClusterDown.py`, `awsKillAll.py`).
 
 ---
 
 ## Directory Structure
 
 ```
-caseSetup-dev/
+caseSetup/
 ├── caseSetup.py                    # Main entry point (command-line interface)
 ├── utilities.py                    # Core geometry/suspension utilities
 ├── writeSystem.py                  # OpenFOAM system/ directory generators
@@ -832,7 +833,11 @@ caseSetup-dev/
 │   ├── default-fast-linear/
 │   ├── default-local/              # plain bash example with local paths (demo case)
 │   ├── f1-2026/                    # F1 2026 setup
+│   ├── fea/                        # CalculiX FEA setup (local/generic)
+│   ├── fea-alliance/               # CalculiX FEA setup (Alliance HPC)
 │   ├── internal/                   # internalSetup templates (defaultSetup, defaultBCTemplates, defaultDicts, defaultCluster)
+│   ├── internal-aws/               # internalSetup templates for AWS ParallelCluster burst
+│   ├── internal-otr/               # internalSetup templates for OTR cluster
 │   ├── internal-relaxed/           # same with looser p/U/e tolerances (tests only, mass drifts ~1 % over 20 cycles)
 │   ├── local/                      # Slurm scripts, of2206
 │   ├── local2606/                  # Slurm scripts, of2606
@@ -911,7 +916,8 @@ caseSetup-dev/
 │   ├── rideHeightConfig                    # Ride-height configuration
 │   └── suspensionAnimator.py               # suspension motion GIF (--animateSuspension)
 │
-├── src/                            # Desktop GUI (case editor, CSV import, Drive, SSH)
+├── awsUtilities/                   # AWS ParallelCluster burst orchestration & Apptainer shims
+├── src/                            # Desktop telemetry GUI (`python3 -m src`)
 └── documentation/                  # Project documentation
     └── source/                     # LaTeX/technical documentation
 ```
@@ -958,7 +964,7 @@ Use `--setup` to select a directory under `setupTemplates`. To create a custom s
 For example, create a local setup called `mySetup` from the repository's `default` setup:
 
 ```bash
-cd /path/to/caseSetup-dev
+cd /path/to/caseSetup
 cp -R setupTemplates/default setupTemplates/mySetup
 ```
 
@@ -1135,7 +1141,7 @@ you get `dist/caseSetup` with all the templates and utilities bundled in.
 
 | Version | Date | Changes |
 |---------|------|---------|
-| **5.0.0** | 2026 | internalSetup for internal flows / Stirling engines: moving mesh, remeshing with mass fix, crank drive + generator load, porous regenerator and steel wool with solid heat, through-flow and fans, postInternal summary, images/volume renders/videos, gsheet and Drive copy-back, cluster layout options |
+| **5.0.0** | 2026 | `internalSetup` for internal flows / Stirling engines (moving mesh, remeshing with mass fix, cfMesh backend + A/B morph benchmark, crank drive + generator load, porous regenerator and steel wool with solid heat, through-flow and fans, `postInternal` summary/images/volume renders/videos, gsheet and Drive copy-back), `feaSetup` thermo-mechanical CalculiX FEA pipeline, `awsUtilities` AWS ParallelCluster burst tooling, and `src/` desktop telemetry GUI |
 | 4.2.3 | 2026 | PolyForm Noncommercial license, SRF cornering dict/meshing fixes, ride-height fixes, ride-height point selector (`preUtilities/rideHeightPointGenerator.py`), gsheet push by header name with ride height and yaw, IDDES delta update, suspension animation (`--animateSuspension`) |
 | 4.2.2 | 2026 | cornering (SRF): rotating-frame solver/BC/field setup, kinematic ride height solver, ride height mapping|
 | 4.1.1 | 2025 | updates to postProcessing and ANSA mesh integration |

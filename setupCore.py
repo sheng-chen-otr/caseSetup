@@ -27,7 +27,7 @@ import configparser
 
 import numpy as np
 
-__version__ = "5.0.0-dev"
+__version__ = "5.0.0"
 
 #config values are lists of strings: dict[section][key] = value.split(' ')
 

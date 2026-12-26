@@ -157,7 +157,7 @@ def test_load_cyclic_stirling_case(tmp_path):
     assert t_piston.theta_deg[0] == pytest.approx(30.0)
     assert t_piston.theta_deg[-1] == pytest.approx(750.0)
     assert t_piston.cycle_idx[0] == 1
-    assert t_piston.cycle_idx[-1] == 3
+    assert t_piston.cycle_idx[-1] == 2
 
     # Derived gasState/volume
     vol_ch = run.get_channel("gas.volume")
@@ -355,4 +355,55 @@ def test_incompressible_throughflow_inferred_from_solver_without_flow_flag(tmp_p
     assert "flow/VOLUME_FLOW_inlet" in run.channels
     assert run.channels["flow/P_DROP"].dimension == "kinematic_pressure"
     assert run.channels["flow/P_DROP"].values_si == pytest.approx([8.0, 8.0])
+
+
+def test_porous_flow_gas_mass_and_velocity_channels(tmp_path):
+    case = tmp_path / "por_flow_case"
+    post = case / "postProcessing"
+    (post / "por_POR-regen" / "0").mkdir(parents=True)
+    (post / "porFlow_POR-regen" / "0").mkdir(parents=True)
+    (post / "porFlowMag_POR-regen" / "0").mkdir(parents=True)
+    (post / "porGasMass_POR-regen" / "0").mkdir(parents=True)
+    (case / "internalSetup").write_text(
+        "[TITLES]\nCASENAME = por_flow_case\n"
+        "[GLOBAL_SIM_CONTROL]\nSOLVER = rhoPimpleFoam\n"
+        "[GLOBAL_CONTROL]\nEND_TIME = 0.1\n",
+        encoding="utf-8",
+    )
+    (post / "por_POR-regen" / "0" / "volFieldValue.dat").write_text(
+        "# Time\tvolAverage(p)\tvolAverage(T)\tvolAverage(U)\n"
+        "0.0\t1e5\t400.0\t(1.0 2.0 3.0)\n"
+        "0.1\t1.1e5\t420.0\t(2.0 4.0 6.0)\n",
+        encoding="utf-8",
+    )
+    (post / "porFlow_POR-regen" / "0" / "surfaceFieldValue.dat").write_text(
+        "# Time\tsum(phi)\n"
+        "0.0\t0.02\n"
+        "0.1\t-0.02\n",
+        encoding="utf-8",
+    )
+    (post / "porFlowMag_POR-regen" / "0" / "surfaceFieldValue.dat").write_text(
+        "# Time\tsumMag(phi)\n"
+        "0.0\t0.10\n"
+        "0.1\t0.10\n",
+        encoding="utf-8",
+    )
+    (post / "porGasMass_POR-regen" / "0" / "volFieldValue.dat").write_text(
+        "# Time\tvolIntegrate(rho)\n"
+        "0.0\t0.010\n"
+        "0.1\t0.012\n",
+        encoding="utf-8",
+    )
+
+    loader = InternalSetupLoader()
+    assert loader.can_load(case)
+    run = loader.load(case)
+    assert run.get_channel("porFlow_POR-regen/net").dimension == "mass_flow"
+    assert run.get_channel("porFlow_POR-regen/net").values_si == pytest.approx([0.02, -0.02])
+    assert run.get_channel("porFlow_POR-regen/in").values_si == pytest.approx([0.06, 0.04])
+    assert run.get_channel("porFlow_POR-regen/out").values_si == pytest.approx([0.04, 0.06])
+    assert run.get_channel("porGasMass_POR-regen/volIntegrate(rho)").dimension == "mass"
+    assert run.get_channel("porGasMass_POR-regen/volIntegrate(rho)").values_si == pytest.approx([0.010, 0.012])
+    assert run.get_channel("por_POR-regen/volAverage(U)_Z").dimension == "velocity"
+    assert run.get_channel("por_POR-regen/volAverage(U)_Z").values_si == pytest.approx([3.0, 6.0])
 

@@ -4221,11 +4221,13 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
         fos.append(functionObject('flow_%s' % (patch), surface + [('operation', 'sum;'), ('fields', '(phi);')]))
         fos.append(functionObject('avg_%s' % (patch), surface + [('operation', 'areaAverage;'),
                                                                  ('fields', '(p);' if incompressible else '(p T);')]))
-    #porous zones: zone averages (incl. the matrix temperature) and the heat from the matrix into the gas (W)
+    #porous zones: zone averages (incl. velocity and matrix T), boundary flux (+ into zone), gas mass, and matrix heat (W)
     for zone in (porous or []):
         cellZone = [('type', 'volFieldValue;'), ('libs', '(fieldFunctionObjects);'), ('regionType', 'cellZone;'),
                     ('name', '%s;' % (zone['name'])), ('writeFields', 'false;')]
-        fields = ['p'] if incompressible else ['p', 'T']
+        porFaceZone = [('type', 'surfaceFieldValue;'), ('libs', '(fieldFunctionObjects);'),
+                       ('regionType', 'faceZone;'), ('name', '%s_bnd;' % (zone['name'])), ('writeFields', 'false;')]
+        fields = ['p', 'U'] if incompressible else ['p', 'T', 'U']
         if zone.get('heat', 'none') != 'none':
             fields.append('Ts_%s' % (zone['name']))
             fos.append(functionObject('porHeatToGas_%s' % (zone['name']), cellZone + [('operation', 'volIntegrate;'),
@@ -4252,6 +4254,14 @@ def writeFunctionObjectsInternal(wallGroups, fullCaseSetupDict, motionInfo=None,
                                                   ('fields', '(Qwall_%s);' % (zone['name']))]))
         fos.append(functionObject('por_%s' % (zone['name']), cellZone + [('operation', 'volAverage;'),
                                                                        ('fields', '(%s);' % (' '.join(fields)))]))
+        #net (+ into the zone) and absolute flux across the porous zone boundary (<zone>_bnd, flip true)
+        fos.append(functionObject('porFlow_%s' % (zone['name']), porFaceZone + [('operation', 'sum;'),
+                                                                                 ('fields', '(phi);')]))
+        fos.append(functionObject('porFlowMag_%s' % (zone['name']), porFaceZone + [('operation', 'sumMag;'),
+                                                                                    ('fields', '(phi);')]))
+        if not incompressible:
+            fos.append(functionObject('porGasMass_%s' % (zone['name']), cellZone + [('operation', 'volIntegrate;'),
+                                                                                     ('fields', '(rho);')]))
     #steady: initial residuals per iteration for the convergence plot
     if isSteady(fullCaseSetupDict):
         eField = 'h' if isBuoyant(fullCaseSetupDict) else 'e'
@@ -5228,6 +5238,17 @@ def _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, angle, porN
                                % (ch['name'], porName))
             actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
                            % (ch['name'], ch['name']))
+    #porous zone boundary faceZones (<porName>_bnd): oriented into the porous zone (flip true) for both meshers
+    for porName in (porNames or []):
+        cSet = '%s_bndSet' % (porName)
+        fSet = '%s_bndFaces' % (porName)
+        actions.append('    { name %s; type cellSet; action new; source zoneToCell; zone %s; }' % (cSet, porName))
+        actions.append('    { name %s; type faceSet; action new; source cellToFace; option all; set %s; }'
+                       % (fSet, cSet))
+        actions.append('    { name %s; type faceSet; action subtract; source cellToFace; option both; set %s; }'
+                       % (fSet, cSet))
+        actions.append('    { name %s_bnd; type faceZoneSet; action new; source setsToFaceZone; '
+                       'faceSet %s; cellSet %s; flip true; }' % (porName, fSet, cSet))
     return actions
 
 
@@ -5765,11 +5786,11 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
     solver = getVal(fullCaseSetupDict, 'GLOBAL_SIM_CONTROL', 'SOLVER')
     motionSteps = ['topoSet', 'reorderFaceZones', 'pointDisplacement', 'motionCheck', 'meshImages']
     hasSampleTopoSet = bool(samples and any(s['type'] in ('faceZone', 'volume') for s in samples))
-    hasCfMeshTopoSet = (cfg['mesher'] == 'cfmesh' and os.path.isfile(os.path.join('system', 'topoSetDict')))
+    hasTopoSetDict = os.path.isfile(os.path.join('system', 'topoSetDict'))
     if motionZones:
         skipSteps = []
     else:
-        skipSteps = [s for s in motionSteps if not (s == 'topoSet' and (hasSampleTopoSet or hasCfMeshTopoSet))]
+        skipSteps = [s for s in motionSteps if not (s == 'topoSet' and (hasSampleTopoSet or hasTopoSetDict))]
     #the library (crank drive, slidingWallVelocity) is compiled in the job for moving meshes (wmake skips it when up to date)
     if not motionZones:
         skipSteps.append('compileLib')
