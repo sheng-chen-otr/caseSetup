@@ -6,7 +6,7 @@ Strictly free of Qt imports so domain/math logic stays decoupled from the UI.
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -798,13 +798,25 @@ def compute_setup_diff(
 
 @dataclass
 class MathChannelSpec:
-    """Definition of a user-defined derived math channel."""
+    """Definition of a user-defined derived math channel.
+
+    `run_ids` limits the channel to specific cases (None = every case).
+    `case_values` holds scalar variables in SI as `{variable: {run_id: value}}`,
+    e.g. a heat transfer area that differs between cases.
+    """
 
     name: str
     expression: str
     variables: Dict[str, str]
     dimension: str = "auto"
     display_unit: str = ""
+    run_ids: Optional[List[str]] = None
+    case_values: Dict[str, Dict[str, float]] = field(default_factory=dict)
+
+    @property
+    def channel_name(self) -> str:
+        """Name of the channel this spec creates on a run."""
+        return self.name if self.name.startswith("math/") else f"math/{self.name}"
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -814,18 +826,80 @@ class MathChannelSpec:
             "variables": dict(self.variables),
             "dimension": self.dimension,
             "display_unit": self.display_unit,
+            "run_ids": list(self.run_ids) if self.run_ids is not None else None,
+            "case_values": {var: dict(vals) for var, vals in self.case_values.items()},
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MathChannelSpec":
         """Deserialize from a dictionary."""
+        run_ids = data.get("run_ids")
         return cls(
             name=str(data["name"]),
             expression=str(data["expression"]),
             variables={str(k): str(v) for k, v in data.get("variables", {}).items()},
             dimension=str(data.get("dimension", "auto")),
             display_unit=str(data.get("display_unit", "")),
+            run_ids=[str(r) for r in run_ids] if run_ids is not None else None,
+            case_values={
+                str(var): {str(r): float(v) for r, v in vals.items()}
+                for var, vals in (data.get("case_values") or {}).items()
+            },
         )
+
+
+def merge_math_channel(
+    specs: Sequence[MathChannelSpec],
+    spec: MathChannelSpec,
+    replaces: Optional[MathChannelSpec] = None,
+) -> List[MathChannelSpec]:
+    """Return `specs` with `spec` added, or put in place of `replaces` when editing.
+
+    A spec limited to some cases takes those cases over from other specs of the same
+    name and leaves the rest alone. A new all-case spec replaces every spec of that name.
+    """
+    merged: List[MathChannelSpec] = []
+    insert_at: Optional[int] = None
+    for old in specs:
+        if old is replaces:
+            insert_at = len(merged)
+            continue
+        if old.channel_name == spec.channel_name:
+            if spec.run_ids is None:
+                if replaces is None or old.run_ids is None:
+                    if insert_at is None:
+                        insert_at = len(merged)
+                    continue
+            elif old.run_ids is not None:
+                remaining = [r for r in old.run_ids if r not in spec.run_ids]
+                if not remaining:
+                    if insert_at is None:
+                        insert_at = len(merged)
+                    continue
+                old = replace(old, run_ids=remaining)
+        merged.append(old)
+    # Keep the original position so channels built on this one still evaluate after it
+    merged.insert(len(merged) if insert_at is None else insert_at, spec)
+    return merged
+
+
+def math_channels_for_run(
+    specs: Sequence[MathChannelSpec],
+    run_id: str,
+) -> List[MathChannelSpec]:
+    """Return the specs to evaluate on `run_id`, one per channel name, in order.
+
+    A spec that lists the case explicitly wins over an all-case spec of the same name.
+    """
+    chosen: Dict[str, Optional[MathChannelSpec]] = {}
+    for spec in specs:
+        current = chosen.setdefault(spec.channel_name, None)
+        if spec.run_ids is None:
+            if current is None:
+                chosen[spec.channel_name] = spec
+        elif run_id in spec.run_ids:
+            chosen[spec.channel_name] = spec
+    return [spec for spec in chosen.values() if spec is not None]
 
 
 def sanitize_identifier(channel_name: str) -> str:
@@ -941,17 +1015,29 @@ def evaluate_math_channel(run: TelemetryRun, spec: MathChannelSpec) -> ChannelSe
         raise ValueError("Expression must reference at least one channel variable")
 
     resolved: Dict[str, ChannelSeries] = {}
+    scalars: Dict[str, float] = {}
     for var_name in referenced:
+        if var_name in spec.case_values:
+            value = spec.case_values[var_name].get(run.run_id)
+            if value is None:
+                raise ValueError(f"No value for {var_name!r} in case {run.name!r}")
+            scalars[var_name] = float(value)
+            continue
         ch_key = spec.variables.get(var_name)
         if not ch_key:
             raise ValueError(f"Variable {var_name!r} is not bound to a channel")
+        if ch_key == spec.channel_name:
+            raise ValueError(f"Channel {ch_key!r} cannot reference itself")
         ch = run.get_channel(ch_key)
         if ch is None:
             raise KeyError(f"Channel {ch_key!r} not found in run {run.name!r}")
         resolved[var_name] = ch
 
+    if not resolved:
+        raise ValueError("Expression must reference at least one channel variable")
+
     ref_ch = next(iter(resolved.values()))
-    local_dict: Dict[str, Any] = {}
+    local_dict: Dict[str, Any] = dict(scalars)
     for var_name, ch in resolved.items():
         local_dict[var_name] = (
             ch.values_si if ch is ref_ch else _align_channel_to_reference(ref_ch, ch)
@@ -974,7 +1060,7 @@ def evaluate_math_channel(run: TelemetryRun, spec: MathChannelSpec) -> ChannelSe
     dim, disp_u = infer_math_dimension(spec, resolved)
     src_u = SI_BASE_UNITS.get(dim, "-")
 
-    ch_name = spec.name if spec.name.startswith("math/") else f"math/{spec.name}"
+    ch_name = spec.channel_name
     return ChannelSeries(
         name=ch_name,
         canonical_key=ch_name,
