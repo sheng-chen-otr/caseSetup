@@ -60,6 +60,8 @@ from ..core.models import ChannelSeries, RunTransform, TelemetryRun
 from ..core.thermo_math import (
     MathChannelSpec,
     evaluate_math_channel,
+    math_channels_for_run,
+    merge_math_channel,
     steady_iteration_bounds,
 )
 from ..core.units import UNIT_PRESETS, compatible_units, get_unit_def
@@ -751,8 +753,7 @@ class MainWindow(QMainWindow):
             self.workspace.baseline_run_id = run.run_id
 
         # Evaluate any workspace math channels on the newly added run
-        for spec in self.workspace.math_channels:
-            self._evaluate_math_on_run(run, spec)
+        self._evaluate_math_on_run(run)
 
         # Mixed-mode protection: keep Cyclic, Steady, and Transient on separate worksheets
         self._ensure_worksheet_for_mode(run, allow_tab_switch=allow_tab_switch)
@@ -788,12 +789,11 @@ class MainWindow(QMainWindow):
                     except ValueError:
                         pass
 
-        if transform is not None:
-            run.transform = RunTransform.from_dict(transform)
+        if existing_cfg.transform is not None:
+            run.transform = RunTransform.from_dict(existing_cfg.transform)
 
         self.runs[run.run_id] = run
-        for spec in self.workspace.math_channels:
-            self._evaluate_math_on_run(run, spec)
+        self._evaluate_math_on_run(run)
 
         self._rebuild_channel_tree()
         mode_runs, mode_cases = self._active_mode_data()
@@ -802,12 +802,36 @@ class MainWindow(QMainWindow):
         self._refresh_cursor_table()
         self.media_scrubber.set_runs_async(self.runs)
 
-    def _evaluate_math_on_run(self, run: TelemetryRun, spec: MathChannelSpec) -> None:
-        try:
-            ch = evaluate_math_channel(run, spec)
-            run.channels[ch.name] = ch
-        except (KeyError, ValueError):
-            pass
+    def _evaluate_math_on_run(
+        self,
+        run: TelemetryRun,
+        changed: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Rebuild the math channels of `run`; return `{channel: error}` for those that failed.
+
+        Units picked in the session are kept, except on the `changed` channel.
+        """
+        previous = {
+            name: run.channels.pop(name)
+            for name in [n for n, ch in run.channels.items() if ch.group == "math"]
+        }
+        cfg = next((c for c in self.workspace.cases if c.run_id == run.run_id), None)
+        errors: Dict[str, str] = {}
+        for spec in math_channels_for_run(self.workspace.math_channels, run.run_id):
+            name = spec.channel_name
+            try:
+                ch = evaluate_math_channel(run, spec)
+            except (KeyError, ValueError) as exc:
+                errors[name] = str(exc.args[0]) if exc.args else str(exc)
+                continue
+            old = previous.get(name)
+            if old is not None and name != changed:
+                if cfg is not None and name in cfg.source_unit_overrides:
+                    ch.override_source_unit(cfg.source_unit_overrides[name])
+                if old.dimension == ch.dimension:
+                    ch.set_display_unit(old.display_unit)
+            run.channels[name] = ch
+        return errors
 
     def _ensure_worksheet_for_mode(
         self,
@@ -1181,6 +1205,18 @@ class MainWindow(QMainWindow):
                     lambda _=False, k=ch_key, u=unit_sym: self.override_source_unit(k, u)
                 )
                 sub.addAction(act)
+
+        math_specs = [m for m in self.workspace.math_channels if m.channel_name == ch_key]
+        if math_specs:
+            menu.addSeparator()
+        for spec in math_specs:
+            scope = self._math_scope_label(spec)
+            act = QAction(f"Edit Math Channel ({scope})…", menu)
+            act.triggered.connect(lambda _=False, m=spec: self._edit_math_channel(m))
+            menu.addAction(act)
+            act = QAction(f"Delete Math Channel ({scope})", menu)
+            act.triggered.connect(lambda _=False, m=spec: self.remove_math_channel(m))
+            menu.addAction(act)
 
         menu.exec(self.channel_tree.mapToGlobal(pos))
 
@@ -1622,13 +1658,23 @@ class MainWindow(QMainWindow):
             self.pv_widget.set_cursor_x(self.plot_stack.cursor_a_x, ws.x_mode)
         self.setup_diff_widget.set_data(self.runs, self.workspace.cases)
 
-    def _refresh_plot_data(self) -> None:
+    def _refresh_plot_data(self, *, preserve_view: bool = False) -> None:
         mode_runs, mode_cases = self._active_mode_data()
-        self.plot_stack.set_data(mode_runs, mode_cases, self.workspace.baseline_run_id)
+        self.plot_stack.set_data(
+            mode_runs,
+            mode_cases,
+            self.workspace.baseline_run_id,
+            preserve_view=preserve_view,
+        )
         for win in self._detached_windows:
             if win.plot_stack is not None:
                 d_runs, d_cases = self._mode_data_for_ws(win.ws)
-                win.plot_stack.set_data(d_runs, d_cases, self.workspace.baseline_run_id)
+                win.plot_stack.set_data(
+                    d_runs,
+                    d_cases,
+                    self.workspace.baseline_run_id,
+                    preserve_view=preserve_view,
+                )
         self._sync_mode_ui()
         self._refresh_physics_and_diff()
         self._refresh_cursor_table()
@@ -1708,21 +1754,54 @@ class MainWindow(QMainWindow):
         self.workspace.overlay_visibility[event_type] = bool(visible)
         self.plot_stack.set_overlay_visibility(event_type, visible)
 
-    def add_math_channel(self, spec: MathChannelSpec) -> None:
-        """Register a `MathChannelSpec` and evaluate it across all compatible loaded runs."""
+    def add_math_channel(
+        self,
+        spec: MathChannelSpec,
+        replaces: Optional[MathChannelSpec] = None,
+    ) -> None:
+        """Register `spec` (in place of `replaces` when editing) and evaluate it on its cases."""
+        self.workspace.math_channels = merge_math_channel(
+            self.workspace.math_channels, spec, replaces
+        )
+        self._refresh_math_channels(spec.channel_name)
+
+    def remove_math_channel(self, spec: MathChannelSpec) -> None:
+        """Delete one math channel definition and update the loaded runs."""
         self.workspace.math_channels = [
-            m for m in self.workspace.math_channels if m.name != spec.name
+            m for m in self.workspace.math_channels if m is not spec
         ]
-        self.workspace.math_channels.append(spec)
+        self._refresh_math_channels(spec.channel_name)
+
+    def _refresh_math_channels(self, changed: str) -> None:
+        # unit overrides of the old definition do not carry over to the new one
+        for cfg in self.workspace.cases:
+            cfg.source_unit_overrides.pop(changed, None)
+            cfg.display_unit_overrides.pop(changed, None)
+        skipped: List[str] = []
         for run in self.runs.values():
-            self._evaluate_math_on_run(run, spec)
+            error = self._evaluate_math_on_run(run, changed).get(changed)
+            if error:
+                skipped.append(f"{run.name}: {error}")
         self._rebuild_channel_tree()
         self._refresh_plot_data()
+        if skipped:
+            self.statusBar().showMessage(f"{changed} skipped for " + "; ".join(skipped))
 
     def _open_math_channel_dialog(self) -> None:
         dlg = MathChannelDialog(self.runs, self)
         if dlg.exec():
             self.add_math_channel(dlg.build_spec())
+
+    def _edit_math_channel(self, spec: MathChannelSpec) -> None:
+        dlg = MathChannelDialog(self.runs, self, spec=spec)
+        if dlg.exec():
+            self.add_math_channel(dlg.build_spec(), replaces=spec)
+
+    def _math_scope_label(self, spec: MathChannelSpec) -> str:
+        if spec.run_ids is None:
+            return "all cases"
+        names = {c.run_id: c.name for c in self.workspace.cases}
+        return ", ".join(names.get(r, r) for r in spec.run_ids)
 
     def _refresh_cursor_table(self) -> None:
         rows = self.plot_stack.compute_all_cursor_stats()
