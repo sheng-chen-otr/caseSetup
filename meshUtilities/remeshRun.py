@@ -170,11 +170,70 @@ def crankAngle(procDir, timeName):
     return float(value) if value is not None else None
 
 
-def useDynamicMeshDict(seg):
+def _laplacianCycleParams(caseDir='.'):
+    #for displacementLaplacian remeshing (detected by system/pointDisplacement.seg01):
+    #return (freq, nCycles) from fullCaseSetupDict/internalSetup, else None (exact legacy crank path)
+    if not os.path.isfile(os.path.join(caseDir, 'system', 'pointDisplacement.seg01')):
+        return None
+    for name in ('fullCaseSetupDict', 'internalSetup'):
+        path = os.path.join(caseDir, name)
+        if not os.path.isfile(path):
+            continue
+        cfg = configparser.ConfigParser()
+        cfg.optionxform = str
+        with open(path) as f:
+            cfg.read_file(f)
+        if cfg.has_section('GLOBAL_CONTROL'):
+            freq = float(cfg.get('GLOBAL_CONTROL', 'FREQ', fallback='5').strip())
+            nCycles = float(cfg.get('GLOBAL_CONTROL', 'N_CYCLES', fallback='1').strip())
+            return freq, nCycles
+    return None
+
+
+def _shiftPointDisplacementTimes(srcPath, dstPath, dtShift):
+    with open(srcPath) as f:
+        text = f.read()
+    if abs(dtShift) > 1e-12:
+        #shift uniformValue table timestamps: (t (0 0 dz))
+        text = re.sub(
+            r'(\(\s*)([0-9eE.+-]+)(\s+\(0 0 )',
+            lambda m: '%s%.10g%s' % (m.group(1), float(m.group(2)) + dtShift, m.group(3)),
+            text,
+        )
+        #shift linearBarrelMotion codedFixedValue ts[] array
+        def _shiftTs(m):
+            vals = [float(x.strip()) + dtShift for x in m.group(2).split(',')]
+            return m.group(1) + ', '.join('%.10g' % (v) for v in vals) + m.group(3)
+        text = re.sub(r'(const scalar ts\[\]\s*=\s*\{)([^}]+)(\};)', _shiftTs, text)
+    with open(dstPath, 'w') as f:
+        f.write(text)
+
+
+def _setControlDictEndTime(controlDict, endTimeVal, writeIntervalVal=None):
+    with open(controlDict) as f:
+        text = f.read()
+    text = re.sub(
+        r'^(\s*endTime\s+)[^;]+;',
+        r'\g<1>%.10g;' % (endTimeVal),
+        text,
+        flags=re.MULTILINE,
+    )
+    if writeIntervalVal is not None:
+        text = re.sub(
+            r'^(\s*writeInterval\s+)[^;]+;',
+            r'\g<1>%.10g;' % (writeIntervalVal),
+            text,
+            flags=re.MULTILINE,
+        )
+    with open(controlDict, 'w') as f:
+        f.write(text)
+
+
+def useDynamicMeshDict(seg, dtShift=0.0):
     shutil.copyfile(os.path.join('constant', 'dynamicMeshDict.%s' % (seg)), os.path.join('constant', 'dynamicMeshDict'))
     segPd = os.path.join('system', 'pointDisplacement.%s' % (seg))
     if os.path.isfile(segPd):
-        shutil.copyfile(segPd, os.path.join('system', 'pointDisplacement'))
+        _shiftPointDisplacementTimes(segPd, os.path.join('system', 'pointDisplacement'), dtShift)
 
 
 def lastTimeStep(procDir, timeName, controlDict):
@@ -192,17 +251,32 @@ def nextStep():
         sys.exit('ERROR! no processor directories: the case is not decomposed')
     procDir = procDirs[0]
     controlDict = os.path.join('system', 'controlDict')
-    endTime = float(readEntry(controlDict, 'endTime'))
+    lapParams = _laplacianCycleParams('.')
+    if lapParams is not None:
+        freq, nCycles = lapParams
+        period = 1.0/freq
+        endTime = nCycles*period
+    else:
+        endTime = float(readEntry(controlDict, 'endTime'))
     setAsideIncomplete(procDirs)
     tValue, tName = timeDirs(procDir)[-1]
     #the solver writes its last step and stops within one step of endTime (crank solver, remeshing)
     lastStep = lastTimeStep(procDir, tName, controlDict)
     if tValue >= endTime - lastStep - 1e-12:
         return 'done'
-    theta = crankAngle(procDir, tName)
-    if theta is None:
-        #no crank state yet (start of the run): the start angle of the case mesh
-        theta = segments[0][1]
+    if lapParams is not None:
+        freq, nCycles = lapParams
+        period = 1.0/freq
+        startAngle = segments[0][1]
+        theta = (startAngle + tValue*360.0*freq) % 360.0
+        cycle = int((tValue + 1e-9)//period)
+        dtShift = cycle*period
+    else:
+        theta = crankAngle(procDir, tName)
+        if theta is None:
+            #no crank state yet (start of the run): the start angle of the case mesh
+            theta = segments[0][1]
+        dtShift = 0.0
     seg = segmentOf(theta, segments)
     mesh = meshSegment(procDir, tValue)
     if seg != mesh:
@@ -217,7 +291,19 @@ def nextStep():
         sys.exit('ERROR! the solver stopped at t = %s again without reaching the next mesh, see the solver log' % (tName))
     with open(stateFile, 'w') as f:
         f.write('solve %s %s\n' % (tName, seg))
-    useDynamicMeshDict(seg)
+    useDynamicMeshDict(seg, dtShift=dtShift)
+    if lapParams is not None:
+        freq, nCycles = lapParams
+        period = 1.0/freq
+        startAngle = segments[0][1]
+        segTuple = next(s for s in segments if s[0] == seg)
+        relEnd = (segTuple[2] - startAngle) % 360.0
+        if relEnd <= 1e-9:
+            relEnd = 360.0
+        tSegEnd = min(endTime, dtShift + relEnd/(360.0*freq))
+        #ensure OpenFOAM writes the exact segment handoff time even when the segment is shorter than writeInterval
+        wInt = max(1e-9, tSegEnd - tValue)
+        _setControlDictEndTime(controlDict, tSegEnd, writeIntervalVal=wInt)
     return 'solve %s %s' % (seg, tName)
 
 
@@ -411,6 +497,11 @@ def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
         if entry != 'uniform':
             shutil.move(os.path.join(src, entry), os.path.join(dst, entry))
     shutil.rmtree(src)
+    #drop stale cellDisplacement mapped from the old mesh (cellMotion BC lives in libfvMotionSolvers.so, not linked by remeshMassFix)
+    for stale in ('cellDisplacement', 'cellDisplacement.gz'):
+        stalePath = os.path.join(dst, stale)
+        if os.path.isfile(stalePath):
+            os.remove(stalePath)
     meshDir = os.path.join(dst, 'polyMesh')
     linkTree(os.path.join(segDir, procDir, 'constant', 'polyMesh'), meshDir)
     writePoints0(meshDir)
@@ -418,7 +509,13 @@ def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
         f.write('%s\n' % (seg))
     segPd = os.path.join('system', 'pointDisplacement.%s' % (seg))
     pdSrc = segPd if os.path.isfile(segPd) else os.path.join('system', 'pointDisplacement')
-    shutil.copyfile(pdSrc, os.path.join(dst, 'pointDisplacement'))
+    lapParams = _laplacianCycleParams('.')
+    if lapParams is not None and os.path.isfile(segPd):
+        period = 1.0/lapParams[0]
+        dtShift = int((value + 1e-9)//period)*period
+        _shiftPointDisplacementTimes(segPd, os.path.join(dst, 'pointDisplacement'), dtShift)
+    else:
+        shutil.copyfile(pdSrc, os.path.join(dst, 'pointDisplacement'))
     if initDt:
         setDeltaT(dst, initDt)
 

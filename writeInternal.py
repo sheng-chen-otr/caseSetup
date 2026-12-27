@@ -3972,8 +3972,8 @@ def writeNumericsInternal(templateLoc, fullCaseSetupDict, pressureBC=False):
         with open('system/fvSolution') as f:
             solText = f.read()
         if 'cellDisplacement' not in solText:
-            entry = '    "cellDisplacement.*" { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; maxIter 500; }\n}'
-            solText = re.sub(r'(solvers\s*\{[^}]*)\}', r'\1' + entry, solText, count=1)
+            entry = '    "cellDisplacement.*" { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; maxIter 500; }\n    cellDisplacementFinal { solver PCG; preconditioner DIC; tolerance 1e-8; relTol 0; maxIter 500; }\n'
+            solText = re.sub(r'(solvers\s*\{)', r'\1\n' + entry, solText, count=1)
             with open('system/fvSolution', 'w') as f:
                 f.write(solText)
     method, decomp = getDecomp(fullCaseSetupDict)
@@ -5529,13 +5529,16 @@ def writeLaplacianPointDisplacement(dest, motionInfo, segName, a0, a1, mAngle):
             '            vectorField disp(pts.size(), vector::zero);\n'
             '            forAll(pts, i)\n'
             '            {\n'
-            '                const scalar zRef = pts[i].z() - (*this)[i].z();\n'
+            '                const scalar zRef = (mag((*this)[i].z()) < 1e-12 && mag(dzs[0]) > 1e-6)\n'
+            '                    ? (%.10g + (pts[i].z() - %.10g)*(%.10g - %.10g)/max(1e-9, (%.10g + dzs[0]) - %.10g))\n'
+            '                    : (pts[i].z() - (*this)[i].z());\n'
             '                const scalar f = max(0.0, min(1.0, (zRef - %.10g)/max(1e-9, %.10g - %.10g)));\n'
             '                disp[i] = vector(0, 0, dzP*f);\n'
             '            }\n'
             '            operator==(disp);\n'
-            '        #}};\n    }'
-            % (patch, codeName, tsStr, dzsStr, nCode - 1, nCode - 1, nCode - 1, zMin, zTopMesh, zMin)
+            '        #};\n    }'
+            % (patch, codeName, tsStr, dzsStr, nCode - 1, nCode - 1, nCode - 1,
+               zMin, zMin, zTopMesh, zMin, zTopMesh, zMin, zMin, zTopMesh, zMin)
         )
 
     lines.append('    ".*" { type fixedValue; value uniform (0 0 0); }')
