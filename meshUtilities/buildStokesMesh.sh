@@ -136,6 +136,11 @@ for p in glob.glob(os.path.join(ml, "**/*"), recursive=True):
         s = re.sub(r"\bsmall\b", "SMALL", s)
     if p.endswith("cartesianMeshGenerator.C"):
         s = re.sub(r"(?<![A-Za-z0-9_])small(?![A-Za-z0-9_])", "SMALL", s)
+    if p.endswith("polyMeshGenModifierZipUpCells.C"):
+        s = s.replace(
+            "edgesToInsert[nEdgesToInsert] = pointChain;",
+            "{ labelList tmpChain(pointChain.size()); label tmpI = 0; for (const label v : pointChain) tmpChain[tmpI++] = v; edgesToInsert[nEdgesToInsert] = tmpChain; }",
+        )
     if s != orig:
         with open(p, "w") as f:
             f.write(s)
