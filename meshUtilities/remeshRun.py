@@ -522,7 +522,11 @@ def graftProcessor(seg, segDir, procDir, timeName, value, initDt):
 
 def readMesherSettings(caseDir='.'):
     #mesher settings from fullCaseSetupDict (falling back to internalSetup) [MESH]
-    settings = {'mesher': 'snappy', 'featureAngle': '30', 'parallel': True, 'threads': '16'}
+    settings = {
+        'mesher': 'snappy', 'featureAngle': '30', 'parallel': True, 'threads': '16',
+        'stokesmeshBin': 'auto', 'surfaceCleanMerge': '0', 'stokesmeshImprove': True,
+        'stokesmeshNonOrtho': '65', 'stokesmeshSkewness': '3.5', 'volumeCheckTol': '0.02',
+    }
     for name in ('fullCaseSetupDict', 'internalSetup'):
         path = os.path.join(caseDir, name)
         if not os.path.isfile(path):
@@ -538,8 +542,71 @@ def readMesherSettings(caseDir='.'):
         parVal = config.get('MESH', 'CFMESH_PARALLEL', fallback='on').strip().lower()
         settings['parallel'] = parVal in ('on', 'yes', 'true', '1')
         settings['threads'] = config.get('MESH', 'CFMESH_THREADS', fallback='16').strip()
+        settings['stokesmeshBin'] = config.get('MESH', 'STOKESMESH_BIN', fallback='auto').strip() or 'auto'
+        settings['surfaceCleanMerge'] = config.get('MESH', 'SURFACE_CLEAN_MERGE', fallback='0').strip()
+        impVal = config.get('MESH', 'STOKESMESH_IMPROVE', fallback='on').strip().lower()
+        settings['stokesmeshImprove'] = impVal in ('on', 'yes', 'true', '1')
+        settings['stokesmeshNonOrtho'] = config.get('MESH', 'STOKESMESH_NON_ORTHO', fallback='65').strip()
+        settings['stokesmeshSkewness'] = config.get('MESH', 'STOKESMESH_SKEWNESS', fallback='3.5').strip()
+        settings['volumeCheckTol'] = config.get('MESH', 'VOLUME_CHECK_TOL', fallback='0.02').strip()
         break
     return settings
+
+
+def resolveStokesMeshBin(binSetting='auto', execDir=None):
+    #resolve StokesMesh binary directory or return None when binaries are expected on PATH
+    if binSetting and binSetting.strip().lower() != 'auto':
+        return binSetting.strip()
+    candidates = []
+    if os.environ.get('STOKESMESH_BIN'):
+        candidates.append(os.environ['STOKESMESH_BIN'])
+    if execDir:
+        candidates.append(os.path.join(execDir, 'thirdParty', 'stokesmesh', 'bin'))
+    if os.environ.get('FOAM_USER_APPBIN'):
+        candidates.append(os.environ['FOAM_USER_APPBIN'])
+    for cand in candidates:
+        if os.path.isfile(os.path.join(cand, 'cartesianMesh')) and os.path.isfile(os.path.join(cand, 'stokesmesh')):
+            return cand
+    return None
+
+
+def _stokesTool(name, binDir):
+    return os.path.join(binDir, name) if binDir else name
+
+
+def _parseCheckMeshVolume(text):
+    m = re.search(r'Total volume\s*=\s*([0-9eE+\-\.]+)', text or '')
+    return float(m.group(1)) if m else None
+
+
+def _runVolumeCheck(segDir, stokesExe, tol):
+    #compare checkMesh Total volume against stokesmesh surface-check combined.stl volume
+    import json
+    checkLog = os.path.join(segDir, 'log.checkMesh')
+    stlPath = os.path.join(segDir, 'constant', 'triSurface', 'combined.stl')
+    if not (os.path.isfile(checkLog) and os.path.isfile(stlPath)):
+        return None
+    with open(checkLog) as f:
+        meshVol = _parseCheckMeshVolume(f.read())
+    if meshVol is None or meshVol <= 0.0:
+        return None
+    res = subprocess.run([stokesExe, 'surface-check', stlPath], cwd=segDir,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if res.returncode != 0:
+        return None
+    try:
+        surfVol = float(json.loads(res.stdout).get('volume', 0.0))
+    except (ValueError, TypeError):
+        return None
+    if surfVol <= 0.0:
+        return None
+    relErr = abs(meshVol - surfVol) / surfVol
+    msg = 'volume check: mesh=%.9g stl=%.9g relErr=%.4f tol=%.4f\n' % (meshVol, surfVol, relErr, tol)
+    with open(os.path.join(segDir, 'log.volumeCheck'), 'w') as f:
+        f.write(msg)
+    if relErr > tol:
+        sys.exit('ERROR! Volume sanity check failed in %s: %s' % (segDir, msg.strip()))
+    return relErr
 
 
 def stripEmptyPatches(caseDir='.'):
@@ -670,15 +737,31 @@ def stripEmptyPatches(caseDir='.'):
 
 def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4', threads=16,
                    motionZones=(), execDir=None, hasTopoSet=True, decompose=True, improveQuality=True,
-                   hasEdgeExtract=False):
-    #ordered cfMesh meshing pipeline: no decomposePar before cartesianMesh, OMP_NUM_THREADS=1 in MPI
-    steps = [{
+                   hasEdgeExtract=False, mesher='cfmesh', stokesmeshBin=None, surfaceCleanMerge=0,
+                   stokesmeshImprove=True, stokesmeshNonOrtho=65, stokesmeshSkewness=3.5,
+                   volumeCheckTol=0.02):
+    #ordered cfMesh/StokesMesh meshing pipeline: no decomposePar before cartesianMesh, OMP_NUM_THREADS=1 in MPI
+    isStokes = (mesher == 'stokesmesh')
+    binDir = stokesmeshBin if isStokes else None
+    sfeExe = _stokesTool('surfaceFeatureEdges', binDir) if isStokes else 'surfaceFeatureEdges'
+    cmExe = _stokesTool('cartesianMesh', binDir) if isStokes else 'cartesianMesh'
+    stokesExe = _stokesTool('stokesmesh', binDir) if isStokes else None
+    steps = []
+    if isStokes and float(surfaceCleanMerge or 0) > 0.0:
+        steps.append({
+            'name': 'surfaceClean',
+            'cmd': [stokesExe, 'surface-clean', 'constant/triSurface/combined.stl',
+                    '-o', 'constant/triSurface/combined.stl', '--merge', str(surfaceCleanMerge)],
+            'env': {},
+            'log': 'log.surfaceClean',
+        })
+    steps.append({
         'name': 'surfaceFeatureEdges',
-        'cmd': ['surfaceFeatureEdges', '-angle', str(featureAngle),
+        'cmd': [sfeExe, '-angle', str(featureAngle),
                 'constant/triSurface/combined.stl', 'constant/triSurface/combined.fms'],
         'env': {},
         'log': 'log.surfaceFeatureEdges',
-    }]
+    })
     if hasEdgeExtract:
         steps.append({
             'name': 'surfaceFeatureExtract',
@@ -686,11 +769,11 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
             'env': {},
             'log': 'log.surfaceFeatureExtract',
         })
-    if parallel:
+    if parallel and not isStokes:
         runner = shlex.split(mpiRun or 'mpirun -np 4')
         steps.append({
             'name': 'cartesianMesh',
-            'cmd': runner + ['cartesianMesh', '-parallel'],
+            'cmd': runner + [cmExe, '-parallel'],
             'env': {'OMP_NUM_THREADS': '1'},
             'log': 'log.cartesianMesh',
         })
@@ -710,11 +793,20 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
     else:
         steps.append({
             'name': 'cartesianMesh',
-            'cmd': ['cartesianMesh'],
+            'cmd': [cmExe],
             'env': {'OMP_NUM_THREADS': str(threads)},
             'log': 'log.cartesianMesh',
         })
-    if improveQuality:
+    if isStokes:
+        if stokesmeshImprove:
+            steps.append({
+                'name': 'stokesmeshImprove',
+                'cmd': [stokesExe, 'improve', '.', '--non-orthogonality', str(stokesmeshNonOrtho),
+                        '--skewness', str(stokesmeshSkewness)],
+                'env': {},
+                'log': 'log.stokesmeshImprove',
+            })
+    elif improveQuality:
         steps.append({
             'name': 'improveMeshQuality',
             'cmd': ['improveMeshQuality', '-nLoops', '10', '-nIterations', '30',
@@ -730,6 +822,14 @@ def cfMeshCommands(segDir, featureAngle=30, parallel=True, mpiRun='mpirun -np 4'
         'stripEmptyPatches': True,
     })
     steps.append({'name': 'checkMesh', 'cmd': ['checkMesh'], 'env': {}, 'log': 'log.checkMesh'})
+    if isStokes and float(volumeCheckTol or 0) > 0.0:
+        steps.append({
+            'name': 'volumeCheck',
+            'cmd': [],
+            'env': {},
+            'log': 'log.volumeCheck',
+            'volumeCheck': {'stokesExe': stokesExe, 'tol': float(volumeCheckTol)},
+        })
     if hasTopoSet:
         steps.append({'name': 'topoSet', 'cmd': ['topoSet'], 'env': {}, 'log': 'log.topoSet'})
     if motionZones:
@@ -779,14 +879,20 @@ def syncSegmentSystem(caseDir, segDir):
 
 
 def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, parallel=None,
-                       threads=None, motionZones=None, execDir=None, decompose=True, dryRun=False):
-    #build a cfMesh segment in caseDir or meshes/<seg>
+                       threads=None, motionZones=None, execDir=None, decompose=True, dryRun=False,
+                       mesher=None):
+    #build a cfMesh or StokesMesh segment in caseDir or meshes/<seg>
     segDir = caseDir if seg == '.' else os.path.join(caseDir, 'meshes', seg)
     settings = readMesherSettings(caseDir)
+    activeMesher = (mesher or settings['mesher'] or 'cfmesh').strip().lower()
+    if activeMesher not in ('cfmesh', 'stokesmesh'):
+        activeMesher = 'cfmesh'
     if featureAngle is None:
         featureAngle = settings['featureAngle']
     if parallel is None:
         parallel = settings['parallel']
+    if activeMesher == 'stokesmesh':
+        parallel = False
     if threads is None:
         threads = settings['threads']
     if mpiRun is None:
@@ -809,9 +915,17 @@ def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, paralle
                 os.makedirs(os.path.join(segDir, 'processor%d' % (idx,)), exist_ok=True)
     hasTopoSet = os.path.isfile(os.path.join(segDir, 'system', 'topoSetDict'))
     hasEdgeExtract = os.path.isfile(os.path.join(segDir, 'system', 'surfaceFeatureExtractDict'))
+    baseDir = execDir if execDir is not None else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stokesBin = resolveStokesMeshBin(settings.get('stokesmeshBin', 'auto'), execDir=baseDir) if activeMesher == 'stokesmesh' else None
     plan = cfMeshCommands(segDir, featureAngle=featureAngle, parallel=parallel, mpiRun=mpiRun,
                           threads=threads, motionZones=motionZones, execDir=execDir,
-                          hasTopoSet=hasTopoSet, decompose=decompose, hasEdgeExtract=hasEdgeExtract)
+                          hasTopoSet=hasTopoSet, decompose=decompose, hasEdgeExtract=hasEdgeExtract,
+                          mesher=activeMesher, stokesmeshBin=stokesBin,
+                          surfaceCleanMerge=settings.get('surfaceCleanMerge', '0'),
+                          stokesmeshImprove=settings.get('stokesmeshImprove', True),
+                          stokesmeshNonOrtho=settings.get('stokesmeshNonOrtho', '65'),
+                          stokesmeshSkewness=settings.get('stokesmeshSkewness', '3.5'),
+                          volumeCheckTol=settings.get('volumeCheckTol', '0.02'))
     if dryRun:
         return plan
     for step in plan:
@@ -828,6 +942,10 @@ def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, paralle
                         f.write('stripped %d empty patch(es): %s\n' % (len(removed), ', '.join(removed)))
                     else:
                         f.write('no empty patches found\n')
+            continue
+        if step.get('volumeCheck'):
+            vc = step['volumeCheck']
+            _runVolumeCheck(segDir, vc['stokesExe'], vc['tol'])
             continue
         runEnv = os.environ.copy()
         runEnv.update(step.get('env', {}))
@@ -846,14 +964,15 @@ def buildCfMeshSegment(seg, caseDir='.', mpiRun=None, featureAngle=None, paralle
 
 
 def ensureSegmentMesh(seg, caseDir='.', mpiRun=None, motionZones=None, execDir=None, dryRun=False):
-    #build meshes/<seg> on demand when processor0/constant/polyMesh is missing and MESHER = cfmesh
+    #build meshes/<seg> on demand when processor0/constant/polyMesh is missing and MESHER is cfmesh or stokesmesh
     polyMesh = os.path.join(caseDir, 'meshes', seg, 'processor0', 'constant', 'polyMesh')
     if os.path.isdir(polyMesh):
         return None
-    if readMesherSettings(caseDir)['mesher'] != 'cfmesh':
+    mesher = readMesherSettings(caseDir)['mesher']
+    if mesher not in ('cfmesh', 'stokesmesh'):
         return None
     return buildCfMeshSegment(seg, caseDir=caseDir, mpiRun=mpiRun, motionZones=motionZones,
-                              execDir=execDir, dryRun=dryRun)
+                              execDir=execDir, dryRun=dryRun, mesher=mesher)
 
 
 def main(argv):
@@ -878,6 +997,7 @@ def main(argv):
         parser.add_argument('--angle', dest='featureAngle', default=None)
         parser.add_argument('--parallel', choices=['on', 'off'], default=None)
         parser.add_argument('--threads', default=None)
+        parser.add_argument('--mesher', choices=['cfmesh', 'stokesmesh'], default=None)
         parser.add_argument('--zones', nargs='*', default=None)
         parser.add_argument('--no-decompose', action='store_true')
         parser.add_argument('--dry-run', action='store_true')
@@ -885,7 +1005,7 @@ def main(argv):
         parFlag = None if args.parallel is None else (args.parallel == 'on')
         buildCfMeshSegment(args.seg, mpiRun=args.mpiRun, featureAngle=args.featureAngle,
                            parallel=parFlag, threads=args.threads, motionZones=args.zones,
-                           decompose=not args.no_decompose, dryRun=args.dry_run)
+                           decompose=not args.no_decompose, dryRun=args.dry_run, mesher=args.mesher)
     else:
         sys.exit('usage: remeshRun.py next | prepare <seg> <time> | graft <seg> <time> [restart deltaT] | prune | '
                  'predeform-prep [dir] | predeform-apply [dir] | strip-empty-patches [dir] | '

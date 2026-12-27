@@ -248,11 +248,11 @@ def checkGeomPrefixes(geomDict):
 
 
 def getMesher(fullCaseSetupDict):
-    #validate [MESH] options and return active mesher ('snappy' or 'cfmesh')
+    #validate [MESH] options and return active mesher ('snappy', 'cfmesh' or 'stokesmesh')
     meshCfg = fullCaseSetupDict.get('MESH', {})
     mesher = meshCfg.get('MESHER', ['snappy'])[0].strip().lower()
-    if mesher not in ('snappy', 'cfmesh'):
-        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy or cfmesh)' % (mesher,))
+    if mesher not in ('snappy', 'cfmesh', 'stokesmesh'):
+        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy, cfmesh or stokesmesh)' % (mesher,))
     try:
         featureAngle = float(meshCfg.get('FEATURE_ANGLE', ['30'])[0])
     except (ValueError, TypeError):
@@ -359,7 +359,7 @@ def main(argv=None):
     writeInternal.writePidPorousGeometry(activePidPorous, realGeomDict, mshDir)
     writeInternal.writeSampleGeometry(samples, mshDir)
     edgeScales = ({setupCore.stripExt(g): float(geomDict[g]['scale']) for g in geomDict}
-                  if mesher == 'cfmesh' else None)
+                  if mesher in ('cfmesh', 'stokesmesh') else None)
     if motionInfo:
         motionInfo['edgeRefs'] = edgeRefs
         motionInfo['edgeScales'] = edgeScales
@@ -367,7 +367,7 @@ def main(argv=None):
         writeInternal.writeRemeshMeshes(motionInfo, mshDir)
     else:
         writeInternal.writeEdgeGeometry(edgeRefs, scales=edgeScales)
-    if mesher == 'cfmesh':
+    if mesher in ('cfmesh', 'stokesmesh'):
         writeInternal.prepCfMeshSurface(geomDict, fullCaseSetupDict, motionInfo, mshDir)
         writeInternal.writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo, meshGroups)
     else:

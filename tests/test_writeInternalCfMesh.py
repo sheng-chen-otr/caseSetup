@@ -77,11 +77,17 @@ def test_get_mesher_config_validation():
     cfg = writeInternal.getMesherConfig(_baseSetup(mesher='CFMESH', parallel='yes', threads='12',
                                                    featureAngle='45', allowDisc='0'))
     assert cfg == {'mesher': 'cfmesh', 'featureAngle': 45.0, 'allowDiscontinuity': 0,
-                   'parallel': True, 'threads': 12}
+                   'parallel': True, 'threads': 12, 'stokesmeshBin': 'auto',
+                   'surfaceCleanMerge': 0.0, 'stokesmeshImprove': True,
+                   'stokesmeshNonOrtho': 65.0, 'stokesmeshSkewness': 3.5,
+                   'volumeCheckTol': 0.02}
 
     defaultCfg = writeInternal.getMesherConfig({})
     assert defaultCfg == {'mesher': 'snappy', 'featureAngle': 30.0, 'allowDiscontinuity': 1,
-                          'parallel': True, 'threads': 16}
+                          'parallel': True, 'threads': 16, 'stokesmeshBin': 'auto',
+                          'surfaceCleanMerge': 0.0, 'stokesmeshImprove': True,
+                          'stokesmeshNonOrtho': 65.0, 'stokesmeshSkewness': 3.5,
+                          'volumeCheckTol': 0.02}
 
     for bad in (
         {'MESH': {'MESHER': ['tetgen']}},

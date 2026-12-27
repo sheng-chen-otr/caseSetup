@@ -1046,8 +1046,8 @@ def getMesherConfig(fullCaseSetupDict):
     #reads [MESH] settings with defaults and validates them
     meshCfg = fullCaseSetupDict.get('MESH', {})
     mesher = meshCfg.get('MESHER', ['snappy'])[0].strip().lower()
-    if mesher not in ('snappy', 'cfmesh'):
-        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy or cfmesh)' % (mesher,))
+    if mesher not in ('snappy', 'cfmesh', 'stokesmesh'):
+        sys.exit('ERROR! Invalid [MESH] MESHER %r (expected snappy, cfmesh or stokesmesh)' % (mesher,))
     angleRaw = meshCfg.get('FEATURE_ANGLE', ['30'])[0]
     try:
         featureAngle = float(angleRaw)
@@ -1073,8 +1073,44 @@ def getMesherConfig(fullCaseSetupDict):
         sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %r (expected integer >= 1)' % (threadsRaw,))
     if threads < 1:
         sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %s (expected >= 1)' % (threads,))
+    stokesBin = meshCfg.get('STOKESMESH_BIN', ['auto'])[0].strip() or 'auto'
+    cleanRaw = meshCfg.get('SURFACE_CLEAN_MERGE', ['0'])[0]
+    try:
+        surfaceCleanMerge = float(cleanRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] SURFACE_CLEAN_MERGE %r (expected >= 0)' % (cleanRaw,))
+    if surfaceCleanMerge < 0.0:
+        sys.exit('ERROR! Invalid [MESH] SURFACE_CLEAN_MERGE %s (expected >= 0)' % (surfaceCleanMerge,))
+    impRaw = meshCfg.get('STOKESMESH_IMPROVE', ['on'])[0].strip().lower()
+    if impRaw not in ('on', 'off', 'true', 'false', 'yes', 'no'):
+        sys.exit('ERROR! Invalid [MESH] STOKESMESH_IMPROVE %r (expected on/off/true/false/yes/no)' % (impRaw,))
+    stokesImprove = impRaw in ('on', 'true', 'yes')
+    noRaw = meshCfg.get('STOKESMESH_NON_ORTHO', ['65'])[0]
+    try:
+        stokesNonOrtho = float(noRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] STOKESMESH_NON_ORTHO %r (expected 0 < value < 90)' % (noRaw,))
+    if not (0.0 < stokesNonOrtho < 90.0):
+        sys.exit('ERROR! Invalid [MESH] STOKESMESH_NON_ORTHO %s (expected 0 < value < 90)' % (stokesNonOrtho,))
+    skRaw = meshCfg.get('STOKESMESH_SKEWNESS', ['3.5'])[0]
+    try:
+        stokesSkewness = float(skRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] STOKESMESH_SKEWNESS %r (expected > 0)' % (skRaw,))
+    if stokesSkewness <= 0.0:
+        sys.exit('ERROR! Invalid [MESH] STOKESMESH_SKEWNESS %s (expected > 0)' % (stokesSkewness,))
+    volRaw = meshCfg.get('VOLUME_CHECK_TOL', ['0.02'])[0]
+    try:
+        volumeCheckTol = float(volRaw)
+    except (ValueError, TypeError):
+        sys.exit('ERROR! Invalid [MESH] VOLUME_CHECK_TOL %r (expected >= 0)' % (volRaw,))
+    if volumeCheckTol < 0.0:
+        sys.exit('ERROR! Invalid [MESH] VOLUME_CHECK_TOL %s (expected >= 0)' % (volumeCheckTol,))
     return {'mesher': mesher, 'featureAngle': featureAngle, 'allowDiscontinuity': allowDiscontinuity,
-            'parallel': parallel, 'threads': threads}
+            'parallel': parallel, 'threads': threads, 'stokesmeshBin': stokesBin,
+            'surfaceCleanMerge': surfaceCleanMerge, 'stokesmeshImprove': stokesImprove,
+            'stokesmeshNonOrtho': stokesNonOrtho, 'stokesmeshSkewness': stokesSkewness,
+            'volumeCheckTol': volumeCheckTol}
 
 
 def mergeSurfacesToStl(geomDict, triDir, outPath):
@@ -5341,7 +5377,7 @@ def _topoSetActions(motionInfo, samples, geomDict, mesher, chambers, angle, porN
                            'surfaceType triSurfaceMesh; surfaceName "%s"; }' % (s['name'], s['surfaceFile']))
             actions.append('    { name %s; type cellZoneSet; action new; source setToCellZone; set %sSet; }'
                            % (s['name'], s['name']))
-    if mesher == 'cfmesh' and geomDict:
+    if mesher in ('cfmesh', 'stokesmesh') and geomDict:
         for geom in geomDict:
             geomName = stripExt(geom)
             scale = float(geomDict[geom]['scale'])
@@ -5754,7 +5790,7 @@ def writeCrankDict(templateLoc, motionInfo, crank, angle, dest, tableDir, stopAn
 def writeMeshSignature(mesher='snappy'):
     #system/meshSignature: md5 of everything the mesh is made from (meshing dicts, topoSetDict motion zones, the
     #geometry as meshed); the run scripts keep an existing mesh only while it matches the copy in .meshDone
-    if mesher == 'cfmesh':
+    if mesher in ('cfmesh', 'stokesmesh'):
         files = [os.path.join('system', name) for name in ['meshDict', 'surfaceFeatureExtractDict',
                                                            'topoSetDict', 'remeshSegments']]
         files += sorted(glob.glob(os.path.join('meshes', 'seg*', 'system', 'meshDict')))
@@ -5801,7 +5837,28 @@ def clusterSettings(fullCaseSetupDict):
 
 
 def _cfmeshSingleNodeSteps(cfg, skipSteps):
-    #single-node OpenMP cfMesh meshing + quality + topoSet + decomposePar (no MPI preDeform)
+    #single-node OpenMP cfMesh/StokesMesh meshing + quality + topoSet + decomposePar (no MPI preDeform)
+    if cfg['mesher'] == 'stokesmesh':
+        steps = [
+            "echo 'running stokesmesh (single-node)...'; "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh . --run \"$RUN\" --angle %.9g "
+            "--parallel off --threads %d --mesher stokesmesh --zones <MOTION_ZONES>; "
+            "if [ $? != 0 ]; then echo 'stokesmesh failed, see log.*'; exit 1; fi;"
+            % (cfg['featureAngle'], cfg['threads']),
+        ]
+        if 'remeshMesh' not in skipSteps:
+            steps.append(
+                "echo 'making the remeshing meshes (system/remeshSegments)...'; mkdir -p meshes/seg01; "
+                "rm -rf meshes/seg01/system meshes/seg01/processor*; cp -r system meshes/seg01/system; "
+                "for d in processor*; do mkdir -p meshes/seg01/$d; cp -r $d/constant meshes/seg01/$d/; done;\n"
+                "for s in $(awk '!/^#/ && $1 != \"seg01\" {print $1}' system/remeshSegments); do "
+                "echo \"  meshing $s (stokesmesh)...\"; "
+                "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh $s --run \"$RUN\" --angle %.9g "
+                "--parallel off --threads %d --mesher stokesmesh --zones <MOTION_ZONES>; "
+                "if [ $? != 0 ]; then echo \"meshing $s failed, see meshes/$s/log.*\"; exit 1; fi; "
+                "done;" % (cfg['featureAngle'], cfg['threads']))
+        steps.append("cp system/meshSignature .meshBuilt;")
+        return steps
     steps = [
         "echo 'running surfaceFeatureEdges...'; surfaceFeatureEdges -angle %.9g constant/triSurface/combined.stl "
         "constant/triSurface/combined.fms > log.surfaceFeatureEdges 2>&1; "
@@ -5883,7 +5940,39 @@ def _cfmeshPreDeformOnlySteps(skipSteps, runDict):
 
 
 def _cfmeshRunSteps(cfg, skipSteps, runDict):
-    #cfMesh meshing block replacing blockMesh..remeshMesh in runScript
+    #cfMesh/StokesMesh meshing block replacing blockMesh..remeshMesh in runScript
+    if cfg['mesher'] == 'stokesmesh':
+        steps = [
+            "echo 'running stokesmesh (threaded)...'; "
+            "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh . --run \"$RUN\" --angle %.9g "
+            "--parallel off --threads %d --mesher stokesmesh --zones <MOTION_ZONES>; "
+            "if [ $? != 0 ]; then echo 'stokesmesh failed, see log.*'; exit 1; fi;"
+            % (cfg['featureAngle'], cfg['threads']),
+        ]
+        if 'preDeform' not in skipSteps:
+            steps.append(runDict['preDeform'])
+        if 'remeshMesh' not in skipSteps:
+            steps.append(
+                "echo 'making the remeshing meshes (system/remeshSegments)...'; mkdir -p meshes/seg01; "
+                "rm -rf meshes/seg01/system meshes/seg01/processor*; cp -r system meshes/seg01/system; "
+                "for d in processor*; do mkdir -p meshes/seg01/$d; cp -r $d/constant meshes/seg01/$d/; done;\n"
+                "for s in $(awk '!/^#/ && $1 != \"seg01\" {print $1}' system/remeshSegments); do "
+                "echo \"  meshing $s (stokesmesh)...\"; "
+                "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' build-cfmesh $s --run \"$RUN\" --angle %.9g "
+                "--parallel off --threads %d --mesher stokesmesh --zones <MOTION_ZONES>; "
+                "if [ $? != 0 ]; then echo \"meshing $s failed, see meshes/$s/log.*\"; exit 1; fi; "
+                "if [ -f system/controlDictPreDeform ]; then "
+                "(cd meshes/$s && python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-prep . && "
+                "cp ../../system/controlDictPreDeform system/controlDict && "
+                "cp ../../constant/dynamicMeshDict.$s constant/dynamicMeshDict && "
+                "ln -sfn ../../../constant/tables constant/tables && "
+                "$RUN moveDynamicMesh -parallel > log.preDeform 2>&1 && "
+                "cp ../../system/controlDict system/controlDict && "
+                "rm -rf constant/dynamicMeshDict constant/tables && "
+                "python3 '<EXEC_DIR>/meshUtilities/remeshRun.py' predeform-apply .); "
+                "if [ $? != 0 ]; then echo \"pre-deforming $s failed, see meshes/$s/log.preDeform\"; exit 1; fi; fi; "
+                "done;" % (cfg['featureAngle'], cfg['threads']))
+        return steps
     steps = [
         "echo 'running surfaceFeatureEdges...'; surfaceFeatureEdges -angle %.9g constant/triSurface/combined.stl "
         "constant/triSurface/combined.fms > log.surfaceFeatureEdges 2>&1; "
@@ -6197,10 +6286,11 @@ def makeScriptsInternal(templateLoc, fullCaseSetupDict, execDir, motionZones=Non
                       'topoSet', 'reorderFaceZones', 'preDeform', 'checkMesh', 'remeshMesh'}
     steadyInit = getSteadyInit(fullCaseSetupDict)
     steadyInitStep = _steadyInitRunStep(steadyInit) if steadyInit else None
-    splitMesh = bool(postPartition and cfg['mesher'] == 'cfmesh' and not cfg['parallel']
+    splitMesh = bool(postPartition and cfg['mesher'] in ('cfmesh', 'stokesmesh')
+                     and (not cfg['parallel'] or cfg['mesher'] == 'stokesmesh')
                      and int(compute['NODES'][0]) > 1)
     for section, scriptName in scripts:
-        if section == 'run' and cfg['mesher'] == 'cfmesh':
+        if section == 'run' and cfg['mesher'] in ('cfmesh', 'stokesmesh'):
             lines = []
             inserted = False
             for key in clusterDict[section]:
@@ -6380,8 +6470,9 @@ def addSetupInfo(fullCaseSetupDict, wallGroups, motionInfo=None, samples=None, p
                                         'FLOW': [getFlow(fullCaseSetupDict)],
                                         'STEADY': ['yes' if isSteady(fullCaseSetupDict) else 'no'],
                                         'RHO_REF': ['%.6g' % (getGasDensity(fullCaseSetupDict))]}
-    if getMesherConfig(fullCaseSetupDict)['mesher'] == 'cfmesh':
-        fullCaseSetupDict['SETUP_INFO']['MESHER'] = ['cfmesh']
+    activeMesher = getMesherConfig(fullCaseSetupDict)['mesher']
+    if activeMesher in ('cfmesh', 'stokesmesh'):
+        fullCaseSetupDict['SETUP_INFO']['MESHER'] = [activeMesher]
     #transient without cycles (END_TIME): post averages over the end of the run instead of whole cycles
     if not isSteady(fullCaseSetupDict) and getEndTime(fullCaseSetupDict) is not None:
         fullCaseSetupDict['SETUP_INFO']['CYCLIC'] = ['no']
