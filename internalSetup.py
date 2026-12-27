@@ -247,6 +247,39 @@ def checkGeomPrefixes(geomDict):
                      % (geom, prefix, '/'.join(supportedPrefixes)))
 
 
+MESH_KEYS_BY_MESHER = {
+    'snappy': ('MESHER',),
+    'cfmesh': ('MESHER', 'FEATURE_ANGLE', 'ALLOW_DISCONTINUITY', 'CFMESH_PARALLEL', 'CFMESH_THREADS'),
+    'stokesmesh': (
+        'MESHER', 'FEATURE_ANGLE', 'ALLOW_DISCONTINUITY', 'CFMESH_THREADS',
+        'SURFACE_CLEAN_MERGE', 'STOKESMESH_IMPROVE', 'STOKESMESH_NON_ORTHO',
+        'STOKESMESH_SKEWNESS', 'VOLUME_CHECK_TOL',
+    ),
+}
+
+
+def peekMesher(caseDir, configName):
+    #read [MESH] MESHER before loading defaults so unused mesher keys are never injected into internalSetup
+    path = os.path.join(caseDir, configName)
+    if not os.path.isfile(path):
+        return 'snappy'
+    cfg = configparser.ConfigParser()
+    cfg.optionxform = str
+    cfg.read(path)
+    if not cfg.has_section('MESH'):
+        return 'snappy'
+    return cfg.get('MESH', 'MESHER', fallback='snappy').strip().lower()
+
+
+def filterMeshSectionForWrite(writeCaseSetupDict):
+    #keep only [MESH] keys used by the active mesher in the written internalSetup file
+    if 'MESH' not in writeCaseSetupDict:
+        return
+    mesher = writeCaseSetupDict['MESH'].get('MESHER', ['snappy'])[0].strip().lower()
+    allowed = MESH_KEYS_BY_MESHER.get(mesher, ('MESHER',))
+    writeCaseSetupDict['MESH'] = {k: v for k, v in writeCaseSetupDict['MESH'].items() if k in allowed}
+
+
 def getMesher(fullCaseSetupDict):
     #validate [MESH] options and return active mesher ('snappy', 'cfmesh' or 'stokesmesh')
     meshCfg = fullCaseSetupDict.get('MESH', {})
@@ -291,6 +324,12 @@ def main(argv=None):
         setupCore.writeNewCaseSetup(defaultDict, caseDir, configName)
         return
 
+    activeMesher = peekMesher(caseDir, configName)
+    if 'MESH' in defaultDict and activeMesher in MESH_KEYS_BY_MESHER:
+        allowed = MESH_KEYS_BY_MESHER[activeMesher]
+        defaultDict = dict(defaultDict)
+        defaultDict['MESH'] = {k: v for k, v in defaultDict['MESH'].items() if k in allowed}
+
     caseSetupDict, writeCaseSetupDict, fullCaseSetupDict, updateFlag = setupCore.getCaseSetup(
         defaultDict, caseDir, addonKeyWords, configName)
 
@@ -333,6 +372,7 @@ def main(argv=None):
     extraSections = [s for s in ('SUMMARY_EXTRA', 'DWELL_POST') if s in writeCaseSetupDict or s in fullCaseSetupDict]
     setupCore.cleanUpCaseSetup(geomDict, writeCaseSetupDict, fullCaseSetupDict, addonKeyWords,
                                fromSections + list(activePidPorous.keys()) + probeLineSections + extraSections)
+    filterMeshSectionForWrite(writeCaseSetupDict)
     setupCore.writeToCaseSetup(writeCaseSetupDict, caseDir, configName, updateFlag)
 
     realGeomDict = applyPidPorous(geomDict, pidDict, activePidPorous)

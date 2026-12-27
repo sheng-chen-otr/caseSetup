@@ -87,3 +87,26 @@ def test_cfMeshCommandsUnchangedByDefault():
     assert 'volumeCheck' not in names
     assert 'reconstructParMesh' in names
     assert 'improveMeshQuality' in names
+
+
+def test_filterMeshSectionHidesUnusedKeys():
+    full = {
+        'MESHER': ['snappy'], 'FEATURE_ANGLE': ['30'], 'ALLOW_DISCONTINUITY': ['1'],
+        'CFMESH_PARALLEL': ['on'], 'CFMESH_THREADS': ['16'],
+        'SURFACE_CLEAN_MERGE': ['0'], 'STOKESMESH_IMPROVE': ['on'],
+        'STOKESMESH_NON_ORTHO': ['65'], 'STOKESMESH_SKEWNESS': ['3.5'],
+        'VOLUME_CHECK_TOL': ['0.02'],
+    }
+    dSnappy = {'MESH': dict(full)}
+    internalSetup.filterMeshSectionForWrite(dSnappy)
+    assert list(dSnappy['MESH'].keys()) == ['MESHER']
+
+    dCf = {'MESH': dict(full, MESHER=['cfmesh'])}
+    internalSetup.filterMeshSectionForWrite(dCf)
+    assert set(dCf['MESH'].keys()) == {'MESHER', 'FEATURE_ANGLE', 'ALLOW_DISCONTINUITY', 'CFMESH_PARALLEL', 'CFMESH_THREADS'}
+
+    dSt = {'MESH': dict(full, MESHER=['stokesmesh'])}
+    internalSetup.filterMeshSectionForWrite(dSt)
+    assert 'CFMESH_PARALLEL' not in dSt['MESH']
+    assert 'SURFACE_CLEAN_MERGE' in dSt['MESH']
+    assert 'VOLUME_CHECK_TOL' in dSt['MESH']
