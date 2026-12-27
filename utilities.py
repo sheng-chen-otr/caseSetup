@@ -128,7 +128,8 @@ def _parse_cfg_vec3(raw, keyName):
 def _load_suspension_hardpoints_cfg(hardpointPath):
     cfg = configparser.ConfigParser()
     cfg.optionxform = str
-    cfg.read_file(open(hardpointPath))
+    with open(hardpointPath, 'r') as f:
+        cfg.read_file(f)
 
     cornerSections = {
         'fl': 'SUSP_FL',
@@ -3070,10 +3071,10 @@ def copyTemplateToCase(templatePath,templateDest):
     if not os.path.exists(templatePath):
         sys.exit('\n\t\tERROR: %s cannot be found!' % (templatePath))
     try:
-        os.system('cp %s %s' % (templatePath,templateDest))
+        shutil.copy2(templatePath, templateDest)
     except Exception as e:
         print('ERROR: Unable to copy template to case!')
-        print('\n\t\t\t'+ e )
+        print('\n\t\t\t%s' % e)
         sys.exit()
 def getGeomPID(geometry):
     command = """surfaceSplitByPatch %s""" % (geometry)

@@ -220,7 +220,7 @@ def writeForceCoeff(templateLoc,geomDict,fullCaseSetupDict):
     geomList = []
     
     for geom in geomDict:
-        if any(x in geom for x in prefixToIgnore):
+        if stripExt(geom).split('-')[0] in prefixToIgnore:
             continue
         
         geomName = geom.split('.')[0]
@@ -282,7 +282,7 @@ def writeSurfaces(templateLoc,geomDict,fullCaseSetupDict):
     geomList = []
     geomOutList = []
     for geom in geomDict:
-        if any(x in geom for x in prefixToIgnore):
+        if stripExt(geom).split('-')[0] in prefixToIgnore:
             continue
         else:          
             geomName = geom.split('.')[0]
@@ -395,7 +395,7 @@ def writePostProSurfaceList(fullCaseSetupDict):
                     basePoint = [0,0,i]
                     normalVector = [0,0,1]
                     normal = 'z'
-                stringToAdd = """%s_%sNormal_%04d{type cuttingPlane; planeType pointAndNormal; pointAndNormalDict{ point (%1.4f %1.4f %1.4f); normal (%s %s %s);} interpolate true;}\n""" % (sliceType,normal,float(n),basePoint[0],basePoint[1],basePoint[2],normalVector[0],normalVector[1],normalVector[2])
+                stringToAdd = """%s_%sNormal_%04d{type cuttingPlane; planeType pointAndNormal; pointAndNormalDict{ point (%1.4f %1.4f %1.4f); normal (%s %s %s);} interpolate true;}\n""" % (sliceType,normal,n,basePoint[0],basePoint[1],basePoint[2],normalVector[0],normalVector[1],normalVector[2])
                 n = n + 1
                 surfacesList.append(stringToAdd)
         surfaceSetupList.write(''.join(surfacesList))
@@ -719,7 +719,7 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
         whVel = '' 
         whOrig = ''
         
-        if any(x in geom for x in prefixToIgnore):
+        if stripExt(geom).split('-')[0] in prefixToIgnore:
             continue
 
         if geomPrefix in bcStrings.keys():
@@ -821,7 +821,7 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
 
         else:
         #if geom is not a rotating geometry then use the default no-slip patch
-            if 'POR' in geom:
+            if stripExt(geom).split('-')[0] == 'POR':
                 continue
             else:
                 geomString = bcStrings['GEOM']

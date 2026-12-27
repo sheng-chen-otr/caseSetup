@@ -21,7 +21,6 @@ import fileinput
 import os
 import getopt
 import re
-import glob
 import argparse as argparse
 import configparser
 import numpy as np
@@ -35,7 +34,6 @@ from writeConstant import *
 from writeScripts import *
 import shutil
 import gzip
-import re
 import multiprocessing
 import setupCore
 from setupCore import __version__
@@ -63,9 +61,12 @@ if not os.path.isdir(templateBaseLoc):
 
 parser = argparse.ArgumentParser(prog='caseSetup-v%s' % __version__,description='Set us the case based on settings written out in the caseSetup')
                     
-parser.add_argument("-s","--setup", default='default', 
-                   
-                    help='Identifies which setup templates to use. Available setups are: default, default-local, otr, otr2606')
+availableSetups = sorted(
+    d for d in os.listdir(templateBaseLoc)
+    if os.path.isdir(os.path.join(templateBaseLoc, d))
+)
+parser.add_argument("-s","--setup", default='default',
+                    help='Identifies which setup templates to use. Available setups: %s' % ', '.join(availableSetups))
 # parser.add_argument("-m","--mesh", action="store_true",
                     # help='Sets up meshing dicts and links geometry files. Will copy template case files if the trial folder is empty.')
 parser.add_argument('-d',"--controlDict", action="store_true", 
@@ -188,7 +189,6 @@ def main():
         setupCore.writeToCaseSetup(fullCaseSetupDict, caseDir, 'fullCaseSetupDict', updateCaseSetupFlag)
         
         if args.rideHeightMode:
-            makeScripts(templateLoc,fullCaseSetupDict)
             copyScripts(templateLoc, fullCaseSetupDict,case)
         else:
             if fullCaseSetupDict['RIDE_HEIGHT_SETUP']['RUN_RIDE_HEIGHT'][0].lower() == 'true':
@@ -199,7 +199,6 @@ def main():
                 writeExecuteAllScript(rideHeights,fullCaseSetupDict)
             
             else:
-                makeScripts(templateLoc,fullCaseSetupDict)
                 copyScripts(templateLoc, fullCaseSetupDict,case)
             #tilt the base ground zones (child points are tilted+heaved in transformGeom)
             transformGroundGeom(geomDict,fullCaseSetupDict)
@@ -298,29 +297,21 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     snappyRefinementPath = '%s/defaultDicts/system/snappyRefinementDict' % (templateLoc)
     snappyQualityPath = '%s/defaultDicts/system/meshQualityDict' % (templateLoc)
     #check if case already has system folder
-    if not os.path.exists('%s/%s/system' % (path,case)):
+    systemDir = os.path.join(path, case, 'system')
+    if not os.path.exists(systemDir):
         print('\t\tsystem directory not found, creating!')
-        os.system('mkdir %s/%s/system' % (path,case))
-        print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
-        if 'ansa' in snappyTemplate.lower():
-            print('\t\tUsing ansaMesh!')
-        elif 'fidelity' in snappyTemplate.lower():
-            print('\t\tUsing fidelityMesh!')
-        else:
-            print('\t\tCopying snappyHexMesh template from: %s' % (snappyTemplatePath))
-            os.system('cp %s %s/%s/system/snappyHexMeshDict' % (snappyTemplatePath,path,case))
+        os.makedirs(systemDir, exist_ok=True)
+    print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
+    if 'ansa' in snappyTemplate.lower():
+        print('\t\tUsing ansaMesh!')
+    elif 'fidelity' in snappyTemplate.lower():
+        print('\t\tUsing fidelityMesh!')
     else:
-        print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
-        if 'ansa' in snappyTemplate.lower():
-            print('\t\tUsing ansaMesh!')
-        elif 'fidelity' in snappyTemplate.lower():
-            print('\t\tUsing fidelityMesh!')
-        else:
-            print('\t\tCopying snappyHexMesh template from: %s' % (snappyTemplatePath))
-            os.system('cp %s %s/%s/system/snappyHexMeshDict' % (snappyTemplatePath,path,case))
-    
-    os.system('cp %s %s/%s/system/snappyRefinementDict' % (snappyRefinementPath,path,case))
-    os.system('cp %s %s/%s/system/meshQualityDict' % (snappyQualityPath,path,case))
+        print('\t\tCopying snappyHexMesh template from: %s' % (snappyTemplatePath))
+        shutil.copy2(snappyTemplatePath, os.path.join(systemDir, 'snappyHexMeshDict'))
+
+    shutil.copy2(snappyRefinementPath, os.path.join(systemDir, 'snappyRefinementDict'))
+    shutil.copy2(snappyQualityPath, os.path.join(systemDir, 'meshQualityDict'))
     ############
     #if using ansa, doesn't write out snappy things!
     ############
@@ -331,7 +322,7 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     if not os.path.exists(snappyTemplatePath):
         print('ERROR! TEMPLATE_TYPE in path %s is invalid!' % (snappyTemplatePath))
         exit()   
-    snappyDictSections = ['GEOMETRY','FEATURE_EDGE','REFINEMENT_SURFACES','REFINEMENT_REGIONS','FACE_ZONE_CONTROLS','LOC_IN_MESH','LAYERS','LOC_IN_MESH','REF_ANGLE','DEF_EX_RATIO']
+    snappyDictSections = ['GEOMETRY','FEATURE_EDGE','REFINEMENT_SURFACES','REFINEMENT_REGIONS','FACE_ZONE_CONTROLS','LOC_IN_MESH','LAYERS','REF_ANGLE','DEF_EX_RATIO']
     snappyDict = {}
     
     #making sections in snappyDict
@@ -663,7 +654,8 @@ def writeSnappy(geomDict,fullCaseSetupDict):
         wakeRefConfig = configparser.ConfigParser()
         wakeRefConfig.optionxform = str
         try:
-            wakeRefConfig.read_file(open(wakeRefConfigPath))
+            with open(wakeRefConfigPath, 'r') as wakeFile:
+                wakeRefConfig.read_file(wakeFile)
         except:
             print('ERROR! wake configuration is invalid!\nPath: %s' % (wakeRefConfigPath))
             sys.exit()
@@ -715,7 +707,8 @@ def checkRefinements(geomDict,writeCaseSetupDict,fullCaseSetupDict):
     refConfigRead = configparser.ConfigParser()
     refConfigRead.optionxform = str
     try:
-        refConfigRead.read_file(open("%s/defaultBCTemplates/defaultRefinementRegions" % (templateLoc)))
+        with open("%s/defaultBCTemplates/defaultRefinementRegions" % (templateLoc), 'r') as refFile:
+            refConfigRead.read_file(refFile)
     except:
         print('ERROR! defaultRefinementRegions template is invalid!')
         exit()
@@ -867,7 +860,8 @@ def checkFan(geomDict,writeCaseSetupDict):
     fanConfigRead = configparser.ConfigParser()
     fanConfigRead.optionxform = str
     try:
-        fanConfigRead.read_file(open('%s/defaultBCTemplates/defaultFan' % templateLoc))
+        with open('%s/defaultBCTemplates/defaultFan' % templateLoc, 'r') as fanFile:
+            fanConfigRead.read_file(fanFile)
     except Exception:
         print('ERROR! defaultFan template is invalid!')
         sys.exit()

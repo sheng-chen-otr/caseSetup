@@ -44,7 +44,8 @@ def getGlobalDefaults(templateLoc, printModules=False):
     print('\n\tGetting global templates...')
     config = configparser.ConfigParser()
     config.optionxform = str
-    config.read_file(open("%s/defaultSetup/defaultOrder" % (templateLoc)))
+    with open("%s/defaultSetup/defaultOrder" % (templateLoc), 'r') as f:
+        config.read_file(f)
 
     #get the order so that the when writing to the caseSetup file, orders will be right
     defaultOrder = np.array(config.items('DEFAULT_ORDER')[0])
@@ -62,7 +63,8 @@ def getGlobalDefaults(templateLoc, printModules=False):
         defaultConfigRead.optionxform = str
 
         try:
-            defaultConfigRead.read_file(open("%s/defaultSetup/%s" % (templateLoc,file)))
+            with open("%s/defaultSetup/%s" % (templateLoc, file), 'r') as f:
+                defaultConfigRead.read_file(f)
         except:
             print('ERROR! Default %s cannot be opened!' % (file))
             exit()
@@ -86,7 +88,8 @@ def getCaseSetup(defaultDict, caseDir, addonKeyWords, configName='caseSetup'):
     caseSetupConfig.optionxform = str
     #tries to read the caseSetup file, if it can't find it, it throws an error
     try:
-        caseSetupConfig.read_file(open(os.path.join(caseDir, configName)))
+        with open(os.path.join(caseDir, configName), 'r') as f:
+            caseSetupConfig.read_file(f)
     except Exception as e:
         print('\n\n\nERROR! %s invalid!' % (configName))
         print(e)
@@ -253,7 +256,8 @@ def readAddonTemplate(templateLoc, templateName, sectionHeader):
     configRead = configparser.ConfigParser()
     configRead.optionxform = str
     try:
-        configRead.read_file(open("%s/defaultBCTemplates/%s" % (templateLoc, templateName)))
+        with open("%s/defaultBCTemplates/%s" % (templateLoc, templateName), 'r') as f:
+            configRead.read_file(f)
     except:
         print('ERROR! %s template is invalid!' % (templateName))
         exit()
@@ -327,39 +331,29 @@ def linkGeomFiles(geomDict, caseDir, jobPath, clean=False):
     if clean and os.path.isdir(triDir):
         shutil.rmtree(triDir)
     #have to check if constant/triSurface folder exists
-    if os.path.exists("%s/constant" % (caseDir)):
-        if os.path.exists("%s/constant/triSurface" % (caseDir)):
-            print('\n\t\ttriSurface directory OK!')
-        else:
-            print('\n\t\tWARNING: triSurface directory not found, creating!')
-            try:
-                os.system('mkdir %s/constant/triSurface' % (caseDir))
-            except Exception as e:
-                print('\n\t\tERROR: unable to make triSurface directory due to error:')
-                print(e)
-
+    if os.path.isdir(triDir):
+        print('\n\t\ttriSurface directory OK!')
     else:
-        print('\n\t\tWARNING: constant directory not found, creating constant and constant/triSurface!')
+        if os.path.isdir(os.path.join(caseDir, 'constant')):
+            print('\n\t\tWARNING: triSurface directory not found, creating!')
+        else:
+            print('\n\t\tWARNING: constant directory not found, creating constant and constant/triSurface!')
         try:
-            os.system('mkdir %s/constant' % (caseDir))
+            os.makedirs(triDir, exist_ok=True)
         except Exception as e:
-                print('\n\t\tERROR: unable to make constant directory due to error:')
-                print(e)
-        try:
-            os.system('mkdir %s/constant/triSurface' % (caseDir))
-        except Exception as e:
-                print('\n\t\tERROR: unable to make triSurface due to error:')
-                print(e)
+            print('\n\t\tERROR: unable to make triSurface directory due to error:')
+            print(e)
 
     print('\n\t\tLinking geometry files:')
 
     for geom in geomDict.keys():
-        if not os.path.isfile("%s/02_reference/MSH/%s" % (jobPath,geom)):
+        srcGeom = os.path.join(jobPath, '02_reference', 'MSH', geom)
+        dstGeom = os.path.join(triDir, geom)
+        if not os.path.isfile(srcGeom):
             sys.exit("ERROR! TriSurface: %s not found in MSH folder!" % (geom))
-        elif os.path.isfile("constant/triSurface/%s" % (geom)):
+        elif os.path.isfile(dstGeom):
             print("\t\t\t%s is already linked, skipping..." % (geom))
             continue
         else:
             print('\t\t\t%s' % (geom))
-            cmd = "ln -s ../../../../02_reference/MSH/%s constant/triSurface/%s" % (geom,geom)
-            os.system(cmd)
+            os.symlink('../../../../02_reference/MSH/%s' % (geom), dstGeom)
