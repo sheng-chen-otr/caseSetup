@@ -258,17 +258,17 @@ MESH_KEYS_BY_MESHER = {
 }
 
 
-def peekMesher(caseDir, configName):
+def peekMesher(caseDir, configName, defaultMesher='snappy'):
     #read [MESH] MESHER before loading defaults so unused mesher keys are never injected into internalSetup
     path = os.path.join(caseDir, configName)
     if not os.path.isfile(path):
-        return 'snappy'
+        return defaultMesher
     cfg = configparser.ConfigParser()
     cfg.optionxform = str
     cfg.read(path)
     if not cfg.has_section('MESH'):
-        return 'snappy'
-    return cfg.get('MESH', 'MESHER', fallback='snappy').strip().lower()
+        return defaultMesher
+    return cfg.get('MESH', 'MESHER', fallback=defaultMesher).strip().lower()
 
 
 def filterMeshSectionForWrite(writeCaseSetupDict):
@@ -324,7 +324,8 @@ def main(argv=None):
         setupCore.writeNewCaseSetup(defaultDict, caseDir, configName)
         return
 
-    activeMesher = peekMesher(caseDir, configName)
+    templateMesher = defaultDict.get('MESH', {}).get('MESHER', ['snappy'])[0].strip().lower()
+    activeMesher = peekMesher(caseDir, configName, templateMesher)
     if 'MESH' in defaultDict and activeMesher in MESH_KEYS_BY_MESHER:
         allowed = MESH_KEYS_BY_MESHER[activeMesher]
         defaultDict = dict(defaultDict)

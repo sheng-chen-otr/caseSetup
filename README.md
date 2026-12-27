@@ -641,7 +641,17 @@ the file prefix says what the body is, the PIDs (STL solid names / OBJ groups) a
 - `REF-<name>` - volume refinement region (`mode inside` at the geometry's `refinement` level, excluded from `blockMesh` bounds and patches). Each `[REF-<name>]` section sets `MOVES_WITH = none | <body> | mesh` (`none` = static; `<body>` translates rigidly with that `MOVE` body at every meshing/remeshing angle; `mesh` deforms in z with the mesh).
 - `REGN` is reserved, not available yet.
 
-Meshing backend is selected in `[MESH]` (hidden in `DEFAULT_MODULES` until `defaultMesh` is removed): `MESHER = snappy` (default: `blockMesh` + `snappyHexMesh`) or `cfmesh` (`surfaceFeatureEdges -angle <FEATURE_ANGLE>` on a combined multi-solid STL `combined.stl` -> `combined.fms`, then `cartesianMesh` using `system/meshDict` with `ALLOW_DISCONTINUITY`, `CFMESH_PARALLEL`, `CFMESH_THREADS`, `edgeMeshRefinement` from `EDGE_LEVEL` groups, `REF-*` `objectRefinements` / `surfaceMeshRefinement`, 0-face patch stripping during remeshing, and `reconstructParMesh` when parallel). `meshUtilities/abMorphBenchmark.py` runs an automated A/B mesh + `moveDynamicMesh` quality benchmark comparing `snappy` vs `cfmesh`.
+Meshing backend is selected in `[MESH]` (hidden in `DEFAULT_MODULES` until `defaultMesh` is removed). `internalSetup.py` only shows and writes the `[MESH]` keys used by the active backend:
+
+- `MESHER = snappy` (default): `blockMesh` + `snappyHexMesh`. Only `MESHER` is written.
+- `MESHER = cfmesh`: `surfaceFeatureEdges -angle <FEATURE_ANGLE>` on a combined multi-solid STL (`combined.stl` -> `combined.fms`), then `cartesianMesh` using `system/meshDict` (`FEATURE_ANGLE`, `ALLOW_DISCONTINUITY`, `CFMESH_PARALLEL`, `CFMESH_THREADS`, `edgeMeshRefinement` from `EDGE_LEVEL` groups, `REF-*` `objectRefinements` / `surfaceMeshRefinement`, 0-face patch stripping during remeshing, and `reconstructParMesh` when parallel).
+- `MESHER = stokesmesh`: reuses the `cfmesh` `system/meshDict` pipeline in single-process threaded mode (`CFMESH_PARALLEL` is hidden) with optional `SURFACE_CLEAN_MERGE` (`stokesmesh surface-clean --merge` before feature extraction, e.g. `1e-4` for non-watertight CAD seams), `STOKESMESH_IMPROVE` (`stokesmesh improve` with `STOKESMESH_NON_ORTHO` and `STOKESMESH_SKEWNESS`), and `VOLUME_CHECK_TOL` (checks `checkMesh` `Total volume` against `stokesmesh surface-check combined.stl`). Binaries (`cartesianMesh`, `surfaceFeatureEdges`, `stokesmesh`) are auto-discovered from `$STOKESMESH_BIN`, `<caseSetup>/thirdParty/stokesmesh/bin`, `$FOAM_USER_APPBIN`, or `PATH` (no `[MESH]` path key needed). Build once per ESI/OpenCFD OpenFOAM version (`v2112`–`v2606`, including Alliance Canada `v2412` modules) with:
+  ```bash
+  STOKESMESH_SRC=/path/to/StokesMesh ./meshUtilities/buildStokesMesh.sh
+  ```
+  (Links against `libstokesMeshLibrary.so` with `-Wl,-rpath` so it never collides with OpenFOAM's built-in `libmeshLibrary.so`.)
+
+`meshUtilities/abMorphBenchmark.py` runs an automated A/B mesh + `moveDynamicMesh` quality benchmark comparing `snappy` vs `cfmesh`.
 
 ```ini
 [GEOMETRY]
