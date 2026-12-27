@@ -17,7 +17,7 @@ def test_defaultMeshIncludesStokesMeshOptInKeys():
     defaults = setupCore.getGlobalDefaults(os.path.join(ROOT, 'setupTemplates', 'internal'))
     mesh = defaults['MESH']
     assert mesh['MESHER'][0] == 'snappy'
-    assert mesh['STOKESMESH_BIN'][0] == 'auto'
+    assert 'STOKESMESH_BIN' not in mesh
     assert mesh['SURFACE_CLEAN_MERGE'][0] == '0'
     assert mesh['STOKESMESH_IMPROVE'][0] == 'on'
     assert mesh['STOKESMESH_NON_ORTHO'][0] == '65'
@@ -33,7 +33,6 @@ def test_getMesherAndConfigAcceptStokesMesh():
             'ALLOW_DISCONTINUITY': ['1'],
             'CFMESH_PARALLEL': ['on'],
             'CFMESH_THREADS': ['8'],
-            'STOKESMESH_BIN': ['auto'],
             'SURFACE_CLEAN_MERGE': ['1e-4'],
             'STOKESMESH_IMPROVE': ['on'],
             'STOKESMESH_NON_ORTHO': ['62'],

@@ -542,7 +542,6 @@ def readMesherSettings(caseDir='.'):
         parVal = config.get('MESH', 'CFMESH_PARALLEL', fallback='on').strip().lower()
         settings['parallel'] = parVal in ('on', 'yes', 'true', '1')
         settings['threads'] = config.get('MESH', 'CFMESH_THREADS', fallback='16').strip()
-        settings['stokesmeshBin'] = config.get('MESH', 'STOKESMESH_BIN', fallback='auto').strip() or 'auto'
         settings['surfaceCleanMerge'] = config.get('MESH', 'SURFACE_CLEAN_MERGE', fallback='0').strip()
         impVal = config.get('MESH', 'STOKESMESH_IMPROVE', fallback='on').strip().lower()
         settings['stokesmeshImprove'] = impVal in ('on', 'yes', 'true', '1')

@@ -1073,7 +1073,7 @@ def getMesherConfig(fullCaseSetupDict):
         sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %r (expected integer >= 1)' % (threadsRaw,))
     if threads < 1:
         sys.exit('ERROR! Invalid [MESH] CFMESH_THREADS %s (expected >= 1)' % (threads,))
-    stokesBin = meshCfg.get('STOKESMESH_BIN', ['auto'])[0].strip() or 'auto'
+    stokesBin = os.environ.get('STOKESMESH_BIN', 'auto').strip() or 'auto'
     cleanRaw = meshCfg.get('SURFACE_CLEAN_MERGE', ['0'])[0]
     try:
         surfaceCleanMerge = float(cleanRaw)
