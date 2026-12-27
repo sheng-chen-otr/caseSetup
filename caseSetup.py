@@ -425,6 +425,8 @@ def writeSnappy(geomDict,fullCaseSetupDict):
         geomLevel = geomDict[geom]['refinement'] 
         refType = ''
         refLevel = ''
+        geomRefString = None
+        regRefString = None
         if geomName.split('-')[0] == 'FAN':
             resolveFanGeometry(geom, geomDict, fullCaseSetupDict)
             fanString = refinementSurfaceStrings['FAN']
@@ -450,9 +452,7 @@ def writeSnappy(geomDict,fullCaseSetupDict):
                     try:
                         coord = float(coord)
                     except:
-                        print('\nERROR! Inside point for %s is not valid!' % (geomName))
-                        return
-                        sys.exit() 
+                        sys.exit('\nERROR! Inside point for %s is not valid!' % (geomName))
                 porPoint = " ".join(porPoint)
                 print('\t\t\tSetting inside point for %s: %s' % (geomName,porPoint))
                 porPIDs = getGeomPID("constant/triSurface/%s" % (geom.replace('.gz','')))       
@@ -507,8 +507,8 @@ def writeSnappy(geomDict,fullCaseSetupDict):
                 mrfLevels = fullCaseSetupDict['GLOBAL_REFINEMENT']['GEOM_REF_LEVELS']
                 mrfDists = fullCaseSetupDict['GLOBAL_REFINEMENT']['GEOM_REF_DIST']
             else:
-                mrfLevels = fullCaseSetupDict[geomName]['GEOM_REF_LEVELS']
-                mrfDists = fullCaseSetupDict[geomName]['GEOM_REF_DIST']
+                mrfLevels = fullCaseSetupDict[geomName]['MRF_REF_LEVELS']
+                mrfDists = fullCaseSetupDict[geomName]['MRF_REF_DIST']
             for dist,level in zip(mrfDists,mrfLevels):
                 distanceString = '(%s %s)' % (dist, level)
                 distanceStringArray.append(distanceString)
@@ -580,8 +580,8 @@ def writeSnappy(geomDict,fullCaseSetupDict):
                                              .replace('GEOMX_LEVEL_MIN',geomLevelMin)\
                                              .replace('GEOMX_LEVEL_MAX',geomLevelMax)
                 distanceStringArray = []
-                refLevels = fullCaseSetupDict[geomName]['GEOMX_REF_DIST']
-                refDists = fullCaseSetupDict[geomName]['GEOMX_REF_LEVELS']
+                refDists = fullCaseSetupDict[geomName]['GEOMX_REF_DIST']
+                refLevels = fullCaseSetupDict[geomName]['GEOMX_REF_LEVELS']
                 for dist,level in zip(refDists,refLevels):
                     distanceString = '(%s %s)' % (dist, level)
                     distanceStringArray.append(distanceString)

@@ -225,12 +225,11 @@ def writeTurbulenceProperties(templateLoc, fullCaseSetupDict):
     localTurbulencePropertiesSolvePath = 'constant/turbulencePropertiesSolve' 
     localTurbulencePropertiesInitPath = 'constant/turbulencePropertiesInit' 
     copyTemplateToCase(turbulencePropertiesSolvePath,localTurbulencePropertiesSolvePath)
-    copyTemplateToCase(turbulencePropertiesInitPath,localTurbulencePropertiesInitPath)
 
     #writing viscosity
     simtype = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_TYPE'][0]
     turbmodel = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['TURB_MODEL'][0]
-    initType = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_INIT'][0]
+    initType = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_INIT'][0].lower()
   
     if not simtype in dictDict['solverType'].keys():
         sys.exit('ERROR! Solver type is not valid in [GLOBAL_SIM_CONTROL]! Available solver types: %s' % (list(dictDict['solverType'].keys())))
@@ -246,6 +245,7 @@ def writeTurbulenceProperties(templateLoc, fullCaseSetupDict):
         sys.exit('ERROR! Turbulence model is not valid in [GLOBAL_SIM_CONTROL]! Available turbulence models: %s' % (list(dictDict['solverType'][simtype].keys())))
         
     if initType == 'steady':
+        copyTemplateToCase(turbulencePropertiesInitPath,localTurbulencePropertiesInitPath)
         search_and_replace(localTurbulencePropertiesInitPath,'<SIMTYPE>','RAS')
         search_and_replace(localTurbulencePropertiesInitPath,'<TURBMODEL>',dictDict['solverType']['steady'][turbmodel])
         

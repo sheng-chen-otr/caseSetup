@@ -311,8 +311,8 @@ def writePostProSurfaceList(fullCaseSetupDict):
     sliceDict = {}
     for sliceType in sliceList:
         sliceTypeName = "%s" % (sliceType)
-        slicePositions = fullCaseSetupDict['GLOBAL_POST_PRO'][sliceType][0]
-        if slicePositions == 'default':
+        sliceTokens = fullCaseSetupDict['GLOBAL_POST_PRO'][sliceType]
+        if sliceTokens[0].lower() == 'default':
 
             #calculate the default values for slices:
             #for x normals it's 1.5 times REFLEN ahead of the center and 3 times REFLEN behind
@@ -359,17 +359,20 @@ def writePostProSurfaceList(fullCaseSetupDict):
         
         else:
             try:
+                start = float(sliceTokens[0])
+                end = float(sliceTokens[1])
+                ds = float(sliceTokens[2])
                 sliceDict[sliceType] = {}
-                sliceDict[sliceType]['start'] = slicePositions[0]
-                sliceDict[sliceType]['end'] = slicePositions[1]
-                sliceDict[sliceType]['ds'] = slicePositions[2]
-                sliceDict[sliceType]['nslice'] = int((slicePositions[1]-slicePositions[0])/slicePositions[2])
-                
+                sliceDict[sliceType]['start'] = start
+                sliceDict[sliceType]['end'] = end
+                sliceDict[sliceType]['ds'] = ds
+                sliceDict[sliceType]['nslice'] = int((end - start) / ds)
+
                 print('\t%s' % (sliceType))
-                print('\t\tStart: %s'% (slicePositions[0]))
-                print('\t\tEnd: %s' % (slicePositions[1]))
-                print('\t\tDs: %s' % (slicePositions[2]))
-                print('\t\tnSlices: %s' % (int((slicePositions[1]-slicePositions[0])/slicePositions[2])))
+                print('\t\tStart: %s'% (start))
+                print('\t\tEnd: %s' % (end))
+                print('\t\tDs: %s' % (ds))
+                print('\t\tnSlices: %s' % (sliceDict[sliceType]['nslice']))
             except:
                 print('\t%s not requested or invalid input, skipping...' % (sliceType))
    
@@ -575,13 +578,14 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
                             'walls':'walls{category wall; type slip; patches (".*z-max.*"); values {$:initialConditions;}}'
                             }
     internalDomainDict = {'inlet':'NAME{category inlet; type subSonic; patches (PATCHNAME); options {flowSpecification fixedVelocity;} values {INITIAL_CONDITIONS}}',
-                          'movingwall':'NAME{category wall; type noSlip; patches PATCHNAME); options {wallFunction highReynolds; motion moving;} values {INITIAL_CONDITIONS}}',
+                          'movingwall':'NAME{category wall; type noSlip; patches (PATCHNAME); options {wallFunction highReynolds; motion moving;} values {INITIAL_CONDITIONS}}',
                           'outlet':'NAME{category outlet; type subSonic; patches (PATCHNAME); options {returnFlow default;} values {$:initialConditions;}}',
                           'wall':'NAME{category wall; type slip; patches (PATCHNAME); values {$:initialConditions;}}',
                           'noslipwall':'NAME{category wall; type noSlip; patches (PATCHNAME); options {wallFunction highReynolds; motion stationary;} values {$:initialConditions;}}',
                           'symmetry':'NAME{category symmetry; type symmetry; patches (PATCHNAME);}'
                           }
     internalDomain = False
+    caseSetupStringArray = []
     for geom in geomDict.keys():
         if geom.startswith('FAN'):
             fanName = stripExt(geom)
@@ -594,7 +598,6 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
             internalDomain = True
     runCornering = ('CORNERING_SETUP' in fullCaseSetupDict and
                     fullCaseSetupDict['CORNERING_SETUP']['RUN_CORNERING'][0].lower() == 'true')
-    caseSetupStringArray  = []    
     if internalDomain == False:
         if runCornering:
             domainWallDict = domainWallDictCorner
@@ -621,9 +624,9 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
                         initialConditions = '$:initialConditions;'
                     else:
                         inletVel = fullCaseSetupDict[section]['INLET_VEL']
-                        inletVelX = inletVel[0]
-                        inletVelY = inletVel[1]
-                        inletVelZ = inletVel[2]
+                        inletVelX = float(inletVel[0])
+                        inletVelY = float(inletVel[1])
+                        inletVelZ = float(inletVel[2])
                         initialConditions = 'U uniform (%1.4f %1.4f %1.4f); p uniform 0; k uniform 0.24; omega uniform 1.78; nut uniform 0; nuTilda uniform 0.05;' % (inletVelX,inletVelY, inletVelZ)
                     patchString = domainWallDict['inlet'].replace('PATCHNAME',"%s.*" % (section))\
                                                          .replace('NAME','%s' % (section))\
@@ -633,9 +636,9 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
                             initialConditions = '$:initialConditions;'
                         else:
                             patchVel = fullCaseSetupDict[section]['PATCH_MOV']
-                            inletVelX = patchVel[0]
-                            inletVelY = patchVel[1]
-                            inletVelZ = patchVel[2]
+                            inletVelX = float(patchVel[0])
+                            inletVelY = float(patchVel[1])
+                            inletVelZ = float(patchVel[2])
                             initialConditions = 'U uniform (%1.4f %1.4f %1.4f); p uniform 0; k uniform 0.24; omega uniform 1.78; nut uniform 0; nuTilda uniform 0.05;' % (inletVelX,inletVelY, inletVelZ)
                         patchString = domainWallDict['movingwall'].replace('PATCHNAME',"%s.*" % (section))\
                                                                 .replace('NAME',"%s" % (section))\
@@ -810,6 +813,11 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
             
                 geomString = geomString.replace('WALL_MODEL',geomWallModel).replace('WH_ORIG',whOrig).replace('WH_AXIS',whAxis).replace('WH_VEL',whVel).replace('GEOM_NAME',geom.split('.')[0])
                 caseSetupStringArray.append(geomString)
+            elif geomPrefix == 'ROTA' and fullCaseSetupDict[geom.split('.')[0]]['ROT_WH'][0].lower() == 'false':
+                geomString = bcStrings['GEOM'].replace('WALL_MODEL',geomWallModel).replace('GEOM_NAME',geom.split('.')[0])
+                caseSetupStringArray.append(geomString)
+            elif geomPrefix == 'ROTA':
+                sys.exit('ERROR! [%s] -> ROT_WH input invalid!' % (geom.split('.')[0]))
 
         else:
         #if geom is not a rotating geometry then use the default no-slip patch
@@ -1016,7 +1024,7 @@ patches
 
 def writeBlockMesh(templateLoc, fullCaseSetupDict):
     print('\n\tWriting out blockMeshDict...')
-    simSym = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_SYM'][0]
+    simSym = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_SYM'][0].lower()
     blockMeshDictTemplatePath = "%s/defaultDicts/system/blockMeshDict" % (templateLoc)
     localBlockMeshPath = 'system/blockMeshDict'
     
