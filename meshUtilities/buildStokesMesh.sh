@@ -96,15 +96,18 @@ for p in glob.glob(os.path.join(ml, "**/*"), recursive=True):
         s = f.read()
     orig = s
     s = s.replace("contiguous<T>()", "is_contiguous<T>::value")
+    # Do NOT specialize Foam::is_contiguous<cfMeshStruct> to true_type:
+    # OpenFOAM v2606 ListPolicy triggers 256-byte aligned new[]/delete[] for contiguous
+    # types, which causes free(): invalid pointer inside preMapVertices().
     s = re.sub(
-        r"template<>\s*\n\s*inline bool contiguous<(\w+)>\(\)\s*\{[^}]*return true;[^}]*\}",
-        r"template<> struct is_contiguous<\1> : std::true_type {};",
+        r"template<>\s*inline\s+bool\s+contiguous<(\w+)>\(\)\s*\{[^}]*return\s+true;[^}]*\}",
+        r"// contiguous<\1> omitted for OpenFOAM ESI v2606 ListPolicy compatibility",
         s,
         flags=re.S,
     )
     s = re.sub(
-        r"inline bool contiguous<(\w+)>\(\)\s*\{[^}]*return true;[^}]*\}",
-        r"struct is_contiguous<\1> : std::true_type {};",
+        r"inline\s+bool\s+contiguous<(\w+)>\(\)\s*\{[^}]*return\s+true;[^}]*\}",
+        r"// contiguous<\1> omitted for OpenFOAM ESI v2606 ListPolicy compatibility",
         s,
         flags=re.S,
     )
