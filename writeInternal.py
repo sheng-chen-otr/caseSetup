@@ -1436,7 +1436,8 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
     globalGap = parseGapLevel(fullCaseSetupDict.get('GLOBAL_REFINEMENT', {}).get('GAP_LEVEL', ['']),
                               'GLOBAL_REFINEMENT GAP_LEVEL', allowNone=True)
     snappyGapMaxLvl = int(globalGap[2]) if isinstance(globalGap, tuple) else 0
-    maxMoveLvl = max((int(geomDict[g]['refinement']) + 1 for g in geomDict
+    moveBump = 0 if cfg['mesher'] == 'stokesmesh' else 1
+    maxMoveLvl = max((int(geomDict[g]['refinement']) + moveBump for g in geomDict
                       if stripExt(g).startswith('MOVE-')), default=0)
     finalDefault = float(fullCaseSetupDict.get('GLOBAL_REFINEMENT', {}).get('FINAL_LAYER_THICKNESS', ['0.4'])[0])
 
@@ -1464,7 +1465,7 @@ def writeMeshDict(templateLoc, geomDict, fullCaseSetupDict, pidDict, motionInfo=
             elif 'fine' in pid.lower():
                 lvl = baseLvl + 1
             elif geomName.startswith('MOVE') or (geomName, pid) in movingFromPids:
-                lvl = baseLvl + 1
+                lvl = baseLvl + moveBump
             else:
                 lvl = baseLvl
 
