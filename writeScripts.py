@@ -27,6 +27,7 @@ import fileinput
 import json
 from writeSystem import *
 from writeConstant import *
+import writeStokesMesh
 
 
 # clusterDict = {'slurm':{'header':   '''
@@ -82,11 +83,16 @@ def makeScripts(templateLoc,fullCaseSetupDict):
     postScriptArray = []
     postMeshScriptArray = []
     
-    if 'ansa' in fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower():
+    useStokesMesh = writeStokesMesh.isStokesMesh(fullCaseSetupDict)
+    if useStokesMesh:
+        meshKey = 'stokesmesh'
+        execDir = os.path.dirname(os.path.realpath(__file__))
+        meshingScript = writeStokesMesh.buildStokesMeshScript(fullCaseSetupDict, execDir)
+    elif 'ansa' in fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower():
         meshKey = 'ansaMesh'
     else:
         meshKey = 'snappyHexMesh'
-    if meshKey in clusterDict.keys():
+    if not useStokesMesh and meshKey in clusterDict.keys():
         for line in clusterDict[meshKey].keys():
             meshingScriptArray.append(clusterDict[meshKey][line])
         meshingScript = '\n'.join(meshingScriptArray)
@@ -154,7 +160,8 @@ def makeScripts(templateLoc,fullCaseSetupDict):
             srfControlDict = 'controlDictSRFPiso' if simTypeLower == 'transient' else 'controlDictSRFSimple'
             corneringGetControlDict = ('if [ -f system/%s ]; then cp system/%s system/controlDict; '
                                     'else exit 1; fi') % (srfControlDict, srfControlDict)
-            meshingScript = meshingScript.replace(clusterDict[meshKey]['getControlDict'], corneringGetControlDict)
+            if not useStokesMesh:
+                meshingScript = meshingScript.replace(clusterDict[meshKey]['getControlDict'], corneringGetControlDict)
             for src, dst in fileSwaps:
                 meshingScript = meshingScript.replace(src, dst)
                 solveScript = solveScript.replace(src, dst)
@@ -169,7 +176,7 @@ def makeScripts(templateLoc,fullCaseSetupDict):
             m.write(solveScript)
 
     #write the meshing script only after the cornering swaps above have been applied to it
-    if meshKey in clusterDict.keys():
+    if useStokesMesh or meshKey in clusterDict.keys():
         with open('meshingScript', 'w') as m:
             m.write(meshingScript)
 

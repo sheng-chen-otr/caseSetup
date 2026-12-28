@@ -32,6 +32,7 @@ from writeSystem import *
 from utilities import *
 from writeConstant import *
 from writeScripts import *
+import writeStokesMesh
 import shutil
 import gzip
 import multiprocessing
@@ -302,6 +303,16 @@ def writeSnappy(geomDict,fullCaseSetupDict):
         print('\t\tsystem directory not found, creating!')
         os.makedirs(systemDir, exist_ok=True)
     print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
+    if writeStokesMesh.isStokesMesh(fullCaseSetupDict):
+        print('\t\tUsing StokesMesh (cartesianMesh)!')
+        triDir = os.path.join(path, case, 'constant', 'triSurface')
+        outStl = os.path.join(triDir, 'combined.stl')
+        writeStokesMesh.buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outStl)
+        writeStokesMesh.writeStokesMeshDict(
+            geomDict, fullCaseSetupDict, templateLoc,
+            outputPath=os.path.join(systemDir, 'meshDict'),
+        )
+        return geomDict, fullCaseSetupDict
     if 'ansa' in snappyTemplate.lower():
         print('\t\tUsing ansaMesh!')
     elif 'fidelity' in snappyTemplate.lower():
