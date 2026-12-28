@@ -870,7 +870,8 @@ def hasTopoSetRegions(fullCaseSetupDict):
     #this returns True when the ansaMesh flow has porous or rotating-MRF regions that therefore
     #need the topoSet workaround. geometry sections are keyed by geomName (e.g. 'POR-...',
     #'MRFG-...') in fullCaseSetupDict
-    if 'ansa' not in fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower():
+    tpl = fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower()
+    if 'ansa' not in tpl and 'stokesmesh' not in tpl:
         return False
     for section in fullCaseSetupDict.keys():
         prefix = section.split('-')[0]
@@ -885,8 +886,9 @@ def createTopoSet(templateLoc,geomDict,fullCaseSetupDict):
     
     #cells inside each closed porous/MRF surface with topoSet and drop them into the cellZone
     #that fvOptions (DarcyForchheimer porosity -> GEOMNAME_INTERNAL) and MRFProperties
-    #(rotating frame -> fluid-GEOMNAME) expect. only relevant for the ansaMesh flow
-    if 'ansa' not in fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower():
+    #(rotating frame -> fluid-GEOMNAME) expect. used for ansaMesh and stokesmesh flows
+    tpl = fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower()
+    if 'ansa' not in tpl and 'stokesmesh' not in tpl:
         return False
 
     #the global inside point (main fluid domain) is outside every porous/MRF region, so it's the

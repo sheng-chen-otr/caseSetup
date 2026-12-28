@@ -83,7 +83,7 @@ def writeMRFG(templateLoc, geomDict,fullCaseSetupDict):
                     try:
                         vertices, faces = readGeomFile(geom)
                         xc, yc, zc, xa, ya, za = find_wheel_axis(vertices, faces)
-                        calcRad = zc - float(fullCaseSetupDict['BC_SETUP']['FRT_WH_CTR'][2]) #wheel contact patch intersection with ground
+                        calcRad = calcLoadedRadius(xc, yc, zc, fullCaseSetupDict) #axle to ground plane below axle
                     except Exception as error:
                         print('ERROR! Unable to calculate coordinates for %s, please check that your geometry is valid or manually input coordinates!' % (geom))
                         print('%s' % (error))
@@ -132,7 +132,18 @@ def writeMRFG(templateLoc, geomDict,fullCaseSetupDict):
             print('\t\t\t\tWheel Center: %s' % (whOrig))
             print('\t\t\t\tWheel Axis: %s' % (whAxis))
             if fullCaseSetupDict[geom.split('.')[0]]['ROT_MRF'][0].lower() == 'true':
-                rotaVel = calcRotaVel(float(fullCaseSetupDict['BC_SETUP']['INLET_MAG'][0]),radius)
+                runCornering = ('CORNERING_SETUP' in fullCaseSetupDict and
+                                fullCaseSetupDict['CORNERING_SETUP']['RUN_CORNERING'][0].lower() == 'true')
+                if runCornering:
+                    omegaSigned, cAxis, cCentre = corneringFrame(fullCaseSetupDict)
+                    whOrigParts = whOrig.split()
+                    dx = float(whOrigParts[0]) - cCentre[0]
+                    dy = float(whOrigParts[1]) - cCentre[1]
+                    localSpeed = abs(omegaSigned) * math.sqrt(dx * dx + dy * dy)
+                    print('\t\t\t\tCornering Local Ground Speed: %1.4f m/s' % (localSpeed))
+                    rotaVel = calcRotaVel(localSpeed, radius)
+                else:
+                    rotaVel = calcRotaVel(float(fullCaseSetupDict['BC_SETUP']['INLET_MAG'][0]), radius)
                 print('\t\t\t\tCalculated Radius: %1.4f m' % (radius))
                 print('\t\t\t\tCalculated Radial Velocity: %1.4f rad/s' % (rotaVel))
                 whVel = str(rotaVel)

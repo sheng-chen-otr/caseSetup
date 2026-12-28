@@ -456,6 +456,7 @@ def buildStokesMeshScript(fullCaseSetupDict, execDir):
         '"$SMBIN/stokesmesh" check . >> log.stokesmeshCheck 2>&1 || true',
         'echo "running stokesmesh layers-seen..."',
         '"$SMBIN/stokesmesh" layers-seen . >> log.layersSeen 2>&1 || true',
+        'if [ -f system/topoSetDict ]; then echo "running topoSet for porous/MRF zones..."; topoSet >> log.topoSet 2>&1; fi',
         'if [ -f system/controlDictSimple ]; then cp system/controlDictSimple system/controlDict; '
         'elif [ -f system/controlDictPiso ]; then cp system/controlDictPiso system/controlDict; '
         'elif [ -f system/controlDictPotential ]; then cp system/controlDictPotential system/controlDict; fi',
