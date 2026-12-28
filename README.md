@@ -349,6 +349,38 @@ internalSetup (`[GLOBAL_SIM_CONTROL] TURB_MODEL`): `laminar` (default), `kOmegaS
 
 the field templates for `createZeroDirectory` are in `zeroTemplates/models/turbulence`: `GEKO`, `SpalartAllmaras`, `SpalartAllmarasDDES`, `SpalartAllmarasIDDES`, `kEpsilon`, `kOmega`, `kOmegaSST`, `kOmegaSSTIDDES`, `laminar`. a new model needs its template there and its name in the model table (`writeSystem.py` for aero, `getTurbulence` in `writeInternal.py` for internal).
 
+When `INIT_K`, `INIT_OMEGA`, or `INIT_NUTILDA` are set to `default`, `writeBoundaries` computes scaled freestream values from `INLET_MAG` and `VISCOSITY` ($Tu = 1\%$, $\nu_t/\nu = 10$, $\tilde{\nu}/\nu = 5$). `lowReynolds` (`wallmodel = low`) uses `nutLowReWallFunction`, `k = 1e-10`, `omegaWallFunction`, `epsilonWallFunction`, and `nuTilda = 0`.
+
+### External Aero StokesMesh (`TEMPLATE_TYPE = stokesmesh`)
+
+External aero cases can use the StokesMesh (`cartesianMesh` + `stokesmesh` CLI) backend instead of `snappyHexMesh` by setting `TEMPLATE_TYPE = stokesmesh` under `[GLOBAL_REFINEMENT]` (no changes required to existing `caseSetup` files):
+
+```ini
+[GEOMETRY]
+GEOM = motorBike.obj.gz,1,5,20,1.2,low
+
+[GLOBAL_REFINEMENT]
+TEMPLATE_TYPE = stokesmesh
+LAYER_TYPE = absolute
+FIRST_LAYER_HEIGHT = 4.726e-5
+```
+
+- `writeStokesMesh.py` builds `constant/triSurface/combined.stl` (domain box tilted to match `DOMAIN_PITCH`/`DOMAIN_ROLL` plus aero wall geometries) and writes `system/meshDict` (`cellSize = BASE_CELL_SIZE / 2^refinement`, wake boxes from `defaultRefinements`, `patchBoundaryLayers` with `maxFirstLayerThickness` when `LAYER_TYPE = absolute`, and `renameBoundary`).
+- Optional `[GLOBAL_REFINEMENT]` keys (with defaults): `SURFACE_CLEAN_MERGE = 1e-4` (`0` skips `surface-clean`), `STOKESMESH_IMPROVE = on`, `STOKESMESH_NON_ORTHO = 65`, `STOKESMESH_SKEWNESS = 3.5`, `STOKESMESH_IMPROVE_PASSES = 5`, `STOKESMESH_JOIN = off`, `STOKESMESH_THREADS = 16`.
+- `meshingScript` auto-discovers binaries (`$STOKESMESH_BIN`, `thirdParty/stokesmesh/bin`, `$FOAM_USER_APPBIN`, or `PATH`) and runs: `surface-clean` → `cartesianMesh` → `improve` → `check` → `layers-seen` → `topoSet` (if `system/topoSetDict` exists for `MRFG`/`POR` zones) → `decomposePar`.
+- For half-domain runs (`SIM_SYM = half`), clip the input geometry to the `y = 0` symmetry plane so `y-max` remains planar.
+- On `MRFG` regions, `writeMRFG` uses `calcLoadedRadius` (pitch/roll/heave-aware) and applies cornering `localSpeed` when `RUN_CORNERING = true`.
+
+### PID Rule Table (`pidRules`)
+
+`pidRules.py` is a pure-stdlib INI rule resolver shared across `snappyHexMesh`, `StokesMesh`, and `ansaMesh` (with legacy `ref_table` fallback in `ansaMesh.py`).
+
+- **Locations:** template defaults in `setupTemplates/<setup>/defaultPidRules`, overridden by an optional `<caseDir>/pidRules` file (prepended so case rules take priority).
+- **Matching:** evaluated top-to-bottom; **first match wins** by PID `prefix` (use `[RULE_DEFAULT]` with an empty `prefix =` last; note `[DEFAULT]` is reserved by Python `configparser`).
+- **Refinement levels:** plain integers (`+1`, `0`, `-1`) are **deltas** relative to the parent `GEOM` row; prefix with `ABSOLUTE` (e.g. `ref_level = ABSOLUTE 9`, `dist_ref = ABSOLUTE (0.02 9) (0.08 8)`) for absolute levels.
+- **Per-rule keys:** `prefix`, `ref_level`, `cell_size`, `dist_ref`, `edge_level_inc`, `layer_type` (`relative` | `absolute`), `layers`, `expansion`, `first_layer_height`, `final_layer_ratio`, `min_layer_thickness`, `wall_model` (`high` | `low` | `ally`), and `bc_type` (`wall` | `slip` | `symmetry` | `rotating` | `porous` | `fan` | `mrf` | `ignore`).
+- When rules are loaded, `caseSetup.py` writes `pidRulesReport.txt` summarizing the resolved settings for every PID, and `StokesMesh` emits one sanitized STL solid per PID (`:`/`%`/etc. replaced with `_`).
+
 ### Cluster Submission
 
 caseSetup writes `meshingScript`, `solveScript`, `exportScript` and `postScript` (and `postMeshScript` if the template has a `postMesh` section) from the selected template's `defaultCluster/slurm/clusterDict`. the template decides the format: Slurm job scripts with `#SBATCH` headers (`local`, `local2606`, `otr`, `otr2606`) or plain bash scripts (`default` and its variants). Slurm only, there's no PBS/SGE.
