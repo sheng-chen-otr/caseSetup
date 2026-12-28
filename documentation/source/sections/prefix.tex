@@ -185,3 +185,31 @@ The \codeword{[GRND-name]} block is exposed automatically the first time each \c
 
 Ground zones also follow the domain's static tilt (\codeword{DOMAIN\_ROLL}/\codeword{DOMAIN\_PITCH}) and, in ride height mode, the per-point heave and tilt calculated for each ride height -- the belt/plate boxes are automatically re-tilted so they stay aligned with the tunnel floor at every ride height point.
 
+\subsection{External Aero StokesMesh}
+Setting \codeword{TEMPLATE_TYPE = stokesmesh} under \codeword{[GLOBAL_REFINEMENT]} selects the StokesMesh (\codeword{cartesianMesh} + \codeword{stokesmesh} CLI) meshing backend instead of \codeword{snappyHexMesh}, with no changes required to existing \codeword{caseSetup} files:
+\begin{lstlisting}
+    [GEOMETRY]
+    GEOM = motorBike.obj.gz,1,5,20,1.2,low
+
+    [GLOBAL_REFINEMENT]
+    TEMPLATE_TYPE = stokesmesh
+    LAYER_TYPE = absolute
+    FIRST_LAYER_HEIGHT = 4.726e-5
+\end{lstlisting}
+\codeword{writeStokesMesh.py} generates \codeword{constant/triSurface/combined.stl} (wind-tunnel box tilted to match \codeword{DOMAIN_PITCH}/\codeword{DOMAIN_ROLL} plus aero wall geometries) and \codeword{system/meshDict}. Optional \codeword{[GLOBAL_REFINEMENT]} keys (with defaults) are \codeword{SURFACE_CLEAN_MERGE = 1e-4} (\codeword{0} disables \codeword{surface-clean}), \codeword{STOKESMESH_IMPROVE = on}, \codeword{STOKESMESH_NON_ORTHO = 65}, \codeword{STOKESMESH_SKEWNESS = 3.5}, \codeword{STOKESMESH_IMPROVE_PASSES = 5}, \codeword{STOKESMESH_JOIN = off}, and \codeword{STOKESMESH_THREADS = 16}.
+
+The generated \codeword{meshingScript} auto-discovers binaries from \codeword{\$STOKESMESH\_BIN}, \codeword{thirdParty/stokesmesh/bin}, \codeword{\$FOAM\_USER\_APPBIN}, or \codeword{PATH}, and runs \codeword{surface-clean} $\rightarrow$ \codeword{cartesianMesh} $\rightarrow$ \codeword{improve} $\rightarrow$ \codeword{check} $\rightarrow$ \codeword{layers-seen} $\rightarrow$ \codeword{topoSet} (when \codeword{system/topoSetDict} exists for \codeword{MRFG}/\codeword{POR} zones) $\rightarrow$ \codeword{decomposePar}. For half-domain runs (\codeword{SIM_SYM = half}), clip the input geometry to the $y = 0$ symmetry plane so \codeword{y-max} stays planar.
+
+For \codeword{MRFG} regions, \codeword{writeMRFG} uses \codeword{calcLoadedRadius} (respecting \codeword{DOMAIN_PITCH}, \codeword{DOMAIN_ROLL} and ride-height heave) and applies the cornering local ground speed when \codeword{RUN_CORNERING = true}.
+
+\subsection{PID Rule Table}
+\codeword{pidRules.py} is a pure-stdlib INI rule resolver shared across \codeword{snappyHexMesh}, StokesMesh, and \codeword{ansaMesh} (with legacy \codeword{ref_table} fallback preserved in \codeword{ansaMesh.py}).
+\begin{itemize}
+    \item \textbf{Locations:} template defaults live in \codeword{setupTemplates/<setup>/defaultPidRules}; an optional case-local \codeword{pidRules} file is prepended so case rules take priority.
+    \item \textbf{Matching:} evaluated top-to-bottom; \textbf{first match wins} by PID \codeword{prefix}. Use \codeword{[RULE_DEFAULT]} with an empty \codeword{prefix =} as the final fallback (avoid \codeword{[DEFAULT]}, which is reserved by Python \codeword{configparser}).
+    \item \textbf{Refinement semantics:} plain integers (e.g. \codeword{+1}, \codeword{0}, \codeword{-1}) are \textbf{deltas} relative to the parent \codeword{GEOM} row. Prefix with \codeword{ABSOLUTE} (e.g. \codeword{ref_level = ABSOLUTE 9}, \codeword{dist_ref = ABSOLUTE (0.02 9) (0.08 8)}) for absolute levels.
+    \item \textbf{Supported keys:} \codeword{prefix}, \codeword{ref_level}, \codeword{cell_size}, \codeword{dist_ref}, \codeword{edge_level_inc}, \codeword{layer_type} (\codeword{relative}/\codeword{absolute}), \codeword{layers}, \codeword{expansion}, \codeword{first_layer_height}, \codeword{final_layer_ratio}, \codeword{min_layer_thickness}, \codeword{wall_model} (\codeword{high}/\codeword{low}/\codeword{ally}), and \codeword{bc_type} (\codeword{wall}, \codeword{slip}, \codeword{symmetry}, \codeword{rotating}, \codeword{porous}, \codeword{fan}, \codeword{mrf}, \codeword{ignore}).
+\end{itemize}
+When rules are loaded, \codeword{caseSetup.py} writes \codeword{pidRulesReport.txt} summarizing the resolved settings for every PID, and StokesMesh emits one sanitized STL solid per PID (non-\codeword{[A-Za-z0-9_-]} characters replaced with \codeword{_}).
+
+
