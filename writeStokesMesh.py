@@ -41,6 +41,7 @@ import sys
 import numpy as np
 
 import geometryIO
+import pidRules
 from setupCore import stripExt
 
 
@@ -175,8 +176,12 @@ def _write_ascii_stl_solid(fh, name, tris):
     fh.write('endsolid %s\n' % name)
 
 
-def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath):
-    """Build combined multi-solid ASCII STL (domain box + aero geometries)."""
+def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False):
+    """Build combined multi-solid ASCII STL (domain box + aero geometries).
+
+    When ``pidSplitting=True``, emits one sanitized STL solid per PID (needed
+    for per-PID layers/sizing/BCs from pidRules).
+    """
     minX, minY, minZ, maxX, maxY, maxZ, _ = computeDomainBounds(fullCaseSetupDict)
     bc = fullCaseSetupDict['BC_SETUP']
     refCor = np.array([float(v) for v in bc['REFCOR'][:3]], dtype=np.float64)
@@ -223,16 +228,25 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath):
                 sys.exit('ERROR! TriSurface %s not found at %s!' % (geom, srcPath))
             scale = float(meta['scale'])
             trisByPid = geometryIO.readSurfaceTriangles(srcPath)
-            parts = [t for t in trisByPid.values() if len(t) > 0]
-            if not parts:
+            nonEmpty = {pid: t for pid, t in trisByPid.items() if len(t) > 0}
+            if not nonEmpty:
                 print('\t\tWARNING! No triangles found in %s, skipping.' % geom)
                 continue
-            tris = np.concatenate(parts, axis=0)
-            if abs(scale - 1.0) > 1e-12:
-                tris = tris * scale
-            _write_ascii_stl_solid(fh, geomName, tris)
-            included.append(geomName)
-            print('\t\tStokesMesh: added solid %s (%d tris)' % (geomName, len(tris)))
+            if pidSplitting:
+                for pid, tris in nonEmpty.items():
+                    if abs(scale - 1.0) > 1e-12:
+                        tris = tris * scale
+                    solidName = pidRules.sanitize_pid_name(pid) if pid else pidRules.sanitize_pid_name(geomName)
+                    _write_ascii_stl_solid(fh, solidName, tris)
+                    included.append(solidName)
+                    print('\t\tStokesMesh: added PID solid %s (%d tris)' % (solidName, len(tris)))
+            else:
+                tris = np.concatenate(list(nonEmpty.values()), axis=0)
+                if abs(scale - 1.0) > 1e-12:
+                    tris = tris * scale
+                _write_ascii_stl_solid(fh, geomName, tris)
+                included.append(geomName)
+                print('\t\tStokesMesh: added solid %s (%d tris)' % (geomName, len(tris)))
 
     print('\t\tWrote combined STL: %s (%d aero solids)' % (outPath, len(included)))
     return included
@@ -270,8 +284,13 @@ def _load_wake_boxes(templateLoc, fullCaseSetupDict, baseCellSize):
     return boxes
 
 
-def writeStokesMeshDict(geomDict, fullCaseSetupDict, templateLoc, outputPath='system/meshDict'):
-    """Write system/meshDict for StokesMesh cartesianMesh external aero runs."""
+def writeStokesMeshDict(geomDict, fullCaseSetupDict, templateLoc, outputPath='system/meshDict', resolvedPids=None):
+    """Write system/meshDict for StokesMesh cartesianMesh external aero runs.
+
+    When ``resolvedPids`` (list of dicts from ``pidRules.resolve_pid``) is
+    provided, emits per-PID ``localRefinement``, ``patchBoundaryLayers``, and
+    ``renameBoundary`` entries; otherwise falls back to file-level ``geomDict``.
+    """
     cfg = getStokesMeshConfig(fullCaseSetupDict)
     bc = fullCaseSetupDict['BC_SETUP']
     ref = fullCaseSetupDict['GLOBAL_REFINEMENT']
@@ -287,30 +306,52 @@ def writeStokesMeshDict(geomDict, fullCaseSetupDict, templateLoc, outputPath='sy
     patchRenameLines = []
     minCellSize = baseCellSize
 
-    for geom, meta in geomDict.items():
-        geomName = stripExt(geom)
-        if geomName.split('-')[0] in _NON_WALL_PREFIXES:
-            continue
-        refLevel = int(meta['refinement'])
-        cellSize = baseCellSize / (2.0 ** refLevel)
-        minCellSize = min(minCellSize, cellSize)
-        localRefLines.append('    "%s"\n    {\n        cellSize %.6g;\n    }' % (geomName, cellSize))
+    if resolvedPids:
+        for row in resolvedPids:
+            if row['bc_type'] == 'ignore':
+                continue
+            name = row['safe_name']
+            cellSize = float(row['cell_size_m'])
+            minCellSize = min(minCellSize, cellSize)
+            localRefLines.append('    "%s"\n    {\n        cellSize %.6g;\n    }' % (name, cellSize))
+            if row['layers'] > 0:
+                block = [
+                    '        "%s"' % name,
+                    '        {',
+                    '            nLayers %d;' % int(row['layers']),
+                    '            thicknessRatio %.6g;' % float(row['expansion']),
+                ]
+                if row['layer_type'] == 'absolute' and row['first_layer_height']:
+                    block.append('            maxFirstLayerThickness %.6g;' % float(row['first_layer_height']))
+                block.append('        }')
+                patchLayerLines.append('\n'.join(block))
+            ofType = 'symmetryPlane' if row['bc_type'] == 'symmetry' else ('patch' if row['bc_type'] in ('fan', 'porous', 'mrf') else 'wall')
+            patchRenameLines.append('        "%s" { type %s; newName %s; }' % (name, ofType, name))
+    else:
+        for geom, meta in geomDict.items():
+            geomName = stripExt(geom)
+            if geomName.split('-')[0] in _NON_WALL_PREFIXES:
+                continue
+            refLevel = int(meta['refinement'])
+            cellSize = baseCellSize / (2.0 ** refLevel)
+            minCellSize = min(minCellSize, cellSize)
+            localRefLines.append('    "%s"\n    {\n        cellSize %.6g;\n    }' % (geomName, cellSize))
 
-        nLayers = int(meta['layers'])
-        if nLayers > 0:
-            expRatio = float(meta['expansion'])
-            block = [
-                '        "%s"' % geomName,
-                '        {',
-                '            nLayers %d;' % nLayers,
-                '            thicknessRatio %.6g;' % expRatio,
-            ]
-            if layerType == 'absolute' and firstLayerHeight > 0.0:
-                block.append('            maxFirstLayerThickness %.6g;' % firstLayerHeight)
-            block.append('        }')
-            patchLayerLines.append('\n'.join(block))
+            nLayers = int(meta['layers'])
+            if nLayers > 0:
+                expRatio = float(meta['expansion'])
+                block = [
+                    '        "%s"' % geomName,
+                    '        {',
+                    '            nLayers %d;' % nLayers,
+                    '            thicknessRatio %.6g;' % expRatio,
+                ]
+                if layerType == 'absolute' and firstLayerHeight > 0.0:
+                    block.append('            maxFirstLayerThickness %.6g;' % firstLayerHeight)
+                block.append('        }')
+                patchLayerLines.append('\n'.join(block))
 
-        patchRenameLines.append('        "%s" { type wall; newName %s; }' % (geomName, geomName))
+            patchRenameLines.append('        "%s" { type wall; newName %s; }' % (geomName, geomName))
 
     wakeLines = []
     for name, centre, length, cellSize in _load_wake_boxes(templateLoc, fullCaseSetupDict, baseCellSize):

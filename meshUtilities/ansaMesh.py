@@ -655,8 +655,20 @@ def createOctree2(fullCaseSetupDict,geomDict):
     saveAnsa(case)
 
 def getPIDRefTable(refTablePath,baseSize):
+    #prefer pidRules (case-local or template defaultPidRules); fall back to legacy ref_table
+    try:
+        import pidRules
+        caseDir = os.getcwd()
+        tplLoc = globals().get('templateLoc')
+        rules = pidRules.load_pid_rules(templateLoc=tplLoc, caseDir=caseDir)
+    except Exception:
+        rules = []
+    if rules:
+        print('\t\tUsing pidRules (%d rules) for PID sizing!' % len(rules))
+        return {'__pidRules__': rules, '__baseSize__': baseSize}
+
     #geomMparfile = readMparFile(os.path.join(ansaTemplateLoc,'octree_geom.ansa_mpar'))
-    print('\t\tImporting PID refinement tables!')
+    print('\t\tImporting PID refinement tables (legacy fallback)!')
     with open(refTablePath, "r") as data:
         refTable = ast.literal_eval(data.read())
     

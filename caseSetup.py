@@ -32,6 +32,8 @@ from writeSystem import *
 from utilities import *
 from writeConstant import *
 from writeScripts import *
+import pidRules
+import geometryIO
 import writeStokesMesh
 import shutil
 import gzip
@@ -289,6 +291,28 @@ def resolveFanGeometry(geom, geomDict, fullCaseSetupDict):
           (fanName, setup['FAN_CENTER'], setup['FAN_DIRECTION'], setup['FAN_DIAMETER'][0]))
 
 
+def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules):
+    baseCellSize = float(fullCaseSetupDict['BC_SETUP']['BASE_CELL_SIZE'][0])
+    globalRef = fullCaseSetupDict.get('GLOBAL_REFINEMENT', {})
+    skipPrefixes = ('SMP', 'GRND', 'REF', 'REFX', 'IDOM', 'POR', 'MRFG', 'FAN')
+    resolved = []
+    for geom, meta in geomDict.items():
+        geomName = stripExt(geom)
+        if geomName.split('-')[0] in skipPrefixes:
+            continue
+        srcPath = os.path.join(triDir, geom)
+        if os.path.isfile(srcPath):
+            pids = geometryIO.readSurfacePIDs(srcPath)
+        else:
+            pids = []
+        if not pids:
+            resolved.append(pidRules.resolve_pid(geomName, meta, rules, baseCellSize, globalRef))
+        else:
+            for pid in pids:
+                resolved.append(pidRules.resolve_pid(pid, meta, rules, baseCellSize, globalRef))
+    return resolved
+
+
 #writes to snappyHexMeshDict
 def writeSnappy(geomDict,fullCaseSetupDict):
     print('\n\tPreparing geometry for writing to snappyHexMeshDict...')
@@ -303,14 +327,24 @@ def writeSnappy(geomDict,fullCaseSetupDict):
         print('\t\tsystem directory not found, creating!')
         os.makedirs(systemDir, exist_ok=True)
     print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
+    triDir = os.path.join(path, case, 'constant', 'triSurface')
+    rules = pidRules.load_pid_rules(templateLoc=templateLoc, caseDir=os.path.join(path, case))
+    resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules) if rules else []
+    if resolvedPids:
+        reportPath = os.path.join(path, case, 'pidRulesReport.txt')
+        with open(reportPath, 'w') as rf:
+            rf.write(pidRules.format_pid_report(resolvedPids))
+        print('\t\tWrote PID rules report: %s (%d PIDs)' % (reportPath, len(resolvedPids)))
+
     if writeStokesMesh.isStokesMesh(fullCaseSetupDict):
         print('\t\tUsing StokesMesh (cartesianMesh)!')
-        triDir = os.path.join(path, case, 'constant', 'triSurface')
         outStl = os.path.join(triDir, 'combined.stl')
-        writeStokesMesh.buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outStl)
+        usePidSplit = bool(resolvedPids)
+        writeStokesMesh.buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outStl, pidSplitting=usePidSplit)
         writeStokesMesh.writeStokesMeshDict(
             geomDict, fullCaseSetupDict, templateLoc,
             outputPath=os.path.join(systemDir, 'meshDict'),
+            resolvedPids=resolvedPids if usePidSplit else None,
         )
         return geomDict, fullCaseSetupDict
     if 'ansa' in snappyTemplate.lower():

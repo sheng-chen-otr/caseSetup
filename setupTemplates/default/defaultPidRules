@@ -1,0 +1,116 @@
+# Default PID rule table for external aero (snappyHexMesh, StokesMesh, ansaMesh, caseProperties).
+#
+# Matching:
+#   - Evaluated top-to-bottom; FIRST MATCH WINS.
+#   - Matches PID name by `prefix` (empty prefix matches everything; put [RULE_DEFAULT] last).
+#   - `ref_level` defaults to a DELTA relative to the parent GEOM row's refinement level.
+#     Prefix with ABSOLUTE (e.g. `ref_level = ABSOLUTE 9`) for an absolute level.
+#   - `dist_ref` uses `(dist_m level)` pairs (deltas by default, or `ABSOLUTE (dist_m level)`).
+#   - `layer_type`: `relative` (uses final_layer_ratio) or `absolute` (uses first_layer_height [m]).
+#   - `bc_type`: wall | slip | symmetry | rotating | porous | fan | mrf | ignore.
+#   - Override per case by placing a `pidRules` file in the case directory.
+
+[GEOMA]
+prefix              = GEOMA
+ref_level           = +1
+cell_size           = inherit
+dist_ref            = (0.03 +1) (0.10 0)
+edge_level_inc      = inherit
+layer_type          = absolute
+layers              = 20
+expansion           = 1.2
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = 1e-6
+wall_model          = low
+bc_type             = wall
+
+[GEOMB]
+prefix              = GEOMB
+ref_level           = 0
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = relative
+layers              = 5
+expansion           = 1.2
+first_layer_height  = inherit
+final_layer_ratio   = 0.3
+min_layer_thickness = 1e-6
+wall_model          = high
+bc_type             = wall
+
+[ROTA]
+prefix              = ROTA
+ref_level           = inherit
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = inherit
+layers              = inherit
+expansion           = inherit
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = inherit
+wall_model          = ally
+bc_type             = rotating
+
+[POR]
+prefix              = POR
+ref_level           = inherit
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = relative
+layers              = 0
+expansion           = 1.0
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = inherit
+wall_model          = high
+bc_type             = porous
+
+[FAN]
+prefix              = FAN
+ref_level           = inherit
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = relative
+layers              = 0
+expansion           = 1.0
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = inherit
+wall_model          = high
+bc_type             = fan
+
+[MRFG]
+prefix              = MRFG
+ref_level           = inherit
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = relative
+layers              = 0
+expansion           = 1.0
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = inherit
+wall_model          = high
+bc_type             = mrf
+
+[RULE_DEFAULT]
+prefix              =
+ref_level           = inherit
+cell_size           = inherit
+dist_ref            = inherit
+edge_level_inc      = inherit
+layer_type          = inherit
+layers              = inherit
+expansion           = inherit
+first_layer_height  = inherit
+final_layer_ratio   = inherit
+min_layer_thickness = inherit
+wall_model          = inherit
+bc_type             = wall
