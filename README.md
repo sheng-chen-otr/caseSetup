@@ -379,7 +379,7 @@ FIRST_LAYER_HEIGHT = 4.726e-5
 - **Matching:** evaluated top-to-bottom; **first match wins** by PID `prefix` (use `[RULE_DEFAULT]` with an empty `prefix =` last; note `[DEFAULT]` is reserved by Python `configparser`).
 - **Refinement levels:** plain integers (`+1`, `0`, `-1`) are **deltas** relative to the parent `GEOM` row; prefix with `ABSOLUTE` (e.g. `ref_level = ABSOLUTE 9`, `dist_ref = ABSOLUTE (0.02 9) (0.08 8)`) for absolute levels.
 - **Per-rule keys:** `prefix`, `ref_level`, `cell_size`, `dist_ref`, `edge_level_inc`, `layer_type` (`relative` | `absolute`), `layers`, `expansion`, `first_layer_height`, `final_layer_ratio`, `min_layer_thickness`, `wall_model` (`high` | `low` | `ally`), and `bc_type` (`wall` | `slip` | `symmetry` | `rotating` | `porous` | `fan` | `mrf` | `ignore`).
-- When rules are loaded, `caseSetup.py` writes `pidRulesReport.txt` summarizing the resolved settings for every PID, and `StokesMesh` emits one sanitized STL solid per PID (`:`/`%`/etc. replaced with `_`).
+- When rules are loaded, `caseSetup.py` writes `pidRulesReport.txt` summarizing the resolved settings for every PID, `StokesMesh` emits one sanitized STL solid per PID (`:`/`%`/etc. replaced with `_`), and `snappyHexMesh` appends matched per-PID overrides (excluding `RULE_DEFAULT`/`NONE`/`ignore`) into `system/snappyRefinementDict` (`level`, `patchInfo`), `layers` (`nSurfaceLayers -1` when `layers = 0`), and `refinementRegions` (`mode distance`).
 
 ### Cluster Submission
 
