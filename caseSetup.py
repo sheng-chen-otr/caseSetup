@@ -313,6 +313,52 @@ def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules):
     return resolved
 
 
+def _apply_pid_rules_to_snappy(resolvedPids, snappyRefPath, snappyDict):
+    """Inject matched pidRules entries into snappyRefinementDict and snappyDict."""
+    refEntries = []
+    seen = set()
+    for row in resolvedPids:
+        if row['matched_rule'] in ('RULE_DEFAULT', 'NONE'):
+            continue
+        if row['bc_type'] == 'ignore':
+            continue
+        rawPid = row['pid']
+        if rawPid in seen:
+            continue
+        seen.add(rawPid)
+        # Escape regex metacharacters except word/dash/underscore chars
+        pidPattern = '.*%s.*' % re.escape(rawPid)
+        # OpenFOAM refinementSurfaces -> patchInfo rejects constraint types (symmetry/cyclic)
+        patchType = 'patch' if row['bc_type'] in ('fan', 'porous', 'mrf', 'symmetry') else 'wall'
+        lvl = int(row['ref_level'])
+        refEntries.append(
+            '\t\t"%s"\n'
+            '\t\t{\n'
+            '\t\t    level (%d %d);\n'
+            '\t\t    patchInfo\n'
+            '\t\t    {\n'
+            '\t\t        type %s;\n'
+            '\t\t    }\n'
+            '\t\t}\n' % (pidPattern, lvl, lvl, patchType)
+        )
+        nLayers = int(row['layers'])
+        layerVal = nLayers if nLayers > 0 else -1
+        snappyDict['LAYERS'].append(
+            '\t"%s" {nSurfaceLayers %d; expansionRatio %.6g;}\n'
+            % (pidPattern, layerVal, float(row['expansion']))
+        )
+        if row['dist_ref']:
+            distStr = ' '.join('(%.6g %d)' % (d, l) for d, l in row['dist_ref'])
+            snappyDict['REFINEMENT_REGIONS'].append(
+                '\t"%s" {mode distance; levels (%s);}\n' % (pidPattern, distStr)
+            )
+    if refEntries:
+        with open(snappyRefPath, 'a') as rf:
+            rf.write('\n// --- pidRules per-PID overrides ---\n')
+            rf.write(''.join(refEntries))
+        print('\t\tApplied %d pidRules overrides to snappyRefinementDict / snappyHexMeshDict' % len(refEntries))
+
+
 #writes to snappyHexMeshDict
 def writeSnappy(geomDict,fullCaseSetupDict):
     print('\n\tPreparing geometry for writing to snappyHexMeshDict...')
@@ -734,6 +780,14 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     else:
         sys.exit('ERROR! %s is an invalid wake refinement configuration!\n\tMake sure %s exists!' % (wakeRefType,wakeRefConfigPath))
         
+    #apply matched pidRules overrides for snappyHexMesh
+    if resolvedPids:
+        _apply_pid_rules_to_snappy(
+            resolvedPids,
+            os.path.join(systemDir, 'snappyRefinementDict'),
+            snappyDict,
+        )
+
     #writing to snappyHexMeshDict
     print('\t\tWriting to snappyHexMeshDict:')
     search_and_replace("%s/%s/system/snappyHexMeshDict" % (path,case),

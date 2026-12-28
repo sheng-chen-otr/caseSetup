@@ -146,3 +146,40 @@ def test_stokesmesh_per_pid_solids_and_meshdict():
         assert 'nLayers 5;' in md
     finally:
         shutil.rmtree(tmp)
+
+
+def test_snappy_per_pid_overrides():
+    import caseSetup
+    tpl = os.path.join(ROOT, 'setupTemplates', 'default')
+    tmp = tempfile.mkdtemp()
+    try:
+        refPath = os.path.join(tmp, 'snappyRefinementDict')
+        with open(refPath, 'w') as f:
+            f.write('// base template\n')
+        rules = pidRules.load_pid_rules(templateLoc=tpl)
+        resolved = [
+            pidRules.resolve_pid('GEOMA-fw', _base_meta(), rules, 0.8, _global_ref()),
+            pidRules.resolve_pid('GEOMB-floor', _base_meta(), rules, 0.8, _global_ref()),
+            pidRules.resolve_pid('POR-rad', _base_meta(), rules, 0.8, _global_ref()),
+            pidRules.resolve_pid('unmatched_part', _base_meta(), rules, 0.8, _global_ref()),
+        ]
+        snappyDict = {'LAYERS': [], 'REFINEMENT_REGIONS': []}
+        caseSetup._apply_pid_rules_to_snappy(resolved, refPath, snappyDict)
+        with open(refPath) as f:
+            refTxt = f.read()
+        assert '".*GEOMA\\-fw.*"' in refTxt
+        assert 'level (8 8);' in refTxt
+        assert '".*POR\\-rad.*"' in refTxt
+        assert 'type patch;' in refTxt
+        assert 'unmatched_part' not in refTxt
+
+        layersTxt = ''.join(snappyDict['LAYERS'])
+        assert 'nSurfaceLayers 20;' in layersTxt
+        assert 'nSurfaceLayers 5;' in layersTxt
+        assert 'nSurfaceLayers -1;' in layersTxt  # POR-rad has layers=0 -> -1 in snappy
+        assert 'unmatched_part' not in layersTxt
+
+        regionsTxt = ''.join(snappyDict['REFINEMENT_REGIONS'])
+        assert 'levels ((0.03 8) (0.1 7));' in regionsTxt
+    finally:
+        shutil.rmtree(tmp)
