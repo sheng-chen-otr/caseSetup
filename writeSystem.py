@@ -503,14 +503,6 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
                  'ROTA':'GEOM_NAME{category wall; type noSlip; patches ("GEOM_NAME.*"); options {wallFunction WALL_MODEL; motion rotating;} values {type rotatingWallVelocity;origin (WH_ORIG); axis (WH_AXIS); rotVel WH_VEL; $:initialConditions;}}',
                  'MOVG':'GEOM_NAME{category wall; type noSlip; patches ("GEOM_NAME.*"); options {wallFunction WALL_MODEL; motion stationary;} values {$:initialConditions;}}'
                 }
-    initDict = {'U':{'default':'uniform (INLET_VECTOR);'},
-                'p':{'default':'p uniform 0;','userinput':'p uniform INIT_P;','csname':'INIT_P'},
-                'k':{'default':'k uniform 0.24;','userinput':'k uniform INIT_K;','csname':'INIT_K'},
-                'omega':{'default':'omega uniform 1.78;','userinput':'omega uniform INIT_OMEGA;','csname':'INIT_OMEGA'},
-                'nut':{'default':'nut uniform 0;','userinput':'nut uniform INIT_NUT;','csname':'INIT_NUT'},
-                'nuTilda':{'default':'nuTilda uniform 0.05;','userinput':'nuTilda uniform INIT_NUTILDA;','csname':'INIT_NUTILDA'}
-                }
-    
     initStringArray = []
     #creating initial conditions
     print('\t\tCreating initial conditions:')
@@ -518,6 +510,27 @@ def writeBoundaries(templateLoc,geomDict,fullCaseSetupDict):
     yaw = fullCaseSetupDict['BC_SETUP']['YAW']
     sim_sym = fullCaseSetupDict['GLOBAL_SIM_CONTROL']['SIM_SYM']
     pitch = float(fullCaseSetupDict['BC_SETUP']['DOMAIN_PITCH'][0])
+
+    # Compute physically scaled freestream turbulence defaults (Tu = 1%, nut/nu = 10, nuTilda/nu = 5)
+    uInfMag = float(inletMag[0])
+    matNuRaw = fullCaseSetupDict.get('GLOBAL_MATERIAL', {}).get('VISCOSITY', ['default'])[0]
+    try:
+        nuVal = 1.51e-5 if str(matNuRaw).strip().lower() == 'default' else float(matNuRaw)
+    except (ValueError, TypeError):
+        nuVal = 1.51e-5
+    tu = 0.01
+    nutRatio = 10.0
+    defaultK = max(1.5 * (uInfMag * tu) ** 2, 1e-10)
+    defaultOmega = max(defaultK / (nuVal * nutRatio), 1e-6)
+    defaultNuTilda = max(5.0 * nuVal, 1e-10)
+
+    initDict = {'U':{'default':'uniform (INLET_VECTOR);'},
+                'p':{'default':'p uniform 0;','userinput':'p uniform INIT_P;','csname':'INIT_P'},
+                'k':{'default':'k uniform %.6g;' % defaultK,'userinput':'k uniform INIT_K;','csname':'INIT_K'},
+                'omega':{'default':'omega uniform %.6g;' % defaultOmega,'userinput':'omega uniform INIT_OMEGA;','csname':'INIT_OMEGA'},
+                'nut':{'default':'nut uniform 0;','userinput':'nut uniform INIT_NUT;','csname':'INIT_NUT'},
+                'nuTilda':{'default':'nuTilda uniform %.6g;' % defaultNuTilda,'userinput':'nuTilda uniform INIT_NUTILDA;','csname':'INIT_NUTILDA'}
+                }
     if sim_sym[0].lower() == 'half':
         inletVec = velVector(float(inletMag[0]),0,pitch)
     else:

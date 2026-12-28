@@ -89,17 +89,17 @@ wallFunction
         k
         {
             type        fixedValue;
-            value       uniform 0;
+            value       uniform 1e-10;
         }
         epsilon
         {
-            type        fixedValue;
-            value       uniform 1e-8;
+            type        epsilonWallFunction;
+            value       ${:VALUE.epsilon};
         }
         omega
         {
-            type        fixedValue;
-            value       uniform 1e-8;
+            type        omegaWallFunction;
+            value       ${:VALUE.omega};
         }
         
         nuTilda
