@@ -37,6 +37,7 @@ import configparser
 import math
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -189,13 +190,14 @@ def _write_ascii_stl_solid(fh, name, tris):
     fh.write('endsolid %s\n' % name)
 
 
-def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False, preloadedTris=None):
+def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False, preloadedTris=None, verbose=False):
     """Build combined multi-solid ASCII STL (domain box + aero geometries).
 
     When ``pidSplitting=True``, emits one sanitized STL solid per PID (needed
     for per-PID layers/sizing/BCs from pidRules). ``preloadedTris`` optionally
     maps geometry filename -> ``{pid: ndarray}`` to avoid reading files twice.
     """
+    tStart = time.perf_counter()
     minX, minY, minZ, maxX, maxY, maxZ, _ = computeDomainBounds(fullCaseSetupDict)
     bc = fullCaseSetupDict['BC_SETUP']
     refCor = np.array([float(v) for v in bc['REFCOR'][:3]], dtype=np.float64)
@@ -251,20 +253,32 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitt
                 continue
             if pidSplitting:
                 for pid, tris in nonEmpty.items():
+                    tSolid = time.perf_counter()
                     if abs(scale - 1.0) > 1e-12:
                         tris = tris * scale
                     solidName = pidRules.sanitize_pid_name(pid) if pid else pidRules.sanitize_pid_name(geomName)
                     _write_ascii_stl_solid(fh, solidName, tris)
                     included.append(solidName)
-                    print('\t\tStokesMesh: added PID solid %s (%d tris)' % (solidName, len(tris)))
+                    if verbose:
+                        print('\t\t[verbose] Wrote PID solid %-35s (%d tris) in %.2f s'
+                              % (solidName, len(tris), time.perf_counter() - tSolid), flush=True)
+                    else:
+                        print('\t\tStokesMesh: added PID solid %s (%d tris)' % (solidName, len(tris)))
             else:
+                tSolid = time.perf_counter()
                 tris = np.concatenate(list(nonEmpty.values()), axis=0)
                 if abs(scale - 1.0) > 1e-12:
                     tris = tris * scale
                 _write_ascii_stl_solid(fh, geomName, tris)
                 included.append(geomName)
-                print('\t\tStokesMesh: added solid %s (%d tris)' % (geomName, len(tris)))
+                if verbose:
+                    print('\t\t[verbose] Wrote solid %-35s (%d tris) in %.2f s'
+                          % (geomName, len(tris), time.perf_counter() - tSolid), flush=True)
+                else:
+                    print('\t\tStokesMesh: added solid %s (%d tris)' % (geomName, len(tris)))
 
+    if verbose:
+        print('\t\t[verbose] Total combined STL build time: %.2f s' % (time.perf_counter() - tStart), flush=True)
     print('\t\tWrote combined STL: %s (%d aero solids)' % (outPath, len(included)))
     return included
 

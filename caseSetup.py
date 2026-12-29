@@ -38,6 +38,7 @@ import writeStokesMesh
 import shutil
 import gzip
 import multiprocessing
+import time
 import setupCore
 from setupCore import __version__
 
@@ -91,6 +92,8 @@ parser.add_argument("--gsheetPrep", action="store_true",
                          'ride-height children, if any, in parent-then-child order) with the setup-time '
                          'values already known (velocity, yaw, density, symmetry, wheelbase), without '
                          'touching result columns. Intended to run before the case is submitted.')
+parser.add_argument('-v', '--verbose', action='store_true',
+                    help='Print per-file timing and progress details (PID scan, geometry load, STL build).')
 args = parser.parse_args()
 CONTROLDICT = args.controlDict
 NEWCS = args.new
@@ -294,7 +297,7 @@ def resolveFanGeometry(geom, geomDict, fullCaseSetupDict):
 from concurrent.futures import ThreadPoolExecutor
 
 
-def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=None):
+def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=None, verbose=False):
     baseCellSize = float(fullCaseSetupDict['BC_SETUP']['BASE_CELL_SIZE'][0])
     globalRef = fullCaseSetupDict.get('GLOBAL_REFINEMENT', {})
     skipPrefixes = ('SMP', 'GRND', 'REF', 'REFX', 'IDOM', 'POR', 'MRFG', 'FAN')
@@ -306,18 +309,28 @@ def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris
             continue
         work.append((geom, geomName, meta, os.path.join(triDir, geom)))
 
+    tStart = time.perf_counter()
     def _read_pids(item):
         geom, geomName, meta, srcPath = item
+        t0 = time.perf_counter()
         if preloadedTris is not None and geom in preloadedTris:
             pids = [p for p, t in preloadedTris[geom].items() if p and len(t) > 0]
+            src = 'preloaded'
         elif os.path.isfile(srcPath):
             pids = geometryIO.readSurfacePIDs(srcPath)
+            src = 'disk'
         else:
             pids = []
+            src = 'missing'
+        if verbose:
+            print('\t\t[verbose] PID scan %-35s -> %3d PIDs (%s) in %.2f s'
+                  % (geom, len(pids), src, time.perf_counter() - t0), flush=True)
         return geom, geomName, meta, pids
 
     if len(work) > 1 and preloadedTris is None:
         maxWorkers = min(len(work), os.cpu_count() or 1)
+        if verbose:
+            print('\t\t[verbose] Scanning PIDs for %d files across %d threads...' % (len(work), maxWorkers), flush=True)
         with ThreadPoolExecutor(max_workers=maxWorkers) as pool:
             scanned = list(pool.map(_read_pids, work))
     else:
@@ -330,10 +343,13 @@ def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris
         else:
             for pid in pids:
                 resolved.append(pidRules.resolve_pid(pid, meta, rules, baseCellSize, globalRef))
+    if verbose:
+        print('\t\t[verbose] Total PID resolve time: %.2f s (%d PIDs)'
+              % (time.perf_counter() - tStart, len(resolved)), flush=True)
     return resolved
 
 
-def _preload_surface_triangles(geomDict, triDir):
+def _preload_surface_triangles(geomDict, triDir, verbose=False):
     skipPrefixes = ('SMP', 'GRND', 'REF', 'REFX', 'IDOM', 'POR', 'MRFG', 'FAN')
     work = []
     for geom in geomDict:
@@ -345,14 +361,30 @@ def _preload_surface_triangles(geomDict, triDir):
             work.append((geom, srcPath))
     if not work:
         return {}
+    tStart = time.perf_counter()
     def _load_one(item):
         geom, srcPath = item
-        return geom, geometryIO.readSurfaceTriangles(srcPath)
+        t0 = time.perf_counter()
+        if verbose:
+            mb = os.path.getsize(srcPath) / (1024.0 * 1024.0)
+            print('\t\t[verbose] Loading triangles %-35s (%.1f MB)...' % (geom, mb), flush=True)
+        trisByPid = geometryIO.readSurfaceTriangles(srcPath)
+        if verbose:
+            nTris = sum(len(t) for t in trisByPid.values())
+            print('\t\t[verbose] Loaded  %-35s: %d PIDs, %d tris in %.2f s'
+                  % (geom, len(trisByPid), nTris, time.perf_counter() - t0), flush=True)
+        return geom, trisByPid
     if len(work) > 1:
         maxWorkers = min(len(work), os.cpu_count() or 1)
+        if verbose:
+            print('\t\t[verbose] Preloading %d geometry files across %d threads...' % (len(work), maxWorkers), flush=True)
         with ThreadPoolExecutor(max_workers=maxWorkers) as pool:
-            return dict(pool.map(_load_one, work))
-    return dict(_load_one(item) for item in work)
+            result = dict(pool.map(_load_one, work))
+    else:
+        result = dict(_load_one(item) for item in work)
+    if verbose:
+        print('\t\t[verbose] Total geometry preload time: %.2f s' % (time.perf_counter() - tStart), flush=True)
+    return result
 
 
 def _apply_pid_rules_to_snappy(resolvedPids, snappyRefPath, snappyDict):
@@ -418,8 +450,9 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     triDir = os.path.join(path, case, 'constant', 'triSurface')
     rules = pidRules.load_pid_rules(templateLoc=templateLoc, caseDir=os.path.join(path, case))
     useStokes = writeStokesMesh.isStokesMesh(fullCaseSetupDict)
-    preloadedTris = _preload_surface_triangles(geomDict, triDir) if useStokes else None
-    resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=preloadedTris) if rules else []
+    verbose = bool(getattr(args, 'verbose', False))
+    preloadedTris = _preload_surface_triangles(geomDict, triDir, verbose=verbose) if useStokes else None
+    resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=preloadedTris, verbose=verbose) if rules else []
     if resolvedPids:
         reportPath = os.path.join(path, case, 'pidRulesReport.txt')
         with open(reportPath, 'w') as rf:
@@ -432,7 +465,7 @@ def writeSnappy(geomDict,fullCaseSetupDict):
         usePidSplit = bool(resolvedPids)
         writeStokesMesh.buildCombinedAeroStl(
             geomDict, fullCaseSetupDict, triDir, outStl,
-            pidSplitting=usePidSplit, preloadedTris=preloadedTris,
+            pidSplitting=usePidSplit, preloadedTris=preloadedTris, verbose=verbose,
         )
         writeStokesMesh.writeStokesMeshDict(
             geomDict, fullCaseSetupDict, templateLoc,
