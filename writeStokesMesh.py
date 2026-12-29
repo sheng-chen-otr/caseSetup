@@ -176,11 +176,12 @@ def _write_ascii_stl_solid(fh, name, tris):
     fh.write('endsolid %s\n' % name)
 
 
-def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False):
+def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False, preloadedTris=None):
     """Build combined multi-solid ASCII STL (domain box + aero geometries).
 
     When ``pidSplitting=True``, emits one sanitized STL solid per PID (needed
-    for per-PID layers/sizing/BCs from pidRules).
+    for per-PID layers/sizing/BCs from pidRules). ``preloadedTris`` optionally
+    maps geometry filename -> ``{pid: ndarray}`` to avoid reading files twice.
     """
     minX, minY, minZ, maxX, maxY, maxZ, _ = computeDomainBounds(fullCaseSetupDict)
     bc = fullCaseSetupDict['BC_SETUP']
@@ -227,7 +228,10 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitt
             if not os.path.isfile(srcPath):
                 sys.exit('ERROR! TriSurface %s not found at %s!' % (geom, srcPath))
             scale = float(meta['scale'])
-            trisByPid = geometryIO.readSurfaceTriangles(srcPath)
+            if preloadedTris is not None and geom in preloadedTris:
+                trisByPid = preloadedTris[geom]
+            else:
+                trisByPid = geometryIO.readSurfaceTriangles(srcPath)
             nonEmpty = {pid: t for pid, t in trisByPid.items() if len(t) > 0}
             if not nonEmpty:
                 print('\t\tWARNING! No triangles found in %s, skipping.' % geom)

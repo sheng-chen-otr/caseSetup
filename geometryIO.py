@@ -32,8 +32,13 @@ Rules enforced here (matching the production ``load_obj`` reader in utilities):
   * ASCII STL vertices are lines whose first token is ``vertex``.
 """
 import gzip
+import re
 
 import numpy as np
+
+_STL_SOLID_RE = re.compile(rb"(?mi)^[ \t]*solid[ \t]+([^\r\n]+)")
+_OBJ_GROUP_RE = re.compile(rb"(?m)^[ \t]*g[ \t]+([^\r\n]+)")
+_OBJ_OBJECT_RE = re.compile(rb"(?m)^[ \t]*o[ \t]+([^\r\n]+)")
 
 
 def _open_text_maybe_gz(path, mode="rt"):
@@ -122,21 +127,17 @@ def readSurfacePIDs(path):
     regions, i.e. patches ``<surfaceName>_<pid>``. Repeated names are listed once.
     """
     stl = _looks_like_stl(path)
-    groups, objects = [], []
-    with _open_text_maybe_gz(path, "rt") as handle:
-        for line in handle:
-            tokens = line.split()
-            if not tokens:
-                continue
-            key = tokens[0].lower() if stl else tokens[0]
-            name = " ".join(tokens[1:])
-            if stl and key == "solid":
-                groups.append(name)
-            elif not stl and key == "g" and name:
-                groups.append(name)
-            elif not stl and key == "o" and name:
-                objects.append(name)
-    names = groups if groups or stl else objects
+    with _open_text_maybe_gz(path, "rb") as handle:
+        raw = handle.read()
+    if stl:
+        matches = _STL_SOLID_RE.findall(raw)
+    else:
+        matches = _OBJ_GROUP_RE.findall(raw) or _OBJ_OBJECT_RE.findall(raw)
+    names = []
+    for match in matches:
+        name = " ".join(match.decode("utf-8", "replace").split())
+        if name:
+            names.append(name)
     return list(dict.fromkeys(names))
 
 

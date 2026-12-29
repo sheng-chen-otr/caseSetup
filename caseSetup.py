@@ -291,26 +291,68 @@ def resolveFanGeometry(geom, geomDict, fullCaseSetupDict):
           (fanName, setup['FAN_CENTER'], setup['FAN_DIRECTION'], setup['FAN_DIAMETER'][0]))
 
 
-def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules):
+from concurrent.futures import ThreadPoolExecutor
+
+
+def _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=None):
     baseCellSize = float(fullCaseSetupDict['BC_SETUP']['BASE_CELL_SIZE'][0])
     globalRef = fullCaseSetupDict.get('GLOBAL_REFINEMENT', {})
     skipPrefixes = ('SMP', 'GRND', 'REF', 'REFX', 'IDOM', 'POR', 'MRFG', 'FAN')
-    resolved = []
+
+    work = []
     for geom, meta in geomDict.items():
         geomName = stripExt(geom)
         if geomName.split('-')[0] in skipPrefixes:
             continue
-        srcPath = os.path.join(triDir, geom)
-        if os.path.isfile(srcPath):
+        work.append((geom, geomName, meta, os.path.join(triDir, geom)))
+
+    def _read_pids(item):
+        geom, geomName, meta, srcPath = item
+        if preloadedTris is not None and geom in preloadedTris:
+            pids = [p for p, t in preloadedTris[geom].items() if p and len(t) > 0]
+        elif os.path.isfile(srcPath):
             pids = geometryIO.readSurfacePIDs(srcPath)
         else:
             pids = []
+        return geom, geomName, meta, pids
+
+    if len(work) > 1 and preloadedTris is None:
+        maxWorkers = min(len(work), os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=maxWorkers) as pool:
+            scanned = list(pool.map(_read_pids, work))
+    else:
+        scanned = [_read_pids(item) for item in work]
+
+    resolved = []
+    for geom, geomName, meta, pids in scanned:
         if not pids:
             resolved.append(pidRules.resolve_pid(geomName, meta, rules, baseCellSize, globalRef))
         else:
             for pid in pids:
                 resolved.append(pidRules.resolve_pid(pid, meta, rules, baseCellSize, globalRef))
     return resolved
+
+
+def _preload_surface_triangles(geomDict, triDir):
+    skipPrefixes = ('SMP', 'GRND', 'REF', 'REFX', 'IDOM', 'POR', 'MRFG', 'FAN')
+    work = []
+    for geom in geomDict:
+        geomName = stripExt(geom)
+        if geomName.split('-')[0] in skipPrefixes:
+            continue
+        srcPath = os.path.join(triDir, geom)
+        if os.path.isfile(srcPath):
+            work.append((geom, srcPath))
+    if not work:
+        return {}
+    def _load_one(item):
+        geom, srcPath = item
+        return geom, geometryIO.readSurfaceTriangles(srcPath)
+    if len(work) > 1:
+        maxWorkers = min(len(work), os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=maxWorkers) as pool:
+            return dict(pool.map(_load_one, work))
+    return dict(_load_one(item) for item in work)
 
 
 def _apply_pid_rules_to_snappy(resolvedPids, snappyRefPath, snappyDict):
@@ -375,18 +417,23 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     print('\t\tUsing snappyHexMesh template: %s' % (snappyTemplate))
     triDir = os.path.join(path, case, 'constant', 'triSurface')
     rules = pidRules.load_pid_rules(templateLoc=templateLoc, caseDir=os.path.join(path, case))
-    resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules) if rules else []
+    useStokes = writeStokesMesh.isStokesMesh(fullCaseSetupDict)
+    preloadedTris = _preload_surface_triangles(geomDict, triDir) if useStokes else None
+    resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=preloadedTris) if rules else []
     if resolvedPids:
         reportPath = os.path.join(path, case, 'pidRulesReport.txt')
         with open(reportPath, 'w') as rf:
             rf.write(pidRules.format_pid_report(resolvedPids))
         print('\t\tWrote PID rules report: %s (%d PIDs)' % (reportPath, len(resolvedPids)))
 
-    if writeStokesMesh.isStokesMesh(fullCaseSetupDict):
+    if useStokes:
         print('\t\tUsing StokesMesh (cartesianMesh)!')
         outStl = os.path.join(triDir, 'combined.stl')
         usePidSplit = bool(resolvedPids)
-        writeStokesMesh.buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outStl, pidSplitting=usePidSplit)
+        writeStokesMesh.buildCombinedAeroStl(
+            geomDict, fullCaseSetupDict, triDir, outStl,
+            pidSplitting=usePidSplit, preloadedTris=preloadedTris,
+        )
         writeStokesMesh.writeStokesMeshDict(
             geomDict, fullCaseSetupDict, templateLoc,
             outputPath=os.path.join(systemDir, 'meshDict'),
