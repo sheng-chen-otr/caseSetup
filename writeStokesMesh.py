@@ -160,19 +160,32 @@ def computeDomainBounds(fullCaseSetupDict):
 
 
 def _write_ascii_stl_solid(fh, name, tris):
+    """Write a solid to an ASCII STL handle using vectorized normal computation."""
     fh.write('solid %s\n' % name)
-    for tri in tris:
-        a, b, c = tri[0], tri[1], tri[2]
-        n = np.cross(b - a, c - a)
-        norm = float(np.linalg.norm(n))
-        if norm > 0.0:
-            n = n / norm
-        fh.write('  facet normal %.6e %.6e %.6e\n' % (n[0], n[1], n[2]))
-        fh.write('    outer loop\n')
-        for p in (a, b, c):
-            fh.write('      vertex %.6e %.6e %.6e\n' % (p[0], p[1], p[2]))
-        fh.write('    endloop\n')
-        fh.write('  endfacet\n')
+    tris = np.asarray(tris, dtype=np.float64)
+    nTris = len(tris)
+    if nTris > 0:
+        a = tris[:, 0, :]
+        b = tris[:, 1, :]
+        c = tris[:, 2, :]
+        normals = np.cross(b - a, c - a)
+        norms = np.linalg.norm(normals, axis=1, keepdims=True)
+        np.divide(normals, norms, out=normals, where=norms > 0.0)
+        # Format in chunks to keep memory modest while avoiding per-triangle Python/NumPy overhead
+        chunk = 50000
+        tmpl = (
+            '  facet normal %.6e %.6e %.6e\n'
+            '    outer loop\n'
+            '      vertex %.6e %.6e %.6e\n'
+            '      vertex %.6e %.6e %.6e\n'
+            '      vertex %.6e %.6e %.6e\n'
+            '    endloop\n'
+            '  endfacet\n'
+        )
+        for start in range(0, nTris, chunk):
+            end = min(start + chunk, nTris)
+            flat = np.hstack((normals[start:end], tris[start:end].reshape(end - start, 9)))
+            fh.write(''.join(tmpl % tuple(row) for row in flat.tolist()))
     fh.write('endsolid %s\n' % name)
 
 

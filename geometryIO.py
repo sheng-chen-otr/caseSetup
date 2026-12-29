@@ -172,28 +172,54 @@ def readSurfaceTriangles(path):
                         tris.setdefault(current, []).append(facet)
                         facet = []
     else:
+        # Single-pass OBJ loader: store vertex coordinates and per-PID face indices,
+        # then gather triangles with NumPy in one vectorized step.
+        vertices = []
+        groupFaces = {}
+        objectFaces = {}
+        currentGroup = ""
+        currentObject = ""
         hasGroups = False
-        with _open_text_maybe_gz(path, "rt") as handle:
-            for line in handle:
-                if line.startswith("g ") and line.split()[1:]:
-                    hasGroups = True
-                    break
-        vertices, current = [], ""
-        with _open_text_maybe_gz(path, "rt") as handle:
-            for line in handle:
-                tokens = line.split()
-                if not tokens:
-                    continue
-                if tokens[0] == "v":
-                    vertices.append([float(t) for t in tokens[1:4]])
-                elif (tokens[0] == "g" and hasGroups) or (tokens[0] == "o" and not hasGroups):
-                    current = " ".join(tokens[1:])
-                    tris.setdefault(current, [])
-                elif tokens[0] == "f":
-                    idx = [_objIndex(t, len(vertices)) for t in tokens[1:]]
+        with _open_text_maybe_gz(path, "rb") as handle:
+            raw = handle.read()
+        for line in raw.splitlines():
+            if line.startswith(b"v "):
+                parts = line.split()
+                vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif line.startswith(b"f "):
+                parts = line.split()[1:]
+                nVerts = len(vertices)
+                idx = []
+                for tok in parts:
+                    slash = tok.find(b"/")
+                    vi = int(tok[:slash] if slash >= 0 else tok)
+                    idx.append(vi - 1 if vi > 0 else nVerts + vi)
+                if len(idx) >= 3:
+                    gList = groupFaces.setdefault(currentGroup, [])
+                    oList = objectFaces.setdefault(currentObject, [])
+                    i0 = idx[0]
                     for k in range(1, len(idx) - 1):
-                        tris.setdefault(current, []).append(
-                            [vertices[idx[0]], vertices[idx[k]], vertices[idx[k + 1]]])
+                        triIdx = (i0, idx[k], idx[k + 1])
+                        gList.append(triIdx)
+                        oList.append(triIdx)
+            elif line.startswith(b"g "):
+                name = " ".join(line[2:].decode("utf-8", "replace").split())
+                if name:
+                    hasGroups = True
+                currentGroup = name
+                groupFaces.setdefault(currentGroup, [])
+            elif line.startswith(b"o "):
+                currentObject = " ".join(line[2:].decode("utf-8", "replace").split())
+                objectFaces.setdefault(currentObject, [])
+
+        if not vertices:
+            return {}
+        vArr = np.asarray(vertices, dtype=np.float64)
+        chosen = groupFaces if hasGroups else objectFaces
+        return {
+            pid: (vArr[np.asarray(tIdx, dtype=np.int64)] if tIdx else np.empty((0, 3, 3), dtype=np.float64))
+            for pid, tIdx in chosen.items()
+        }
     return {pid: np.asarray(t, dtype=np.float64).reshape(-1, 3, 3) for pid, t in tris.items()}
 
 
