@@ -190,15 +190,70 @@ def _write_ascii_stl_solid(fh, name, tris):
     fh.write('endsolid %s\n' % name)
 
 
+def _clip_tris_y_le(tris, yMax, eps=1e-12):
+    """Clip an (N, 3, 3) triangle array in-memory to the half-space y <= yMax."""
+    tris = np.asarray(tris, dtype=np.float64)
+    if len(tris) == 0:
+        return tris
+    d = tris[:, :, 1] - yMax
+    inside = d <= eps
+    count_in = inside.sum(axis=1)
+
+    keep_all = count_in == 3
+    kept_parts = []
+    if np.any(keep_all):
+        kept_parts.append(tris[keep_all])
+
+    # Only iterate over triangles that actually cross y = yMax (typically a tiny fraction)
+    cross_idx = np.nonzero((count_in == 1) | (count_in == 2))[0]
+    new_tris = []
+    for i in cross_idx:
+        tri = tris[i]
+        di = d[i]
+        ins = inside[i]
+        if count_in[i] == 1:
+            k_in = int(np.nonzero(ins)[0][0])
+            k_o1, k_o2 = (k_in + 1) % 3, (k_in + 2) % 3
+            p_in, p_o1, p_o2 = tri[k_in], tri[k_o1], tri[k_o2]
+            t1 = di[k_in] / (di[k_in] - di[k_o1])
+            t2 = di[k_in] / (di[k_in] - di[k_o2])
+            q1 = p_in + t1 * (p_o1 - p_in)
+            q2 = p_in + t2 * (p_o2 - p_in)
+            q1[1] = yMax
+            q2[1] = yMax
+            new_tris.append([p_in, q1, q2])
+        else:
+            k_out = int(np.nonzero(~ins)[0][0])
+            k_i1, k_i2 = (k_out + 1) % 3, (k_out + 2) % 3
+            p_out, p_i1, p_i2 = tri[k_out], tri[k_i1], tri[k_i2]
+            t1 = di[k_i1] / (di[k_i1] - di[k_out])
+            t2 = di[k_i2] / (di[k_i2] - di[k_out])
+            q1 = p_i1 + t1 * (p_out - p_i1)
+            q2 = p_i2 + t2 * (p_out - p_i2)
+            q1[1] = yMax
+            q2[1] = yMax
+            new_tris.append([p_i1, p_i2, q2])
+            new_tris.append([p_i1, q2, q1])
+
+    if new_tris:
+        kept_parts.append(np.asarray(new_tris, dtype=np.float64))
+    if not kept_parts:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    return np.concatenate(kept_parts, axis=0)
+
+
 def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False, preloadedTris=None, verbose=False):
     """Build combined multi-solid ASCII STL (domain box + aero geometries).
 
     When ``pidSplitting=True``, emits one sanitized STL solid per PID (needed
     for per-PID layers/sizing/BCs from pidRules). ``preloadedTris`` optionally
     maps geometry filename -> ``{pid: ndarray}`` to avoid reading files twice.
+    When ``SIM_SYM = half``, clips geometry triangles in-memory to ``y <= maxY``
+    so source files stay untouched and ``y-max`` remains cleanly planar.
     """
     tStart = time.perf_counter()
-    minX, minY, minZ, maxX, maxY, maxZ, _ = computeDomainBounds(fullCaseSetupDict)
+    minX, minY, minZ, maxX, maxY, maxZ, simSym = computeDomainBounds(fullCaseSetupDict)
+    clipHalf = (simSym == 'half')
     bc = fullCaseSetupDict['BC_SETUP']
     refCor = np.array([float(v) for v in bc['REFCOR'][:3]], dtype=np.float64)
     rollRad = math.radians(float(bc.get('DOMAIN_ROLL', ['0'])[0]))
@@ -256,6 +311,10 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitt
                     tSolid = time.perf_counter()
                     if abs(scale - 1.0) > 1e-12:
                         tris = tris * scale
+                    if clipHalf:
+                        tris = _clip_tris_y_le(tris, maxY)
+                        if len(tris) == 0:
+                            continue
                     solidName = pidRules.sanitize_pid_name(pid) if pid else pidRules.sanitize_pid_name(geomName)
                     _write_ascii_stl_solid(fh, solidName, tris)
                     included.append(solidName)
@@ -269,6 +328,10 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitt
                 tris = np.concatenate(list(nonEmpty.values()), axis=0)
                 if abs(scale - 1.0) > 1e-12:
                     tris = tris * scale
+                if clipHalf:
+                    tris = _clip_tris_y_le(tris, maxY)
+                    if len(tris) == 0:
+                        continue
                 _write_ascii_stl_solid(fh, geomName, tris)
                 included.append(geomName)
                 if verbose:

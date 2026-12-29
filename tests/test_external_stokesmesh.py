@@ -153,3 +153,20 @@ def test_makeScriptsWritesStokesMeshScript():
     finally:
         os.chdir(orig)
         shutil.rmtree(tmp)
+
+
+def test_clip_tris_y_le():
+    import numpy as np
+    tris = np.array([
+        # fully inside (y <= 0)
+        [[0.0, -2.0, 0.0], [1.0, -1.0, 0.0], [0.0, -1.0, 1.0]],
+        # fully outside (y > 0)
+        [[0.0,  1.0, 0.0], [1.0,  2.0, 0.0], [0.0,  1.5, 1.0]],
+        # 1 in, 2 out -> 1 tri
+        [[0.0, -1.0, 0.0], [1.0,  1.0, 0.0], [0.0,  1.0, 1.0]],
+        # 2 in, 1 out -> 2 tris
+        [[0.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0,  1.0, 1.0]],
+    ], dtype=np.float64)
+    clipped = writeStokesMesh._clip_tris_y_le(tris, 0.0)
+    assert clipped.shape == (4, 3, 3)
+    assert np.all(clipped[:, :, 1] <= 1e-12)
