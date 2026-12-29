@@ -87,7 +87,7 @@ def makeScripts(templateLoc,fullCaseSetupDict):
     if useStokesMesh:
         meshKey = 'stokesmesh'
         execDir = os.path.dirname(os.path.realpath(__file__))
-        meshingScript = writeStokesMesh.buildStokesMeshScript(fullCaseSetupDict, execDir)
+        meshingScript = writeStokesMesh.buildStokesMeshScript(fullCaseSetupDict, execDir, clusterDict=clusterDict)
     elif 'ansa' in fullCaseSetupDict['GLOBAL_REFINEMENT']['TEMPLATE_TYPE'][0].lower():
         meshKey = 'ansaMesh'
     else:

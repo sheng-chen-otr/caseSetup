@@ -542,17 +542,68 @@ renameBoundary
     return outputPath
 
 
-def buildStokesMeshScript(fullCaseSetupDict, execDir):
-    """Build the shell script body for external-aero StokesMesh meshing."""
+def buildStokesMeshScript(fullCaseSetupDict, execDir, clusterDict=None):
+    """Build the shell script body for external-aero StokesMesh meshing.
+
+    When ``clusterDict`` (loaded from the selected template's
+    ``defaultCluster/slurm/clusterDict``) is provided, preserves the template's
+    SLURM header (single-node, without ANSA license requests), OpenFOAM
+    environment sourcing (``precision``), and post-mesh hooks
+    (``decomposePar``, ``renumberMesh``, ``checkMesh``, ``exportEnsightMesh``,
+    ``postProcessingMesh``).
+    """
     cfg = getStokesMeshConfig(fullCaseSetupDict)
     defaultBin = os.path.join(execDir, 'thirdParty', 'stokesmesh', 'bin')
 
-    lines = [
-        '#!/bin/bash',
-        '#SBATCH --job-name=JOB_CODE_CASENAME_SYMMETRY',
-        '',
-        'set -e',
-        'rm -rf processor* log.cartesianMesh log.stokesmeshClean log.stokesmeshImprove log.stokesmeshCheck log.layersSeen log.decomposePar',
+    tplSection = {}
+    if isinstance(clusterDict, dict):
+        if 'stokesmesh' in clusterDict:
+            tplSection = clusterDict['stokesmesh']
+        elif 'ansaMesh' in clusterDict:
+            tplSection = clusterDict['ansaMesh']
+        elif 'snappyHexMesh' in clusterDict:
+            tplSection = clusterDict['snappyHexMesh']
+
+    # Header: reuse template SLURM header, single-node (StokesMesh is threaded), strip ANSA license flag
+    if 'header' in tplSection:
+        headerLines = []
+        for rawLine in str(tplSection['header']).splitlines():
+            stripped = rawLine.strip()
+            if stripped.startswith('#SBATCH -L ansa'):
+                continue
+            if stripped.startswith('#SBATCH --nodes='):
+                headerLines.append('#SBATCH --nodes=1')
+            else:
+                headerLines.append(rawLine)
+        headerBlock = '\n'.join(headerLines)
+    else:
+        headerBlock = '#!/bin/bash\n#SBATCH --job-name=JOB_CODE_CASENAME_SYMMETRY'
+
+    lines = [headerBlock, '']
+
+    if 'precision' in tplSection:
+        lines.append(str(tplSection['precision']))
+        lines.append('')
+
+    lines.append(
+        'rm -rf processor* log.cartesianMesh log.stokesmeshClean '
+        'log.stokesmeshImprove log.stokesmeshCheck log.layersSeen '
+        'log.topoSet log.decomposePar log.renumberMesh log.checkMesh'
+    )
+
+    if 'getControlDict' in tplSection:
+        lines.append(str(tplSection['getControlDict']))
+    else:
+        lines.append(
+            'if [ -f system/controlDictSimple ]; then cp system/controlDictSimple system/controlDict; '
+            'elif [ -f system/controlDictPiso ]; then cp system/controlDictPiso system/controlDict; '
+            'elif [ -f system/controlDictPotential ]; then cp system/controlDictPotential system/controlDict; fi'
+        )
+
+    if 'getFvDict' in tplSection:
+        lines.append(str(tplSection['getFvDict']))
+
+    lines.extend([
         'SMBIN="${STOKESMESH_BIN:-%s}"' % defaultBin,
         'if [ ! -x "$SMBIN/cartesianMesh" ]; then',
         '    if [ -n "${FOAM_USER_APPBIN:-}" ] && [ -x "$FOAM_USER_APPBIN/cartesianMesh" ]; then',
@@ -563,26 +614,26 @@ def buildStokesMeshScript(fullCaseSetupDict, execDir):
         'fi',
         'echo "Using StokesMesh binaries from: $SMBIN"',
         'export OMP_NUM_THREADS=%d' % cfg['threads'],
-    ]
+    ])
 
     if cfg['surfaceCleanMerge'] > 0.0:
         lines.append(
             'echo "running stokesmesh surface-clean..."\n'
             '"$SMBIN/stokesmesh" surface-clean constant/triSurface/combined.stl '
-            '-o constant/triSurface/combined_clean.stl --merge %.6g >> log.stokesmeshClean 2>&1'
+            '-o constant/triSurface/combined_clean.stl --merge %.6g >> log.stokesmeshClean 2>&1 || exit 1'
             % cfg['surfaceCleanMerge']
         )
 
     lines.append(
         'echo "running cartesianMesh..."\n'
-        '"$SMBIN/cartesianMesh" >> log.cartesianMesh 2>&1'
+        '"$SMBIN/cartesianMesh" >> log.cartesianMesh 2>&1 || exit 1'
     )
 
     if cfg['improve']:
         joinFlag = ' --join' if cfg['join'] else ''
         lines.append(
             'echo "running stokesmesh improve..."\n'
-            '"$SMBIN/stokesmesh" improve . --non-orthogonality %.6g --skewness %.6g --passes %d%s >> log.stokesmeshImprove 2>&1'
+            '"$SMBIN/stokesmesh" improve . --non-orthogonality %.6g --skewness %.6g --passes %d%s >> log.stokesmeshImprove 2>&1 || exit 1'
             % (cfg['nonOrtho'], cfg['skewness'], cfg['passes'], joinFlag)
         )
 
@@ -591,12 +642,14 @@ def buildStokesMeshScript(fullCaseSetupDict, execDir):
         '"$SMBIN/stokesmesh" check . >> log.stokesmeshCheck 2>&1 || true',
         'echo "running stokesmesh layers-seen..."',
         '"$SMBIN/stokesmesh" layers-seen . >> log.layersSeen 2>&1 || true',
-        'if [ -f system/topoSetDict ]; then echo "running topoSet for porous/MRF zones..."; topoSet >> log.topoSet 2>&1; fi',
-        'if [ -f system/controlDictSimple ]; then cp system/controlDictSimple system/controlDict; '
-        'elif [ -f system/controlDictPiso ]; then cp system/controlDictPiso system/controlDict; '
-        'elif [ -f system/controlDictPotential ]; then cp system/controlDictPotential system/controlDict; fi',
-        'echo "running decomposePar..."',
-        'decomposePar -copyZero -constant >> log.decomposePar 2>&1',
+        'if [ -f system/topoSetDict ]; then echo "running topoSet for porous/MRF zones..."; topoSet >> log.topoSet 2>&1 || exit 1; fi',
     ])
+
+    for hook in ('decomposePar', 'renumberMesh', 'checkMesh', 'exportEnsightMesh', 'postProcessingMesh'):
+        if hook in tplSection:
+            lines.append(str(tplSection[hook]))
+    if 'decomposePar' not in tplSection:
+        lines.append('echo "running decomposePar..."')
+        lines.append('decomposePar -copyZero -constant >> log.decomposePar 2>&1 || exit 1')
 
     return '\n'.join(lines) + '\n'
