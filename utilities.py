@@ -642,6 +642,9 @@ def createRideHeightCases(rideHeights, fullCaseSetupDict):
             checkCorneringDomain(updatedFullCaseSetupDict)
 
         writeToRHCaseSetup(updatedFullCaseSetupDict,newCaseSetupPath)
+        parentPidRules = os.path.join(os.getcwd(), 'pidRules')
+        if os.path.isfile(parentPidRules):
+            shutil.copy2(parentPidRules, os.path.join(newCaseDir, 'pidRules'))
         rideHeights.loc[idx, 'caseName'] = newCaseName
         updatedRideHeights = pd.concat([updatedRideHeights, rideHeights.loc[idx].to_frame().T], ignore_index=True)
 
