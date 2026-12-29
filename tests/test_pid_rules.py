@@ -183,3 +183,20 @@ def test_snappy_per_pid_overrides():
         assert 'levels ((0.03 8) (0.1 7));' in regionsTxt
     finally:
         shutil.rmtree(tmp)
+
+
+def test_wildcard_matching():
+    rules = [
+        {'name': 'TYRE', 'prefix': '*tyre*'},
+        {'name': 'TE', 'prefix': '*-te'},
+        {'name': 'FW_SINGLE', 'prefix': 'GEOMA-fw?'},
+        {'name': 'GEOMA', 'prefix': 'GEOMA'},
+        {'name': 'RULE_DEFAULT', 'prefix': ''},
+    ]
+    assert pidRules.match_rule('fr-wh-tyre%37', rules)['name'] == 'TYRE'
+    assert pidRules.match_rule('rear-wing-te', rules)['name'] == 'TE'
+    assert pidRules.match_rule('GEOMA-fw1', rules)['name'] == 'FW_SINGLE'
+    assert pidRules.match_rule('GEOMA-fw12', rules)['name'] == 'GEOMA'  # ? matches 1 char only
+    assert pidRules.match_rule('GEOMA-sidepod', rules)['name'] == 'GEOMA'
+    assert pidRules.match_rule('body-GEOMA', rules)['name'] == 'RULE_DEFAULT'  # plain prefix stays startswith
+    assert pidRules.match_rule('random_part', rules)['name'] == 'RULE_DEFAULT'

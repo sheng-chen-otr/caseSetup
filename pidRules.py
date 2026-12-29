@@ -50,6 +50,7 @@ Matching semantics:
 """
 
 import configparser
+import fnmatch
 import os
 import re
 
@@ -156,11 +157,22 @@ def _parse_float_or_default(raw, default):
 
 
 def match_rule(pidName, rules):
-    """Return the first rule whose `prefix` matches `pidName` (or None)."""
+    """Return the first rule matching `pidName` (or None).
+
+    - Empty `prefix` matches everything (use on `[RULE_DEFAULT]`).
+    - If `prefix` contains glob wildcards (`*`, `?`, `[`), matches the full
+      PID name with `fnmatch.fnmatchcase`.
+    - Otherwise, matches by case-sensitive prefix (`startswith`).
+    """
     target = str(pidName)
     for rule in rules:
         prefix = rule.get('prefix', '')
-        if prefix == '' or target.startswith(prefix):
+        if prefix == '':
+            return rule
+        if any(ch in prefix for ch in ('*', '?', '[')):
+            if fnmatch.fnmatchcase(target, prefix):
+                return rule
+        elif target.startswith(prefix):
             return rule
     return None
 
