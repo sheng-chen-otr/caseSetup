@@ -451,7 +451,12 @@ def writeSnappy(geomDict,fullCaseSetupDict):
     rules = pidRules.load_pid_rules(templateLoc=templateLoc, caseDir=os.path.join(path, case))
     useStokes = writeStokesMesh.isStokesMesh(fullCaseSetupDict)
     verbose = bool(getattr(args, 'verbose', False))
-    preloadedTris = _preload_surface_triangles(geomDict, triDir, verbose=verbose) if useStokes else None
+    outStl = os.path.join(triDir, 'combined.stl')
+    usePidSplit = bool(rules)
+    stlUpToDate = useStokes and writeStokesMesh.isCombinedStlUpToDate(
+        geomDict, fullCaseSetupDict, triDir, outStl, pidSplitting=usePidSplit,
+    )
+    preloadedTris = _preload_surface_triangles(geomDict, triDir, verbose=verbose) if (useStokes and not stlUpToDate) else None
     resolvedPids = _resolve_case_pids(geomDict, fullCaseSetupDict, triDir, rules, preloadedTris=preloadedTris, verbose=verbose) if rules else []
     if resolvedPids:
         reportPath = os.path.join(path, case, 'pidRulesReport.txt')
@@ -461,16 +466,17 @@ def writeSnappy(geomDict,fullCaseSetupDict):
 
     if useStokes:
         print('\t\tUsing StokesMesh (cartesianMesh)!')
-        outStl = os.path.join(triDir, 'combined.stl')
-        usePidSplit = bool(resolvedPids)
-        writeStokesMesh.buildCombinedAeroStl(
-            geomDict, fullCaseSetupDict, triDir, outStl,
-            pidSplitting=usePidSplit, preloadedTris=preloadedTris, verbose=verbose,
-        )
+        if stlUpToDate:
+            print('\t\tcombined.stl is up to date (stamp match), skipping rebuild!')
+        else:
+            writeStokesMesh.buildCombinedAeroStl(
+                geomDict, fullCaseSetupDict, triDir, outStl,
+                pidSplitting=bool(resolvedPids), preloadedTris=preloadedTris, verbose=verbose,
+            )
         writeStokesMesh.writeStokesMeshDict(
             geomDict, fullCaseSetupDict, templateLoc,
             outputPath=os.path.join(systemDir, 'meshDict'),
-            resolvedPids=resolvedPids if usePidSplit else None,
+            resolvedPids=resolvedPids if resolvedPids else None,
         )
         return geomDict, fullCaseSetupDict
     if 'ansa' in snappyTemplate.lower():

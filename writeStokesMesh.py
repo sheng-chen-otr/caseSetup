@@ -34,6 +34,8 @@ caseSetup files keep working without modification):
 """
 
 import configparser
+import hashlib
+import json
 import math
 import os
 import sys
@@ -242,6 +244,50 @@ def _clip_tris_y_le(tris, yMax, eps=1e-12):
     return np.concatenate(kept_parts, axis=0)
 
 
+def computeCombinedStlStamp(geomDict, fullCaseSetupDict, triDir, pidSplitting=False):
+    """Compute a deterministic stamp covering every input to combined.stl."""
+    minX, minY, minZ, maxX, maxY, maxZ, simSym = computeDomainBounds(fullCaseSetupDict)
+    bc = fullCaseSetupDict['BC_SETUP']
+    geomInputs = []
+    for geom, meta in geomDict.items():
+        geomName = stripExt(geom)
+        if geomName.split('-')[0] in _NON_WALL_PREFIXES:
+            continue
+        srcPath = os.path.join(triDir, geom)
+        if os.path.isfile(srcPath):
+            realPath = os.path.realpath(srcPath)
+            st = os.stat(realPath)
+            geomInputs.append([geom, realPath, st.st_size, st.st_mtime_ns, float(meta['scale'])])
+        else:
+            geomInputs.append([geom, '', -1, -1, float(meta['scale'])])
+
+    payload = {
+        'bounds': [minX, minY, minZ, maxX, maxY, maxZ],
+        'simSym': simSym,
+        'refCor': [float(v) for v in bc['REFCOR'][:3]],
+        'roll': float(bc.get('DOMAIN_ROLL', ['0'])[0]),
+        'pitch': float(bc.get('DOMAIN_PITCH', ['0'])[0]),
+        'pidSplitting': bool(pidSplitting),
+        'geoms': geomInputs,
+    }
+    raw = json.dumps(payload, sort_keys=True).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def isCombinedStlUpToDate(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False):
+    """Return True if outPath exists, is non-empty, and matches its sidecar stamp."""
+    stampPath = outPath + '.stamp'
+    if not (os.path.isfile(outPath) and os.path.getsize(outPath) > 0 and os.path.isfile(stampPath)):
+        return False
+    try:
+        with open(stampPath, 'r') as sf:
+            stored = json.load(sf)
+        expected = computeCombinedStlStamp(geomDict, fullCaseSetupDict, triDir, pidSplitting=pidSplitting)
+        return stored.get('hash') == expected
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitting=False, preloadedTris=None, verbose=False):
     """Build combined multi-solid ASCII STL (domain box + aero geometries).
 
@@ -343,6 +389,12 @@ def buildCombinedAeroStl(geomDict, fullCaseSetupDict, triDir, outPath, pidSplitt
     if verbose:
         print('\t\t[verbose] Total combined STL build time: %.2f s' % (time.perf_counter() - tStart), flush=True)
     print('\t\tWrote combined STL: %s (%d aero solids)' % (outPath, len(included)))
+    try:
+        stampHash = computeCombinedStlStamp(geomDict, fullCaseSetupDict, triDir, pidSplitting=pidSplitting)
+        with open(outPath + '.stamp', 'w') as sf:
+            json.dump({'hash': stampHash, 'solids': len(included)}, sf)
+    except OSError:
+        pass
     return included
 
 

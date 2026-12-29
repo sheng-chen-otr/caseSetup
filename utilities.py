@@ -3330,8 +3330,19 @@ def incremental_svd(points, k=3):
     U, S, V = np.linalg.svd(A)
     return U, S, V
 
+_geomFileCache = {}
+
+
 def readGeomFile(fileName):
     filePath = 'constant/triSurface/%s' % (fileName)
+    cacheKey = None
+    if os.path.isfile(filePath):
+        cacheKey = (os.path.realpath(filePath), os.path.getmtime(filePath))
+        cached = _geomFileCache.get(cacheKey)
+        if cached is not None:
+            print('\t\t\t\tUsing cached geometry: %s' % (fileName))
+            return cached
+
     isGz = filePath.lower().endswith('.gz')
     if isGz:
         print('\t\t\t\tUnzipping gz file...')
@@ -3356,6 +3367,8 @@ def readGeomFile(fileName):
     else:
         raise ValueError('Unsupported geometry file format: %s' % (fileName))
 
+    if cacheKey is not None:
+        _geomFileCache[cacheKey] = (vertices, faces)
     return vertices, faces
 
 
